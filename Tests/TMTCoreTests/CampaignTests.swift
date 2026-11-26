@@ -51,12 +51,53 @@ import Testing
     }
 }
 
+@Test func sourceAndSharedVerdictsRequireEvidenceFromSelectedTests() {
+    let baseline = ["swift-testing:edges()", "swift-testing:defaults()"]
+    let foreign = ["swift-testing:unselected()"]
+    let mixed = [baseline[0], foreign[0]]
+    let cases: [(shared: Bool, state: TestState, names: [String], active: Bool, expected: Verdict?)] = [
+        (false, .passed, foreign, true, .unstable),
+        (false, .failed, [], true, .error),
+        (false, .failed, mixed, true, .error),
+        (true, .failed, baseline, false, nil),
+        (true, .failed, baseline, true, .killed),
+        (true, .passed, mixed, false, .unstable),
+        (true, .failed, foreign, false, nil),
+        (true, .passed, baseline, false, nil),
+        (false, .passed, baseline, true, .survivor),
+        (true, .passed, [], false, .unstable)
+    ]
+
+    for scenario in cases {
+        let failed = scenario.state == .failed
+        let result = TestResult(state: scenario.state, inventory: scenario.names,
+                                failedTests: failed ? scenario.names : [], detail: "")
+        let verdict: Verdict?
+        if scenario.shared {
+            verdict = Assessment.shared(result, baseline: baseline, activated: scenario.active, reached: true)
+        } else {
+            verdict = Assessment.source(result, baseline: baseline)
+        }
+        #expect(verdict == scenario.expected,
+                Comment(rawValue: "\(scenario.state), shared=\(scenario.shared), active=\(scenario.active), names=\(scenario.names)"))
+    }
+}
+
 @Test func thresholdDistinguishingInputsAreExact() throws {
-    let cases = try Scanner.scan(file: "F.swift", source: "func eligible(_ x: Int) -> Bool { return x >= 18 }", full: false)
-    let boundary = try #require(cases.first { $0.rule == "comparison-boundary" })
-    let left = try #require(cases.first { $0.after == "17" })
-    let right = try #require(cases.first { $0.after == "19" })
-    #expect(Observation.distinguishingBucket(for: boundary) == "equal")
-    #expect(Observation.distinguishingBucket(for: left) == "left")
-    #expect(Observation.distinguishingBucket(for: right) == "equal")
+    let expectations = [
+        ("<", "left", "equal"),
+        ("<=", "equal", "right"),
+        (">", "equal", "right"),
+        (">=", "left", "equal")
+    ]
+    for (symbol, lower, upper) in expectations {
+        let candidates = try Scanner.scan(file: "F.swift",
+            source: "func eligible(_ x: Int) -> Bool { return x \(symbol) 18 }", full: false)
+        let boundary = try #require(candidates.first { $0.rule == "comparison-boundary" })
+        let left = try #require(candidates.first { $0.rule == "integer-threshold" && $0.after == "17" })
+        let right = try #require(candidates.first { $0.rule == "integer-threshold" && $0.after == "19" })
+        #expect(Observation.distinguishingBucket(for: boundary) == "equal")
+        #expect(Observation.distinguishingBucket(for: left) == lower)
+        #expect(Observation.distinguishingBucket(for: right) == upper)
+    }
 }

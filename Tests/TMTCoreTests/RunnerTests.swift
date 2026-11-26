@@ -36,3 +36,20 @@ import Testing
     #expect(TestResult.parse(CommandResult(code: 1, signal: 0, timedOut: false,
         output: "✘ Test testOther() failed after 0.001 seconds.")).state == .unconfirmed)
 }
+
+@Test func buildTimeoutTakesPriorityAndDiagnosticsMustMatchTheEditedFile() {
+    let diagnostic = "/tmp/work/Sources/Edited.swift:4:7: error: cannot convert value"
+    let warning = diagnostic.replacingOccurrences(of: ": error:", with: ": warning:")
+    let otherFile = diagnostic.replacingOccurrences(of: "/Edited.swift:", with: "/Other.swift:")
+    let cases: [(output: String, timedOut: Bool, expected: Verdict)] = [
+        (diagnostic, true, .timeout),
+        (diagnostic, false, .nonViable),
+        (warning, false, .buildError),
+        (otherFile, false, .buildError),
+        (warning + "\n" + otherFile, false, .buildError)
+    ]
+    for scenario in cases {
+        let result = CommandResult(code: 1, signal: 0, timedOut: scenario.timedOut, output: scenario.output)
+        #expect(BuildClassifier.verdict(result, file: "Sources/Edited.swift") == scenario.expected)
+    }
+}

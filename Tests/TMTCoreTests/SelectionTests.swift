@@ -48,3 +48,20 @@ import Testing
     #expect(report.exitCode == 2)
     #expect(Reporting.safe("a\u{1B}[31mb\u{202E}") == "ab ")
 }
+
+@Test func reportExitCodeDistinguishesCleanRunsGapsAndIncompleteResults() throws {
+    let candidates = try Scanner.scan(file: "F.swift", source: "func eligible(_ x: Int) -> Bool { x >= 18 }", full: false)
+    try #require(candidates.count >= 2)
+    let cases: [(statuses: [Verdict], exitCode: Int32)] = [
+        ([], 0),
+        ([.killed, .suppressed], 0),
+        ([.survivor], 2),
+        ([.timeout], 3),
+        ([.inputGap, .buildError], 3)
+    ]
+    for scenario in cases {
+        let findings = zip(candidates, scenario.statuses).map { Finding($0.0, $0.1, "test") }
+        let report = Report(findings: findings, stats: RunStats(), elapsedSeconds: 0)
+        #expect(report.exitCode == scenario.exitCode)
+    }
+}
