@@ -31,6 +31,7 @@ public struct Configuration: Sendable {
     public var baselineIDs: Set<String> = []
     public var checkpoint: URL?
     public var resume = false
+    public var minScore: Double? = nil
     public var excludedOutputPaths: [URL] = []
 
     public init(project: URL, swift: String) {
@@ -155,7 +156,7 @@ public enum Campaign {
         for item in selection.candidates {
             if let finding = byID[item.id] { telemetry.complete(applyBaseline(finding, config: config)) }
         }
-        let sharesBinary = config.xcode == nil && !config.sourceOnly
+        let sharesBinary = !config.sourceOnly
         var owners: [ReplayEdit: String] = [:]
         var aliases: [(candidate: Candidate, owner: String)] = []
         pending = pending.filter { candidate in
@@ -169,8 +170,8 @@ public enum Campaign {
         }
         var sourceReasons: [String: String] = [:]
         for item in pending {
-            sourceReasons[item.id] = config.xcode != nil ? "xcode-source-build" :
-                config.sourceOnly ? "source-only-requested" : item.schema == nil ? "no-shared-schema" : "shared-variant-not-emitted"
+            sourceReasons[item.id] = config.sourceOnly ? "source-only-requested" :
+                item.schema == nil ? "no-shared-schema" : "shared-variant-not-emitted"
         }
 
         let initialTimeout = config.timeout ?? 120
@@ -233,15 +234,13 @@ public enum Campaign {
                 lastBaselineTestSeconds = Double(d.seconds) + Double(d.attoseconds) / 1e18
                 return res
             }
-            if config.xcode == nil {
-                var build = try buildBaseline()
-                if !build.success, !build.timedOut, !Interruptions.requested, stats.buildCache == "hit" {
-                    try useColdArtifacts()
-                    build = try buildBaseline()
-                }
-                guard build.success else { throw TMTError("Baseline build failed: \(build.brief)") }
-                stageBaseline()
-            } else { stats.builds += 1 }
+            var build = try buildBaseline()
+            if !build.success, !build.timedOut, !Interruptions.requested, stats.buildCache == "hit" {
+                try useColdArtifacts()
+                build = try buildBaseline()
+            }
+            guard build.success else { throw TMTError("Baseline build failed: \(build.brief)") }
+            if config.xcode == nil { stageBaseline() }
             var suite = try testBaseline()
             if suite.state != .passed, stats.buildCache == "hit" {
                 cache?.discardImage()
@@ -254,7 +253,7 @@ public enum Campaign {
                 }
             }
             guard suite.state == .passed else { throw TMTError("Baseline tests did not pass or no tests executed: \(suite.detail)") }
-            if config.timeout == nil, config.xcode == nil {
+            if config.timeout == nil {
                 let adaptive = max(10.0, min(120.0, 5.0 + 5.0 * lastBaselineTestSeconds))
                 backend = Backend(swift: backend.swift, xcode: backend.xcode, filter: backend.filter,
                                   buildTimeout: backend.buildTimeout, testTimeout: adaptive,
@@ -277,7 +276,7 @@ public enum Campaign {
                 }
             }
 
-            if config.xcode == nil, !config.sourceOnly, pending.contains(where: { $0.schema != nil }) {
+            if !config.sourceOnly, pending.contains(where: { $0.schema != nil }) {
                 let shared = control
                 telemetry.phase("Preparing shared test bundle")
                 var variants = try telemetry.measure("shared-prepare") {
@@ -321,9 +320,9 @@ public enum Campaign {
                         }
                         if run.state == .passed, run.inventory == normalInventory {
                             let observations = Observations(path: trace)
-                            let direct = try? telemetry.measure("direct-validation") {
+                            let direct: DirectSwiftTests? = config.xcode == nil ? (try? telemetry.measure("direct-validation") {
                                 try DirectSwiftTests.validated(backend: backend, lane: shared, expected: normalInventory)
-                            }
+                            }) : nil
                             telemetry.phase("Evaluating shared candidates")
                             var fallback: [Candidate] = []
                             for item in pending {
@@ -482,7 +481,8 @@ public enum Campaign {
         stats.timing = telemetry.snapshot()
         let elapsed = started.duration(to: .now).components
         return Report(findings: findings, stats: stats,
-                      elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18)
+                      elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
+                      minScore: config.minScore)
     }
 
     private static func assertionDetail(baseline: Set<Bool>, mutated: Set<Bool>, diverged: Bool, inventory: [String]) -> String {
@@ -532,8 +532,8 @@ public enum Campaign {
             guard current == source.text else { throw TMTError("Source checkout changed between mutants") }
             let mutated = try item.applying(to: source.text)
             try mutated.write(to: file, atomically: true, encoding: .utf8)
-            let build = backend.xcode == nil ? try telemetry.measure("source-build") { try backend.build(lane) } : nil
-            if let build, !build.success {
+            let build = try telemetry.measure("source-build") { try backend.build(lane) }
+            if !build.success {
                 result = Finding(item, BuildClassifier.verdict(build, file: item.file, projectRoot: lane.project), "source-build", build.brief)
             } else {
                 let suite = try telemetry.measure(backend.xcode == nil ? "source-test" : "source-xcode") {

@@ -125,6 +125,12 @@ struct SwiftTMT {
                 config.jobs = n; cliSet.insert("jobs")
             case "--timeout": config.timeout = try interval(); cliSet.insert("timeout")
             case "--build-timeout": config.buildTimeout = try interval(); cliSet.insert("build_timeout")
+            case "--min-score":
+                let raw = try value()
+                guard let score = Double(raw), score.isFinite, score >= 0, score <= 100 else {
+                    throw TMTError("--min-score expects a number in [0, 100]")
+                }
+                config.minScore = score; cliSet.insert("min_score")
             case "--build-cache": config.buildCache = location(try value()); cliSet.insert("build_cache")
             case "--shard":
                 let parts = try value().split(separator: "/", omittingEmptySubsequences: false)
@@ -171,6 +177,7 @@ struct SwiftTMT {
             if !cliSet.contains("destination"), let v = fc.destination { destination = v }
             if format == nil, let v = fc.format, let parsed = OutputFormat(rawValue: v) { format = parsed }
             if showProgress == nil, let v = fc.progress { showProgress = v }
+            if !cliSet.contains("min_score"), let v = fc.minScore { config.minScore = v }
             if cliSet.contains("source_only"), config.sourceOnly, !cliSet.contains("audit") { config.audit = false }
         }
         let resolvedFormat = format ?? .text
@@ -194,7 +201,7 @@ struct SwiftTMT {
         }
         if config.resume, config.checkpoint == nil { throw TMTError("--resume requires --checkpoint") }
         if config.undoChanges, config.since == nil { throw TMTError("--undo-changes requires --since") }
-        if config.audit, config.sourceOnly || config.xcode != nil { throw TMTError("--audit requires the SwiftPM shared execution route") }
+        if config.audit, config.sourceOnly { throw TMTError("--audit requires the shared execution route") }
         if config.buildCache != nil, config.xcode != nil || isList { throw TMTError("--build-cache requires SwiftPM analysis") }
         if let checkpoint = config.checkpoint {
             func resolvedPath(_ url: URL) -> String {
@@ -272,7 +279,9 @@ struct SwiftTMT {
       --baseline PATH                  Suppress findings from a prior JSON baseline
       --write-baseline PATH            Write observed survivor IDs
       --checkpoint PATH [--resume]     Persist completed verdicts for identical inputs
-      --format text|json|jsonl|sarif    Select the report format
+      --format text|json|jsonl|sarif|markdown|html
+                                       Select the report format
+      --min-score PERCENT              Require killed / (killed + gaps) >= PERCENT (0..100)
       --out PATH                       Write the report atomically
       --version                        Print the tool version
 

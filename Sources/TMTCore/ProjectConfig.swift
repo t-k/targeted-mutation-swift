@@ -29,6 +29,7 @@ public struct ProjectConfig: Sendable, Equatable {
     public var baseline: String?
     public var format: String?
     public var progress: Bool?
+    public var minScore: Double?
     public var baseDirectory: URL
 
     public init(baseDirectory: URL) {
@@ -192,6 +193,10 @@ public struct ProjectConfig: Sendable, Equatable {
                 guard OutputFormat(rawValue: f) != nil else { throw TMTError("Unknown output format in config: \(f)") }
                 config.format = f
             case "progress": config.progress = try bool(value, key)
+            case "min_score":
+                let s = try doubleVal(value, key)
+                guard s.isFinite, s >= 0, s <= 100 else { throw TMTError("Config key 'min_score' expects a number in [0, 100]") }
+                config.minScore = s
             default:
                 throw TMTError("Unknown configuration key: '\(key)'")
             }

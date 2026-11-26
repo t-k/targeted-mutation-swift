@@ -134,7 +134,7 @@ $ echo $?
 | `assertion-gap` | Gap (exit `2`) | Replay diverged from the original comparison outcome or changed the observed set of Boolean outcomes, yet every selected test still passed. |
 | `source-survivor` | Gap (exit `2`) | Every selected test passed after applying the edit (without narrower operand or Boolean divergence evidence). |
 | `unreached` | Gap (exit `2`) | The instrumented baseline control never executed this comparison in a deterministic campaign. |
-| `killed` | Distinguished | At least one named test from the baseline inventory failed (preserving the baseline inventory), or a started SwiftPM test suite terminated with a Swift runtime trap (`SIGTRAP`/`SIGILL`/`SIGABRT`/`Fatal error:`). |
+| `killed` | Distinguished | At least one named test from the baseline inventory failed (preserving the baseline inventory), or a started test suite terminated with a Swift runtime trap (`SIGTRAP`/`SIGILL`/`SIGABRT`/`Fatal error:`). |
 | `non-viable` | Distinguished | The Swift compiler rejected the edited source or its callers within the project during isolated SwiftPM or Xcode compilation. |
 | `suppressed` | Suppressed | Silenced by an inline `// tmt:ignore` directive or a `--baseline` file (does not trigger exit `2`). |
 | `timeout`, `unstable`, `build-error`, `error`, `audit-disagreement` | Incomplete (exit `3`) | Execution timed out, test inventory drifted from baseline, an unattributed build/runner failure occurred, or `--audit` disagreed on distinguishing outcome or failing tests. |
@@ -208,7 +208,7 @@ targeted-mutation-swift analyze . --replay-survivors before.jsonl --progress
 
 ### Xcode projects and workspaces (macOS)
 
-Pass a shared scheme and project-relative `.xcodeproj` or `.xcworkspace`. The Xcode backend runs exact source edits with isolated `-derivedDataPath` and inspects per-run `.xcresult` bundles via `xcresulttool` (using `--build-timeout + --timeout` as the combined `xcodebuild test` deadline; candidates in files not compiled by the selected scheme's `.SwiftFileList` report `error`):
+Pass a shared scheme and project-relative `.xcodeproj` or `.xcworkspace`. The Xcode backend separates `xcodebuild build-for-testing` (`--build-timeout`) from `xcodebuild test-without-building` (`--timeout`), forwards `TEST_RUNNER_TMT_SWIFT_RUN_*` environment variables so eligible sites can run through the shared test bundle without rebuilding per mutant, and inspects per-run `.xcresult` bundles via `xcresulttool` (candidates in files not compiled by the selected scheme's `.SwiftFileList` report `error`):
 
 ```sh
 targeted-mutation-swift analyze . --full \
@@ -255,15 +255,17 @@ build_cache = "../.tmt-build-cache"
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | Analysis completed with no unsuppressed gaps (or `list` / `--help` / `--version` succeeded) |
+| `0` | Analysis completed with no unsuppressed gaps (or meeting `--min-score`, including zero-denominator runs with no scoreable candidates; also `list` / `--help` / `--version`) |
 | `1` | Invalid CLI usage, workspace/baseline error, or unmodified baseline build/tests failed |
-| `2` | Analysis completed with one or more unsuppressed test gaps (`input-gap`, `assertion-gap`, `source-survivor`, `unreached`) and zero incomplete verdicts |
+| `2` | Analysis completed with unsuppressed test gaps (or below `--min-score`) and zero incomplete verdicts |
 | `3` | Incomplete campaign (`timeout`, `unstable`, `build-error`, `error`, or `audit-disagreement`; takes precedence over exit `2`) |
 | `130` | Interrupted (`SIGINT` / `SIGTERM`) |
 
 - **`text` (default):** For `analyze`, prints unsuppressed gaps and incomplete findings with candidate IDs, source-route reasons, suggestions, summary counts, and phase timings (sanitizing terminal escape sequences, control characters, and BiDi overrides). For `list`, prints one candidate line per entry.
 - **`json` & `jsonl`:** For `analyze`, uses schema version `1` (`jsonl` emits a summary header object on line 1 followed by one `Finding` record per line; deduplicated candidates retain their own ID and reference the evaluated owner via `reusedFrom`). For `list`, `json` emits a `Candidate` array and `jsonl` emits one `Candidate` per line without a header.
 - **`sarif` (`analyze` only):** SARIF 2.1.0 with `utf16CodeUnits` columns, percent-encoded `%SRCROOT%`-relative URIs (upload with the project directory as the SARIF source root), and `targetedMutationId/v1` partial fingerprints (`list --format sarif` exits `1`).
+- **`markdown` & `html` (`analyze` only):** `--format markdown` emits a GitHub Step Summary / PR-comment summary table and findings list; `--format html` emits a self-contained single-file HTML report with interactive status filtering and HTML-escaped content.
+- **Migration score gate (`--min-score`):** By default, any unsuppressed gap exits `2`. Passing `--min-score <0..100>` (or `min_score` in config) computes `killed / (killed + unsuppressed gaps) * 100` (excluding `non-viable`, `suppressed`, and `incomplete`) and exits `0` when the score meets the threshold (`incomplete` still exits `3`).
 
 ---
 
@@ -298,7 +300,7 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | `--source-only` | Evaluate the full catalogue purely via isolated per-mutant source builds |
 | `--deterministic` / `--conventional` | Enable (`--deterministic`) or disable (`--conventional`, default) trace-based pruning of unreached/certified variants |
 | `--assume-standard-integer-operators` | Certify fixed-width `Int` boundary and `±1` threshold buckets from runtime operand observations |
-| `--audit` | Re-run shared-bundle verdicts as isolated source builds and check distinguishing and failing-test agreement (`audit-disagreement` on mismatch; incompatible with `--source-only` and `--xcode`) |
+| `--audit` | Re-run shared-bundle verdicts as isolated source builds and check distinguishing and failing-test agreement (`audit-disagreement` on mismatch; incompatible with `--source-only`) |
 
 ### Execution, Toolchains & Caching
 
@@ -311,8 +313,8 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | `--swift <PATH>` | SwiftPM driver executable (overrides `TMT_SWIFT_DRIVER` and platform default) |
 | `--swift-build-system <SYSTEM>` | Pass `--build-system native` or `--build-system swiftbuild` to SwiftPM |
 | `-j, --jobs <N>` | Concurrency budget `1...64` for SwiftPM builds and isolated source workers (default: `min(4, cores)`) |
-| `--timeout <SECONDS>` | Per-test-run timeout in `(0, 86400]`s (default: adaptive `clamp(5s + 5×baseline, 10s...120s)` for SwiftPM, `120s` for baseline; combined as `--build-timeout + --timeout` for `xcodebuild test`) |
-| `--build-timeout <SECONDS>` | Per-build timeout in `(0, 86400]`s (default: `600`; combined as `--build-timeout + --timeout` for `xcodebuild test`) |
+| `--timeout <SECONDS>` | Per-test-run timeout in `(0, 86400]`s (default: adaptive `clamp(5s + 5×baseline, 10s...120s)`, `120s` for baseline) |
+| `--build-timeout <SECONDS>` | Per-build timeout in `(0, 86400]`s (default: `600`) |
 | `--build-cache <PATH>` | Trusted directory disjoint from `--workspace-root` for reusing validated SwiftPM baseline build artifacts |
 
 ### Baselines, Checkpoints & Output
@@ -323,7 +325,8 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | `--write-baseline <PATH>` | Atomically write current gap and baseline-suppressed candidate IDs to `<PATH>` |
 | `--checkpoint <PATH>` | Persist completed non-incomplete verdicts to a locked journal file (use one file per shard) |
 | `--resume` | Reuse verdicts from `--checkpoint <PATH>` when snapshot, candidates, options, env, and toolchain match |
-| `--format <text\|json\|jsonl\|sarif>` | Output format (default: `text`) |
+| `--format <text\|json\|jsonl\|sarif\|markdown\|html>` | Output format (default: `text`) |
+| `--min-score <PERCENT>` | Require `killed / (killed + unsuppressed gaps) * 100 >= PERCENT` (`0...100`) to exit `0` |
 | `--out <PATH>` | Write the formatted report atomically to `<PATH>` instead of stdout |
 | `--progress` | Print phase transitions and throttled candidate completion progress to stderr |
 | `-h, --help` / `--version` | Show CLI usage or print version |
@@ -354,7 +357,7 @@ See [docs/design/execution.md](docs/design/execution.md) for the execution archi
 
 - **Checkout restoration & external state:** Each test invocation backs up the lane's checkout immediately beforehand and restores it afterward (in source builds, the mutated source file is then restored to its original snapshot), and macOS timeouts/interrupts also stop detached child processes tracked via `libproc`. Keep state outside the checkout (databases, network services, fixed ports, Simulator state) repeatable across runs, and ensure build plugins and tests tolerate directory relocation.
 - **Timing metrics:** `stats.timing` sums task durations within each phase; parallel worker phases can exceed wall-clock `elapsedSeconds`. Always compare end-to-end `elapsedSeconds` across runs.
-- **Xcode qualification:** Xcode projects always use isolated source builds (build and test share the `baseline-xcode` / `source-xcode` phases). The bundled Xcode fixture covers a macOS host XCTest scheme; qualify Simulator lifecycle, UI tests, and physical-device schemes on representative application targets.
+- **Xcode qualification:** Xcode projects separate `build-for-testing` (`baseline-build` / `shared-build` / `source-build`) from `test-without-building` (`baseline-xcode` / `shared-replay` / `source-xcode`), enabling shared-bundle replay via `TEST_RUNNER_TMT_SWIFT_RUN_*` and automatic fallback to isolated source builds for unsupported sites. The bundled Xcode fixture covers a macOS host XCTest scheme; qualify Simulator lifecycle, UI tests, and physical-device schemes on representative application targets.
 
 ---
 

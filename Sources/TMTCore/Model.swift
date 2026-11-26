@@ -172,13 +172,20 @@ public struct Report: Codable, Sendable {
     public let schema = 1
     public let candidates: Int
     public let counts: [String: Int]
+    public let mutationScore: Double?
+    public let minScore: Double?
     public let stats: RunStats
     public let findings: [Finding]
     public let elapsedSeconds: Double
 
-    init(findings: [Finding], stats: RunStats, elapsedSeconds: Double) {
+    init(findings: [Finding], stats: RunStats, elapsedSeconds: Double, minScore: Double? = nil) {
         candidates = findings.count
         counts = Dictionary(grouping: findings, by: { $0.status.rawValue }).mapValues(\.count)
+        let killed = findings.count { $0.status == .killed }
+        let gaps = findings.count { $0.status.gap }
+        let denom = killed + gaps
+        mutationScore = denom > 0 ? (Double(killed) / Double(denom)) * 100.0 : nil
+        self.minScore = minScore
         self.stats = stats
         self.findings = findings
         self.elapsedSeconds = elapsedSeconds
@@ -186,11 +193,15 @@ public struct Report: Codable, Sendable {
 
     public var exitCode: Int32 {
         if findings.contains(where: { $0.status.incomplete }) { return 3 }
+        if let minScore {
+            if let score = mutationScore, score < minScore { return 2 }
+            return 0
+        }
         if findings.contains(where: { $0.status.gap }) { return 2 }
         return 0
     }
 
     enum CodingKeys: String, CodingKey {
-        case schema, candidates, counts, stats, findings, elapsedSeconds
+        case schema, candidates, counts, mutationScore, minScore, stats, findings, elapsedSeconds
     }
 }

@@ -24,7 +24,7 @@ struct ProcessRunner: Sendable {
     func run(_ executable: String, _ arguments: [String], at root: URL, timeout: Double,
              environment extra: [String: String] = [:]) throws -> CommandResult {
         var environment = ProcessInfo.processInfo.environment
-        environment = environment.filter { !$0.key.hasPrefix("TMT_SWIFT_RUN_") }
+        environment = environment.filter { !$0.key.hasPrefix("TMT_SWIFT_RUN_") && !$0.key.hasPrefix("TEST_RUNNER_TMT_SWIFT_RUN_") }
         for (key, value) in extra { environment[key] = value }
         environment["NO_COLOR"] = "1"
         environment["TERM"] = "dumb"
@@ -239,12 +239,20 @@ struct Backend: Sendable {
     }
 
     func build(_ lane: Lane) throws -> CommandResult {
-        try runner.run(swift, swiftArgs("build", lane: lane) + ["--build-tests"], at: lane.project, timeout: buildTimeout)
+        if let xcode {
+            return try lane.withRestoredCheckout {
+                let container = xcode.container.hasSuffix(".xcworkspace") ? "-workspace" : "-project"
+                let args = ["xcodebuild", "build-for-testing", container, xcode.container, "-scheme", xcode.scheme,
+                            "-destination", xcode.destination, "-derivedDataPath", lane.build.path, "-jobs", String(buildJobs)]
+                return try runner.run("/usr/bin/xcrun", args, at: lane.project, timeout: buildTimeout)
+            }
+        }
+        return try runner.run(swift, swiftArgs("build", lane: lane) + ["--build-tests"], at: lane.project, timeout: buildTimeout)
     }
 
     func test(_ lane: Lane, environment: [String: String] = [:], editedFile: String? = nil) throws -> TestResult {
         try lane.withRestoredCheckout {
-            if let xcode { return try xcodeTest(xcode, lane: lane, editedFile: editedFile) }
+            if let xcode { return try xcodeTest(xcode, lane: lane, environment: environment, editedFile: editedFile) }
             let eventLog = lane.root.appendingPathComponent("events-\(UUID().uuidString).jsonl")
             defer { try? FileManager.default.removeItem(at: eventLog) }
             var args = swiftArgs("test", lane: lane) + ["--skip-build", "--event-stream-output-path", eventLog.path]
@@ -284,24 +292,41 @@ struct Backend: Sendable {
         return paths
     }
 
-    private func xcodeTest(_ config: XcodeConfiguration, lane: Lane, editedFile: String?) throws -> TestResult {
+    private func xcodeTest(_ config: XcodeConfiguration, lane: Lane, environment: [String: String], editedFile: String?) throws -> TestResult {
         let bundle = lane.root.appendingPathComponent("result-\(UUID().uuidString).xcresult")
         defer { try? FileManager.default.removeItem(at: bundle) }
         let container = config.container.hasSuffix(".xcworkspace") ? "-workspace" : "-project"
-        var args = ["xcodebuild", "test", container, config.container, "-scheme", config.scheme,
+        var args = ["xcodebuild", "test-without-building", container, config.container, "-scheme", config.scheme,
                     "-destination", config.destination, "-derivedDataPath", lane.build.path,
-                    "-resultBundlePath", bundle.path, "-parallel-testing-enabled", "NO", "-jobs", String(buildJobs)]
+                    "-resultBundlePath", bundle.path, "-parallel-testing-enabled", "NO"]
         if let filter { args.append("-only-testing:\(filter)") }
-        let results = try runner.run("/usr/bin/xcrun", args, at: lane.project, timeout: buildTimeout + testTimeout)
+        var forwarded: [String: String] = [:]
+        for (key, value) in environment {
+            forwarded[key] = value
+            if key.hasPrefix("TMT_SWIFT_RUN_") { forwarded["TEST_RUNNER_\(key)"] = value }
+        }
+        let results = try runner.run("/usr/bin/xcrun", args, at: lane.project, timeout: testTimeout, environment: forwarded)
         if results.timedOut { return TestResult(state: .timedOut, inventory: [], failedTests: [], detail: results.brief) }
+        let trapSignals: Set<Int32> = [SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGSEGV]
+        let traceWriteFailed = results.output.contains("Could not write targeted-mutation-swift trace")
+        let suiteStarted = results.output.contains("Test Suite '") || results.output.contains("Test Case '") ||
+            results.output.contains("◇ Test run started.")
+        let xcodeTrap = !results.success && !traceWriteFailed && suiteStarted && (
+            trapSignals.contains(results.signal) ||
+            results.output.contains("Fatal error:") ||
+            results.output.contains("Swift runtime failure:")
+        )
         func classifyUnconfirmed() -> TestResult {
             if let editedFile, BuildClassifier.verdict(results, file: editedFile, projectRoot: lane.project) == .nonViable {
                 return TestResult(state: .nonViable, inventory: [], failedTests: [], detail: results.brief)
             }
+            if xcodeTrap {
+                return TestResult(state: .crashed, inventory: [], failedTests: ["runtime-trap"], detail: results.brief)
+            }
             return TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: results.brief)
         }
         guard results.signal == 0 else {
-            return TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: results.brief)
+            return classifyUnconfirmed()
         }
         let summary = try runner.run("/usr/bin/xcrun", ["xcresulttool", "get", "test-results", "summary", "--path", bundle.path],
                                      at: lane.project, timeout: 30)
@@ -325,8 +350,10 @@ struct Backend: Sendable {
             return classifyUnconfirmed()
         }
         let state: TestState = results.success && metrics.failedTests == 0 ? .passed :
-            !results.success && !failures.isEmpty ? .failed : .unconfirmed
-        return TestResult(state: state, inventory: inventory, failedTests: failures.sorted(), detail: results.brief)
+            !results.success && !failures.isEmpty ? .failed :
+            xcodeTrap ? .crashed : .unconfirmed
+        let outFailures = state == .crashed && failures.isEmpty ? ["runtime-trap"] : failures.sorted()
+        return TestResult(state: state, inventory: inventory, failedTests: outFailures, detail: results.brief)
     }
 }
 

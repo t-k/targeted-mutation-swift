@@ -1,7 +1,7 @@
 import Foundation
 
 public enum OutputFormat: String, Sendable {
-    case text, json, jsonl, sarif
+    case text, json, jsonl, sarif, markdown, html
 }
 
 public enum Reporting {
@@ -10,10 +10,13 @@ public enum Reporting {
         case .json: return try json(report, pretty: true)
         case .jsonl:
             var output = try json(JSONLHeader(schema: report.schema, candidates: report.candidates, exitCode: report.exitCode,
+                                             mutationScore: report.mutationScore, minScore: report.minScore,
                                              stats: report.stats, elapsedSeconds: report.elapsedSeconds, counts: report.counts))
             for item in report.findings { output.append(try json(item)) }
             return output
         case .sarif: return try sarif(report)
+        case .markdown: return markdown(report)
+        case .html: return html(report)
         case .text:
             var lines: [String] = []
             for finding in report.findings where finding.status.gap || finding.status.incomplete {
@@ -24,7 +27,12 @@ public enum Reporting {
                 if finding.status.gap, let suggestion = item.suggestion { lines.append("  Suggested test  \(safe(suggestion))") }
             }
             let counts = report.counts.keys.sorted().map { "\($0)=\(report.counts[$0, default: 0])" }.joined(separator: " ")
-            lines.append("\(report.candidates) candidates in \(String(format: "%.3f", report.elapsedSeconds))s  \(counts)")
+            var summaryLine = "\(report.candidates) candidates in \(String(format: "%.3f", report.elapsedSeconds))s  \(counts)"
+            if let score = report.mutationScore {
+                let minText = report.minScore.map { String(format: " (min %.1f%%)", $0) } ?? ""
+                summaryLine += String(format: "  score %.1f%%%@", score, minText)
+            }
+            lines.append(summaryLine)
             lines.append("Builds \(report.stats.builds), binary replays \(report.stats.mutationReplays), source runs \(report.stats.sourceRuns), resumed \(report.stats.resumed)")
             if let reused = report.stats.reusedEdits { lines.append("Identical edits reused \(reused)") }
             if let cache = report.stats.buildCache { lines.append("Baseline build cache \(cache)") }
@@ -52,7 +60,7 @@ public enum Reporting {
             var output = Data()
             for item in candidates { output.append(try json(item)) }
             return output
-        case .sarif: throw TMTError("SARIF requires evaluated findings")
+        case .sarif, .markdown, .html: throw TMTError("\(format.rawValue.uppercased()) requires evaluated findings")
         }
     }
 
@@ -90,6 +98,8 @@ public enum Reporting {
         let schema: Int
         let candidates: Int
         let exitCode: Int32
+        let mutationScore: Double?
+        let minScore: Double?
         let stats: RunStats
         let elapsedSeconds: Double
         let counts: [String: Int]
@@ -186,5 +196,126 @@ public enum Reporting {
             options: [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes])
         data.append(10)
         return data
+    }
+
+    private static func mdCell(_ text: String) -> String {
+        var out = ""
+        for ch in safe(text) {
+            switch ch {
+            case "\\": out += "\\\\"
+            case "|": out += "\\|"
+            case "`": out += "'"
+            case "<": out += "&lt;"
+            case ">": out += "&gt;"
+            case "[": out += "\\["
+            case "]": out += "\\]"
+            default: out.append(ch)
+            }
+        }
+        return out
+    }
+
+    private static func markdown(_ report: Report) -> Data {
+        var lines: [String] = ["# Targeted Mutation Testing Report", ""]
+        let scoreText = report.mutationScore.map { String(format: "%.1f%%", $0) } ?? "N/A"
+        let gateText = report.minScore.map { String(format: " (min %.1f%%)", $0) } ?? ""
+        lines.append("| Metric | Value |")
+        lines.append("| --- | --- |")
+        lines.append("| Mutation score | \(scoreText)\(gateText) |")
+        lines.append("| Candidates | \(report.candidates) |")
+        lines.append("| Elapsed | \(String(format: "%.3f", report.elapsedSeconds))s |")
+        lines.append("| Builds / Shared replays / Source runs | \(report.stats.builds) / \(report.stats.mutationReplays) / \(report.stats.sourceRuns) |")
+        for key in report.counts.keys.sorted() {
+            lines.append("| `\(key)` | \(report.counts[key, default: 0]) |")
+        }
+        let actionable = report.findings.filter { $0.status.gap || $0.status.incomplete }
+        lines.append("")
+        if actionable.isEmpty {
+            lines.append("No unsuppressed test gaps or incomplete verdicts.")
+        } else {
+            lines.append("## Findings (\(actionable.count))")
+            lines.append("")
+            lines.append("| Location | Status | Rule | Edit | Guidance / Detail |")
+            lines.append("| --- | --- | --- | --- | --- |")
+            for f in actionable {
+                let c = f.candidate
+                let loc = "`\(mdCell(c.file)):\(c.line):\(c.column)`"
+                let edit = "`\(mdCell(c.before))` → `\(mdCell(c.after))`"
+                let note = [f.detail.map { String($0.prefix(200)) }, f.status.gap ? c.suggestion : nil]
+                    .compactMap { $0 }.map(mdCell).joined(separator: " — ")
+                lines.append("| \(loc) | `\(f.status.rawValue)` | `\(mdCell(c.rule))` | \(edit) | \(note) |")
+            }
+        }
+        return Data((lines.joined(separator: "\n") + "\n").utf8)
+    }
+
+    private static func htmlEscape(_ text: String) -> String {
+        var out = ""
+        out.reserveCapacity(text.count)
+        for ch in text {
+            switch ch {
+            case "&": out += "&amp;"
+            case "<": out += "&lt;"
+            case ">": out += "&gt;"
+            case "\"": out += "&quot;"
+            case "'": out += "&#39;"
+            default: out.append(ch)
+            }
+        }
+        return out
+    }
+
+    private static func html(_ report: Report) -> Data {
+        let scoreText = report.mutationScore.map { String(format: "%.1f%%", $0) } ?? "N/A"
+        let gateText = report.minScore.map { String(format: " / min %.1f%%", $0) } ?? ""
+        var rows = ""
+        for f in report.findings {
+            let c = f.candidate
+            let status = f.status.rawValue
+            let cls = f.status == .killed ? "killed" : f.status.gap ? "gap" : f.status.incomplete ? "incomplete" : "other"
+            let note = [f.detail.map { String($0.prefix(300)) }, f.status.gap ? c.suggestion : nil].compactMap { $0 }.joined(separator: " — ")
+            rows += "<tr data-status=\"\(htmlEscape(status))\" class=\"\(cls)\">" +
+                "<td><code>\(htmlEscape(c.file)):\(c.line):\(c.column)</code></td>" +
+                "<td><span class=\"badge \(cls)\">\(htmlEscape(status))</span></td>" +
+                "<td><code>\(htmlEscape(c.rule))</code></td>" +
+                "<td><code>\(htmlEscape(c.before))</code> &rarr; <code>\(htmlEscape(c.after))</code></td>" +
+                "<td>\(htmlEscape(note))</td></tr>\n"
+        }
+        let doc = """
+        <!DOCTYPE html>
+        <html lang="en"><head><meta charset="utf-8"><title>targeted-mutation-swift report</title>
+        <style>
+        body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;margin:24px;color:#1f2328;background:#fff}
+        .cards{display:flex;gap:12px;flex-wrap:wrap;margin:16px 0}
+        .card{border:1px solid #d0d7de;border-radius:8px;padding:12px 16px;min-width:140px}
+        .card h3{margin:0 0 4px;font-size:12px;color:#57606a;text-transform:uppercase}
+        .card p{margin:0;font-size:20px;font-weight:600}
+        table{border-collapse:collapse;width:100%;margin-top:16px;font-size:13px}
+        th,td{border:1px solid #d0d7de;padding:8px;text-align:left;vertical-align:top}
+        th{background:#f6f8fa}
+        .badge{padding:2px 8px;border-radius:12px;font-weight:600;font-size:12px}
+        .badge.killed{background:#dafbe1;color:#116329}
+        .badge.gap{background:#fff8c5;color:#9a6700}
+        .badge.incomplete{background:#ffebe9;color:#cf222e}
+        .badge.other{background:#eaeef2;color:#57606a}
+        </style></head><body>
+        <h1>targeted-mutation-swift</h1>
+        <div class="cards">
+        <div class="card"><h3>Mutation Score</h3><p>\(htmlEscape(scoreText + gateText))</p></div>
+        <div class="card"><h3>Candidates</h3><p>\(report.candidates)</p></div>
+        <div class="card"><h3>Elapsed</h3><p>\(String(format: "%.3f", report.elapsedSeconds))s</p></div>
+        <div class="card"><h3>Builds / Replays / Source</h3><p>\(report.stats.builds) / \(report.stats.mutationReplays) / \(report.stats.sourceRuns)</p></div>
+        </div>
+        <label>Filter: <select onchange="for(const r of document.querySelectorAll('tbody tr')){r.style.display=!this.value||r.className===this.value?'':'none'}">
+        <option value="">All (\(report.findings.count))</option>
+        <option value="gap">Gaps only</option>
+        <option value="incomplete">Incomplete only</option>
+        <option value="killed">Killed only</option>
+        </select></label>
+        <table><thead><tr><th>Location</th><th>Status</th><th>Rule</th><th>Edit</th><th>Detail / Guidance</th></tr></thead>
+        <tbody>
+        \(rows)</tbody></table></body></html>
+        """
+        return Data((doc + "\n").utf8)
     }
 }

@@ -188,3 +188,58 @@ import Testing
     )
     #expect(TestResult.parse(traceFailure).state == .unconfirmed)
 }
+
+@Test func minScoreGateAndMarkdownHtmlReportsEscapeUntrustedText() throws {
+    let candidates = try Scanner.scan(file: "Sources/A<script>.swift", source: "func ok(_ x: Int) -> Bool { return x >= 10 }", full: false)
+    try #require(candidates.count >= 2)
+    let findings = [
+        Finding(candidates[0], .killed, "replayed"),
+        Finding(candidates[1], .survivor, "source-replay", "detail <img onerror=alert(1)> | pipe")
+    ]
+    let passGate = Report(findings: findings, stats: RunStats(), elapsedSeconds: 1.5, minScore: 50.0)
+    #expect(passGate.mutationScore == 50.0)
+    #expect(passGate.exitCode == 0)
+
+    let failGate = Report(findings: findings, stats: RunStats(), elapsedSeconds: 1.5, minScore: 80.0)
+    #expect(failGate.exitCode == 2)
+
+    let incompleteGate = Report(findings: findings + [Finding(candidates[0], .timeout, "source-replay")],
+                                stats: RunStats(), elapsedSeconds: 1.5, minScore: 0.0)
+    #expect(incompleteGate.exitCode == 3)
+
+    let md = String(decoding: try Reporting.report(failGate, as: .markdown), as: UTF8.self)
+    #expect(md.contains("50.0% (min 80.0%)"))
+    #expect(md.contains("\\| pipe"))
+    #expect(md.contains("&lt;img onerror=alert(1)&gt;"))
+    #expect(!md.contains("<img onerror"))
+
+    let html = String(decoding: try Reporting.report(failGate, as: .html), as: UTF8.self)
+    #expect(html.contains("&lt;script&gt;"))
+    #expect(html.contains("&lt;img onerror=alert(1)&gt;"))
+    #expect(!html.contains("<script>"))
+    #expect(!html.contains("<img onerror"))
+}
+
+@Test func memberComparisonsAndConditionBooleansReceiveSharedSchema() throws {
+    let source = """
+    struct Box {
+        let count: Int
+        let ready: Bool
+        let enabled: Bool
+        func check(_ limit: Int) -> Int {
+            if self.count >= limit { return 1 }
+            if ready && enabled { return 2 }
+            if !ready { return 3 }
+            return 0
+        }
+    }
+    """
+    let items = try Scanner.scan(file: "Box.swift", source: source, full: true)
+    let memberCmp = try #require(items.first { $0.line == 6 && $0.rule == "comparison-boundary" })
+    #expect(memberCmp.schema != nil)
+    #expect(memberCmp.schema?.integerParameter == nil)
+    let condLogical = try #require(items.first { $0.line == 7 && $0.rule == "logical-operator" })
+    #expect(condLogical.schema != nil)
+    let condNot = try #require(items.first { $0.line == 8 && $0.rule == "remove-not" })
+    #expect(condNot.schema != nil)
+}
