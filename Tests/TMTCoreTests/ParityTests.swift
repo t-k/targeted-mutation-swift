@@ -138,7 +138,9 @@ private func scan(_ source: String, full: Bool = true) throws -> [Candidate] {
         }
     }
     """
-    #expect(try scan(source).allSatisfy { !$0.rule.hasPrefix("apple-") })
+    let edits = try scan(source).filter { $0.rule.hasPrefix("apple-") }
+    #expect(edits.count == 2)
+    #expect(edits.allSatisfy { $0.rule == "apple-continuation-resume-removal" && $0.line == 8 })
 }
 
 @Test func discardedCallsPreserveCaseBodiesAndContextualClosures() throws {
@@ -154,4 +156,115 @@ private func scan(_ source: String, full: Bool = true) throws -> [Candidate] {
     #expect(try call.applying(to: source).contains("case 0: (); default: break"))
     #expect(changes.contains { $0.before == "try await load()" && $0.rule == "return-value" && $0.after == "0" })
     #expect(!changes.contains { $0.before == "try await load()" && $0.rule == "remove-call" })
+}
+
+@Test func competitionWrittenReturnsAndWrappedBooleanInitializers() throws {
+    let source = """
+    func part() -> (Swift.Substring) { text.dropFirst() }
+    func size() -> CGFloat { return preferredSize() }
+    func length() -> (Double) { return preferredLength() }
+    let grouped = (left && right)
+    let negated = (!left)
+    let effectful = (try await first() || second())
+    let nullable: Optional<Bool> = (left === right)
+    let unrelated: Other = (left && right)
+    func optional(_ left: Bool, _ right: Bool) -> Bool? { left && right }
+    """
+    let changes = try scan(source)
+    let returns = changes.filter { $0.rule == "return-value" }
+    #expect(returns.contains { $0.before == "text.dropFirst()" && $0.after == "\"\"" })
+    #expect(returns.contains { $0.before == "preferredSize()" && $0.after == "0" })
+    #expect(returns.contains { $0.before == "preferredLength()" && $0.after == "0" })
+    #expect(Set(returns.filter { $0.line == 9 }.map(\.after)) == ["nil", "true", "false"])
+    let values = changes.filter { $0.rule == "boolean-value" }
+    for expression in ["(left && right)", "(!left)", "(try await first() || second())", "(left === right)"] {
+        #expect(Set(values.filter { $0.before == expression && $0.line != 8 }.map(\.after)) == ["true", "false"], "\(expression)")
+    }
+    #expect(values.allSatisfy { $0.line != 8 && $0.schema == nil })
+}
+
+@Test func accessibilityLabelRemovalIncludesTheEnabledOverload() throws {
+    let source = """
+    let labeled = view.accessibilityLabel(Text("Close"), isEnabled: enabled).padding()
+    """
+    let changes = try scan(source)
+    let edit = try #require(changes.first { $0.rule == "apple-accessibility-label-removal" })
+    #expect(try edit.applying(to: source) == "let labeled = view.padding()")
+}
+
+@Test func hitAreaRemovalFollowsButtonReceiversAndNestedLabels() throws {
+    let source = """
+    SwiftUI.Button("Open", action: open).padding().contentShape(SwiftUI.Rectangle())
+    Button(action: open) { HStack { Text("Open").contentShape(Rectangle()) } }
+    Button { Text("Action").contentShape(Rectangle()) } label: { Text("Label") }
+    HStack { Text("Outside").contentShape(Rectangle()) }
+    Button(action: open) { Text("Open").onAppear { remember(Text("Callback").contentShape(Rectangle())) } }
+    """
+    let edits = try scan(source).filter { $0.rule == "apple-hit-area-shape-removal" }
+    #expect(Set(edits.map(\.line)) == [1, 2])
+    #expect(Set(edits.map(\.after)) == ["SwiftUI.Button(\"Open\", action: open).padding()", "Text(\"Open\")"])
+}
+
+@Test func discardOfMultipleEffectsAndRequiredDelegation() throws {
+    let source = """
+    func record(_ f: () -> Int, _ g: () -> Int) {
+        _ = (f(), g())
+        finish()
+    }
+    class Derived: Base {
+        override init(_ n: Int) { super.init(n) }
+        convenience init() { self.init(0) }
+    }
+    """
+    let edits = try scan(source).filter { $0.rule == "remove-call" }
+    #expect(edits.contains { $0.before == "_ = (f(), g())" && $0.after.isEmpty })
+    #expect(!edits.contains { $0.before.contains(".init(") })
+}
+
+@Test func continuationResumesInDistinctBranchesProduceEdits() throws {
+    let source = """
+    func read(_ ready: Bool) async -> Int {
+        await withCheckedContinuation { current in
+            if ready { current.resume(returning: 1) } else { current.resume(returning: 2) }
+        }
+    }
+    func sole(_ ready: Bool, _ task: URLSessionTask) async -> Int {
+        await withCheckedContinuation { current in
+            if ready { current.resume(returning: 3) } else { task.resume() }
+        }
+    }
+    func shadow(_ ready: Bool, _ task: URLSessionTask) async -> Int {
+        await withCheckedContinuation { current in
+            if ready { current.resume(returning: 4) } else { let current = task; current.resume() }
+        }
+    }
+    """
+    let edits = try scan(source).filter { $0.rule == "apple-continuation-resume-removal" }
+    #expect(Set(edits.map(\.before)) == ["current.resume(returning: 1)", "current.resume(returning: 2)"])
+    #expect(edits.allSatisfy { $0.after == "()" && $0.schema == nil })
+}
+
+@Test func optionalReturnKeepsExistingComparisonConstants() throws {
+    let source = "func f(_ number: Int) -> Bool? { return number > 4 }"
+    let edits = try scan(source).filter { $0.before == "number > 4" }
+    #expect(Set(edits.filter { $0.rule == "comparison-constant" }.map(\.after)) == ["true", "false"])
+    #expect(edits.filter { $0.rule == "return-value" }.map(\.after) == ["nil"])
+}
+
+@Test func continuationPeerIgnoresAnImplicitCatchErrorAndUnrelatedShadow() throws {
+    let source = """
+    func implicitCatch() async -> Int {
+        await withCheckedContinuation { error in
+            do { try f(); error.resume(returning: 1) } catch { error.resume() }
+        }
+    }
+    func unrelatedShadow(_ ready: Bool) async -> Int {
+        await withCheckedContinuation { current in
+            do { let current = 0; inspect(current) }
+            if ready { current.resume(returning: 2) } else { current.resume(returning: 3) }
+        }
+    }
+    """
+    let edits = try scan(source).filter { $0.rule == "apple-continuation-resume-removal" }
+    #expect(Set(edits.map(\.before)) == ["current.resume(returning: 2)", "current.resume(returning: 3)"])
 }

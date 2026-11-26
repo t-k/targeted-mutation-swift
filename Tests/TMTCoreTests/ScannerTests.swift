@@ -69,3 +69,33 @@ import Testing
     #expect(before.first?.id == after.last?.id)
     #expect(before.first?.id != after.first?.id)
 }
+
+@Test func fullEditsReuseAnEligibleComparisonSite() throws {
+    let source = """
+    func explicit(_ x: Int) -> Bool { return x >= 4 }
+    func implicit(_ x: Int) -> Bool { x >= 4 }
+    func branch(_ x: Int) -> Int { if x >= 4 { return 1 }; return 2 }
+    func local(_ x: Int) -> Bool { let y = transform(x); return y >= 4 }
+    func optional(_ x: Int) -> Bool? { x >= 4 }
+    let closure: (Int) -> Bool = { x in x >= 4 }
+    func independent(_ x: Int) -> Bool { return x >= 4 || x >= 9 }
+    """
+    let candidates = try Scanner.scan(file: "Rules.swift", source: source, full: true)
+    for line in 1...4 {
+        let boundary = try #require(candidates.first { $0.line == line && $0.rule == "comparison-boundary" })
+        let site = try #require(boundary.schema)
+        let literal = candidates.filter { $0.line == line && $0.before == "4" && $0.rule == "integer-literal" }
+        #expect(Set(literal.map(\.after)) == ["0", "1"])
+        #expect(literal.allSatisfy { $0.schema == site })
+        let constants = candidates.filter { $0.line == line && $0.rule == "return-value" && $0.before.hasSuffix(">= 4") }
+        if line <= 2 {
+            #expect(Set(constants.map(\.after)) == ["true", "false"])
+            #expect(constants.allSatisfy { $0.schema == site })
+        } else {
+            #expect(constants.allSatisfy { $0.schema == nil })
+        }
+    }
+    let condition = try #require(candidates.first { $0.line == 3 && $0.rule == "condition-negation" })
+    #expect(condition.schema != nil)
+    #expect(candidates.filter { $0.rule == "condition-constant" || $0.line >= 5 }.allSatisfy { $0.schema == nil })
+}

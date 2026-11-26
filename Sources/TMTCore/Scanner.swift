@@ -41,7 +41,8 @@ private final class Catalogue: SyntaxVisitor {
     private let full: Bool
     private let directives: [Int: (reason: String, standalone: Bool)]
     private var occurrences: [String: Int] = [:]
-    private var supplemental: [(ParityEdit, Syntax)] = []
+    private var supplemental: [(ParityEdit, Syntax, SchemaSite?)] = []
+    private var continuationSites: [SyntaxIdentifier: Set<SyntaxIdentifier>] = [:]
     private(set) var candidates: [Candidate] = []
 
     init(tree: SourceFileSyntax, file: String, source: String, full: Bool) {
@@ -104,17 +105,19 @@ private final class Catalogue: SyntaxVisitor {
             schema: schema))
     }
 
-    private func queue(_ edits: [ParityEdit], in context: some SyntaxProtocol) {
-        for edit in edits { supplemental.append((edit, Syntax(context))) }
+    private func queue(_ edits: [ParityEdit], in context: some SyntaxProtocol, returnSchema: SchemaSite? = nil) {
+        for edit in edits {
+            supplemental.append((edit, Syntax(context), edit.rule == "return-value" ? returnSchema : nil))
+        }
     }
 
     func appendSupplementalEdits() {
         guard !supplemental.isEmpty else { return }
         var seen = Set(candidates.map { EditIdentity(bytes: $0.start..<$0.end, replacement: $0.after) })
-        for (edit, context) in supplemental {
+        for (edit, context, schema) in supplemental {
             let identity = EditIdentity(bytes: edit.bytes, replacement: edit.replacement)
             guard seen.insert(identity).inserted else { continue }
-            add(edit.bytes, rule: edit.rule, after: edit.replacement, suggestion: edit.suggestion, context: context)
+            add(edit.bytes, rule: edit.rule, after: edit.replacement, schema: schema, suggestion: edit.suggestion, context: context)
         }
     }
 
@@ -254,6 +257,19 @@ private final class Catalogue: SyntaxVisitor {
                           threshold: observation ? right.trimmedDescription : nil)
     }
 
+    private func comparisonSchema(for expression: ExprSyntax, soleReturn: Bool = false) -> SchemaSite? {
+        guard let sequence = expression.as(SequenceExprSyntax.self), sequence.elements.count == 3,
+              let left = sequence.elements.first, let right = sequence.elements.last,
+              let symbol = sequence.elements.dropFirst().first?.as(BinaryOperatorExprSyntax.self)?.operator.text,
+              Self.complements[symbol] != nil else { return nil }
+        if soleReturn {
+            guard let statements = enclosingFunction(sequence)?.body?.statements, statements.count == 1,
+                  let item = statements.first?.item,
+                  item.id == sequence.id || item.as(ReturnStmtSyntax.self)?.expression?.id == sequence.id else { return nil }
+        }
+        return schema(for: sequence, left: left, right: right, symbol: symbol)
+    }
+
     private func safeOperand(_ node: ExprSyntax) -> Bool {
         node.is(DeclReferenceExprSyntax.self) || node.is(IntegerLiteralExprSyntax.self) ||
         node.is(FloatLiteralExprSyntax.self) || node.is(BooleanLiteralExprSyntax.self) ||
@@ -286,7 +302,10 @@ private final class Catalogue: SyntaxVisitor {
 
     override func visit(_ node: IntegerLiteralExprSyntax) -> SyntaxVisitorContinueKind {
         if full {
-            for new in ["0", "1"] { append(node, rule: "integer-literal", after: new) }
+            let site = node.parent?.parent?.as(SequenceExprSyntax.self).flatMap { sequence in
+                sequence.elements.last?.id == node.id ? comparisonSchema(for: ExprSyntax(sequence)) : nil
+            }
+            for new in ["0", "1"] { append(node, rule: "integer-literal", after: new, schema: site) }
         }
         return .visitChildren
     }
@@ -321,7 +340,8 @@ private final class Catalogue: SyntaxVisitor {
                 append(expression, rule: "condition-constant", after: value,
                        suggestion: TestGuidance.condition(expression.trimmedDescription, replacedWith: value))
             }
-            append(expression, rule: "condition-negation", after: "!(\(expression.trimmedDescription))")
+            append(expression, rule: "condition-negation", after: "!(\(expression.trimmedDescription))",
+                   schema: comparisonSchema(for: expression))
         }
         return .visitChildren
     }
@@ -366,7 +386,13 @@ private final class Catalogue: SyntaxVisitor {
     }
 
     override func visit(_ node: CodeBlockItemSyntax) -> SyntaxVisitorContinueKind {
-        if full { queue(ParityEdits.statement(node), in: node) }
+        if full {
+            let edits = ParityEdits.statement(node, continuationSites: &continuationSites)
+            let site = edits.contains { $0.rule == "return-value" } ? node.item.as(ExprSyntax.self).flatMap {
+                comparisonSchema(for: $0, soleReturn: true)
+            } : nil
+            queue(edits, in: node, returnSchema: site)
+        }
         return .visitChildren
     }
 
@@ -414,7 +440,9 @@ private final class Catalogue: SyntaxVisitor {
         guard full, let expression = node.expression, let type = ParityEdits.returnType(at: Syntax(node)) else {
             return .visitChildren
         }
-        for replacement in ParityEdits.neutralValues(type) { append(expression, rule: "return-value", after: replacement) }
+        let replacements = ParityEdits.returnValues(type, expression: expression)
+        let site = replacements == ["true", "false"] ? comparisonSchema(for: expression, soleReturn: true) : nil
+        for replacement in replacements { append(expression, rule: "return-value", after: replacement, schema: site) }
         return .visitChildren
     }
 

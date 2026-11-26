@@ -27,6 +27,11 @@ struct ParityEdit {
 
 enum ParityEdits {
     private static let comparisons: Set<String> = ["<", "<=", ">", ">=", "==", "!="]
+    private static let booleanOperators: Set<String> = ["&&", "||", "===", "!=="]
+    private static let viewEventModifiers: Set<String> = [
+        "onAppear", "onDisappear", "onChange", "onReceive", "onSubmit", "onOpenURL", "onTapGesture",
+        "onLongPressGesture", "task"
+    ]
     private static let continuations: Set<String> = [
         "withCheckedContinuation", "withCheckedThrowingContinuation", "withUnsafeContinuation", "withUnsafeThrowingContinuation"
     ]
@@ -44,9 +49,9 @@ enum ParityEdits {
                 else { return [] }
             }
             let standardComparison = comparisons.contains(op) && !isStatement
-            let logicalInitializer = inferredBoolean && ["&&", "||", "===", "!=="].contains(op)
-            if standardComparison || logicalInitializer,
-               !elements[0].is(TryExprSyntax.self), !elements[0].is(AwaitExprSyntax.self) {
+            let logicalInitializer = inferredBoolean && booleanOperators.contains(op)
+            if logicalInitializer || (standardComparison &&
+                (inferredBoolean || (!elements[0].is(TryExprSyntax.self) && !elements[0].is(AwaitExprSyntax.self)))) {
                 let rule = standardComparison ? "comparison-constant" : "boolean-value"
                 return ["true", "false"].map { ParityEdit(node, rule, $0,
                     suggestion: TestGuidance.condition(node.trimmedDescription, replacedWith: $0)) }
@@ -58,7 +63,7 @@ enum ParityEdits {
             $0.is(UnresolvedTernaryExprSyntax.self) ||
                 $0.as(BinaryOperatorExprSyntax.self).map {
                     $0.operator.text == "??" || comparisons.contains($0.operator.text) ||
-                        (inferredBoolean && ["&&", "||", "===", "!=="].contains($0.operator.text))
+                        (inferredBoolean && booleanOperators.contains($0.operator.text))
                 } == true
         }
         guard relevant, let folded = try? OperatorTable.standardOperators.foldSingle(node),
@@ -68,19 +73,20 @@ enum ParityEdits {
         collector.walk(folded)
         let root = peeled(folded)
         let logical = root.as(InfixOperatorExprSyntax.self)?.operator.as(BinaryOperatorExprSyntax.self)?.operator.text
-        if inferredBoolean, let logical, ["&&", "||", "===", "!=="].contains(logical) {
+        if inferredBoolean, let logical, booleanOperators.contains(logical) {
             collector.edits += ["true", "false"].map { ParityEdit(root, "boolean-value", $0, offset: offset) }
         }
         return collector.edits
     }
 
     static func neutralValues(_ type: TypeSyntax) -> [String] {
+        let type = ungrouped(type)
         let name = type.as(IdentifierTypeSyntax.self)?.name.text ??
             type.as(MemberTypeSyntax.self).flatMap { $0.baseType.trimmedDescription == "Swift" ? $0.name.text : nil }
         switch name {
         case "Bool": return ["true", "false"]
-        case "String": return ["\"\""]
-        case "Int", "Int8", "Int16", "Int32", "Int64", "Int128", "Double", "Float", "Float16": return ["0", "1", "-1"]
+        case "String", "Substring": return ["\"\""]
+        case "Int", "Int8", "Int16", "Int32", "Int64", "Int128", "Double", "Float", "Float16", "CGFloat": return ["0", "1", "-1"]
         case "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "UInt128": return ["0", "1"]
         case "Optional": return ["nil"]
         case "Array", "Set": return ["[]"]
@@ -91,6 +97,19 @@ enum ParityEdits {
             if type.is(DictionaryTypeSyntax.self) { return ["[:]"] }
             return []
         }
+    }
+
+    static func returnValues(_ type: TypeSyntax, expression: ExprSyntax) -> [String] {
+        let writtenType = ungrouped(type)
+        let replacements = neutralValues(type)
+        if type.id != writtenType.id, replacements == ["true", "false"], hasComparisonConstantEdits(expression) {
+            return []
+        }
+        if let wrapped = optionalType(writtenType), neutralValues(wrapped) == ["true", "false"],
+           booleanExpression(expression), !hasComparisonConstantEdits(expression) {
+            return replacements + ["true", "false"]
+        }
+        return replacements
     }
 
     static func returnType(at node: Syntax) -> TypeSyntax? {
@@ -115,12 +134,65 @@ enum ParityEdits {
 
     static func binding(_ binding: PatternBindingSyntax) -> [ParityEdit] {
         guard let value = binding.initializer?.value else { return [] }
-        let explicitBool = binding.typeAnnotation.map { neutralValues($0.type) == ["true", "false"] } == true
-        let inferredBool = binding.typeAnnotation == nil && value.as(PrefixOperatorExprSyntax.self)?.operator.text == "!"
-        return explicitBool || inferredBool ? ["true", "false"].map { ParityEdit(value, "boolean-value", $0) } : []
+        if let annotation = binding.typeAnnotation?.type {
+            let type = ungrouped(annotation)
+            if neutralValues(type) != ["true", "false"] {
+                guard let wrapped = optionalType(type), neutralValues(wrapped) == ["true", "false"],
+                      booleanExpression(value), !hasComparisonConstantEdits(value) else { return [] }
+            } else if annotation.id != type.id, hasComparisonConstantEdits(value) {
+                return []
+            }
+        } else {
+            // Direct sequences are already visited by sequence(_:elements:).
+            guard !value.is(SequenceExprSyntax.self), booleanExpression(value) else { return [] }
+        }
+        return ["true", "false"].map { ParityEdit(value, "boolean-value", $0) }
     }
 
-    static func statement(_ statement: CodeBlockItemSyntax) -> [ParityEdit] {
+    private static func ungrouped(_ type: TypeSyntax) -> TypeSyntax {
+        guard let tuple = type.as(TupleTypeSyntax.self), tuple.elements.count == 1, let item = tuple.elements.first,
+              item.firstName == nil, item.secondName == nil, item.inoutKeyword == nil,
+              item.ellipsis == nil, item.trailingComma == nil else { return type }
+        return ungrouped(item.type)
+    }
+
+    private static func optionalType(_ type: TypeSyntax) -> TypeSyntax? {
+        if let optional = type.as(OptionalTypeSyntax.self) { return optional.wrappedType }
+        if let optional = type.as(ImplicitlyUnwrappedOptionalTypeSyntax.self) { return optional.wrappedType }
+        if let named = type.as(IdentifierTypeSyntax.self), named.name.text == "Optional" {
+            return named.genericArgumentClause?.arguments.first?.argument.as(TypeSyntax.self)
+        }
+        if let qualified = type.as(MemberTypeSyntax.self), qualified.name.text == "Optional",
+           qualified.baseType.trimmedDescription == "Swift" {
+            return qualified.genericArgumentClause?.arguments.first?.argument.as(TypeSyntax.self)
+        }
+        return nil
+    }
+
+    private static func booleanExpression(_ value: ExprSyntax) -> Bool {
+        let expression = peeled(value)
+        if let tuple = expression.as(TupleExprSyntax.self), tuple.elements.count == 1, let item = tuple.elements.first,
+           item.label == nil, item.trailingComma == nil {
+            return booleanExpression(item.expression)
+        }
+        if expression.as(PrefixOperatorExprSyntax.self)?.operator.text == "!" { return true }
+        guard let sequence = expression.as(SequenceExprSyntax.self),
+              let folded = try? OperatorTable.standardOperators.foldSingle(sequence),
+              let root = peeled(folded).as(InfixOperatorExprSyntax.self),
+              let symbol = root.operator.as(BinaryOperatorExprSyntax.self)?.operator.text else { return false }
+        return comparisons.contains(symbol) || booleanOperators.contains(symbol)
+    }
+
+    private static func hasComparisonConstantEdits(_ value: ExprSyntax) -> Bool {
+        guard let expression = value.as(SequenceExprSyntax.self) else { return false }
+        let range = ParityEdit.range(value)
+        return sequence(expression, elements: Array(expression.elements)).contains {
+            $0.rule == "comparison-constant" && $0.bytes == range
+        }
+    }
+
+    static func statement(_ statement: CodeBlockItemSyntax,
+                          continuationSites: inout [SyntaxIdentifier: Set<SyntaxIdentifier>]) -> [ParityEdit] {
         if let guardStmt = statement.item.as(GuardStmtSyntax.self) {
             return cancellationGuard(guardStmt, statement: statement)
         }
@@ -134,15 +206,12 @@ enum ParityEdits {
             } == true)
         let result = isImplicitReturn ? returnType(at: Syntax(statement)) : nil
         if let result {
-            edits += neutralValues(result).map { ParityEdit(expression, "return-value", $0) }
+            edits += returnValues(result, expression: expression).map { ParityEdit(expression, "return-value", $0) }
         }
         if let sequence = peeled(expression).as(SequenceExprSyntax.self) {
             let elements = Array(sequence.elements)
             if elements.count == 3, elements[0].is(DiscardAssignmentExprSyntax.self), elements[1].is(AssignmentExprSyntax.self) {
-                let discard = peeled(elements[2])
-                if discard.is(MemberAccessExprSyntax.self) || discard.is(SubscriptCallExprSyntax.self) ||
-                    discard.is(DeclReferenceExprSyntax.self) ||
-                    discard.as(FunctionCallExprSyntax.self).map(canRemoveCall) == true {
+                if canRemoveDiscard(elements[2]) {
                     if list.count == 1, list.parent?.is(SwitchCaseSyntax.self) == true {
                         edits.append(ParityEdit(expression, "remove-call", "()"))
                     } else {
@@ -152,7 +221,7 @@ enum ParityEdits {
             }
         } else if let call = peeled(expression).as(FunctionCallExprSyntax.self) {
             if let member = call.calledExpression.as(MemberAccessExprSyntax.self), member.declName.baseName.text == "resume" {
-                if canRemoveResume(call, receiver: member.base, list: list) {
+                if canRemoveResume(call, receiver: member.base, list: list, continuationSites: &continuationSites) {
                     edits.append(ParityEdit(expression, "apple-continuation-resume-removal", "()"))
                 }
             } else if canRemoveCall(call), list.parent?.is(SourceFileSyntax.self) != true,
@@ -170,15 +239,31 @@ enum ParityEdits {
     }
 
     private static func canRemoveCall(_ call: FunctionCallExprSyntax) -> Bool {
+        if let member = call.calledExpression.as(MemberAccessExprSyntax.self), member.declName.baseName.text == "init",
+           let receiver = member.base, receiver.is(SuperExprSyntax.self) ||
+            receiver.as(DeclReferenceExprSyntax.self)?.baseName.text == "self" { return false }
         let name = call.calledExpression.as(DeclReferenceExprSyntax.self)?.baseName.text ??
             call.calledExpression.as(MemberAccessExprSyntax.self)?.declName.baseName.text
         guard let name else { return false }
         return !["fatalError", "preconditionFailure", "exit", "abort", "resume"].contains(name)
     }
 
+    private static func canRemoveDiscard(_ value: ExprSyntax) -> Bool {
+        let expression = peeled(value)
+        if let tuple = expression.as(TupleExprSyntax.self) {
+            return tuple.elements.contains { canRemoveDiscard($0.expression) }
+        }
+        if let sequence = expression.as(SequenceExprSyntax.self) {
+            return sequence.elements.contains(where: canRemoveDiscard)
+        }
+        return expression.is(MemberAccessExprSyntax.self) || expression.is(SubscriptCallExprSyntax.self) ||
+            expression.is(DeclReferenceExprSyntax.self) || expression.as(FunctionCallExprSyntax.self).map(canRemoveCall) == true
+    }
+
     private static func peeled(_ expression: ExprSyntax) -> ExprSyntax {
         if let wrapper = expression.as(TryExprSyntax.self) { return peeled(wrapper.expression) }
         if let wrapper = expression.as(AwaitExprSyntax.self) { return peeled(wrapper.expression) }
+        if let wrapper = expression.as(UnsafeExprSyntax.self) { return peeled(wrapper.expression) }
         return expression
     }
 
@@ -195,7 +280,7 @@ enum ParityEdits {
     static func call(_ node: FunctionCallExprSyntax) -> [ParityEdit] {
         guard let member = node.calledExpression.as(MemberAccessExprSyntax.self), let base = member.base else { return [] }
         switch member.declName.baseName.text {
-        case "accessibilityLabel" where node.arguments.count == 1 && node.trailingClosure == nil &&
+        case "accessibilityLabel" where acceptsAccessibilityLabel(node) && node.trailingClosure == nil &&
             !base.is(OptionalChainingExprSyntax.self):
             let bytes = member.period.positionAfterSkippingLeadingTrivia.utf8Offset..<node.endPositionBeforeTrailingTrivia.utf8Offset
             return [ParityEdit(bytes: bytes, rule: "apple-accessibility-label-removal", replacement: "")]
@@ -204,8 +289,8 @@ enum ParityEdits {
                   node.arguments.count == 1, let arg = node.arguments.first, arg.label == nil,
                   let rectangle = arg.expression.as(FunctionCallExprSyntax.self), rectangle.arguments.isEmpty,
                   rectangle.trailingClosure == nil,
-                  rectangle.calledExpression.as(DeclReferenceExprSyntax.self)?.baseName.text == "Rectangle",
-                  inButtonLabel(node) else { return [] }
+                  swiftUIName(rectangle) == "Rectangle",
+                  inButtonLabel(node) || buttonReceiver(base) else { return [] }
             return [ParityEdit(node, "apple-hit-area-shape-removal", base.trimmedDescription)]
         case "task":
             guard let first = node.arguments.first, first.label?.text == "id" else { return [] }
@@ -220,28 +305,45 @@ enum ParityEdits {
         }
     }
 
+    private static func acceptsAccessibilityLabel(_ node: FunctionCallExprSyntax) -> Bool {
+        node.arguments.count == 1 || (node.arguments.count == 2 && node.arguments.last?.label?.text == "isEnabled")
+    }
+
     private static func inButtonLabel(_ node: FunctionCallExprSyntax) -> Bool {
         var current = node.parent
         while let item = current {
             if let closure = item.as(ClosureExprSyntax.self) {
-                if let argument = closure.parent?.as(MultipleTrailingClosureElementSyntax.self) {
-                    return argument.label.text == "label" && isButton(argument.parent?.parent)
+                let argument = closure.parent?.as(LabeledExprSyntax.self)
+                let trailing = closure.parent?.as(MultipleTrailingClosureElementSyntax.self)
+                let call = closure.parent?.as(FunctionCallExprSyntax.self) ??
+                    argument?.parent?.parent?.as(FunctionCallExprSyntax.self) ??
+                    trailing?.parent?.parent?.as(FunctionCallExprSyntax.self)
+                if let call {
+                    if swiftUIName(call) == "Button" {
+                        if let label = argument?.label ?? trailing?.label { return label.text == "label" }
+                        return argument == nil && call.additionalTrailingClosures.isEmpty &&
+                            call.arguments.contains { $0.label?.text == "action" }
+                    }
+                    if let name = call.calledExpression.as(MemberAccessExprSyntax.self)?.declName.baseName.text,
+                       viewEventModifiers.contains(name) { return false }
                 }
-                if let argument = closure.parent?.as(LabeledExprSyntax.self) {
-                    return argument.label?.text == "label" && isButton(argument.parent?.parent)
-                }
-                if let call = closure.parent?.as(FunctionCallExprSyntax.self) {
-                    return isButton(Syntax(call)) && call.arguments.contains { $0.label?.text == "action" }
-                }
-                return false
             }
             current = item.parent
         }
         return false
     }
 
-    private static func isButton(_ node: Syntax?) -> Bool {
-        node?.as(FunctionCallExprSyntax.self)?.calledExpression.as(DeclReferenceExprSyntax.self)?.baseName.text == "Button"
+    private static func swiftUIName(_ call: FunctionCallExprSyntax) -> String? {
+        if let name = call.calledExpression.as(DeclReferenceExprSyntax.self) { return name.baseName.text }
+        guard let member = call.calledExpression.as(MemberAccessExprSyntax.self),
+              member.base?.as(DeclReferenceExprSyntax.self)?.baseName.text == "SwiftUI" else { return nil }
+        return member.declName.baseName.text
+    }
+
+    private static func buttonReceiver(_ expression: ExprSyntax) -> Bool {
+        if let member = expression.as(MemberAccessExprSyntax.self), let base = member.base { return buttonReceiver(base) }
+        guard let call = expression.as(FunctionCallExprSyntax.self) else { return false }
+        return swiftUIName(call) == "Button" || buttonReceiver(call.calledExpression)
     }
 
     private static func cancellationGuard(_ node: GuardStmtSyntax, statement: CodeBlockItemSyntax) -> [ParityEdit] {
@@ -259,7 +361,8 @@ enum ParityEdits {
     }
 
     private static func canRemoveResume(_ node: FunctionCallExprSyntax, receiver: ExprSyntax?,
-                                        list: CodeBlockItemListSyntax) -> Bool {
+                                        list: CodeBlockItemListSyntax,
+                                        continuationSites: inout [SyntaxIdentifier: Set<SyntaxIdentifier>]) -> Bool {
         guard let name = receiver?.as(DeclReferenceExprSyntax.self)?.baseName.text,
               node.arguments.count <= 1,
               node.arguments.allSatisfy({ ["returning", "throwing", "with"].contains($0.label?.text ?? "") }) else { return false }
@@ -277,17 +380,13 @@ enum ParityEdits {
                 let parameter = closure.signature?.parameterClause?.tokens(viewMode: .sourceAccurate)
                     .first { if case .identifier = $0.tokenKind { return true }; return false }?.text ?? "$0"
                 guard name == parameter else { return false }
-                let siblings = Array(list)
-                guard let i = siblings.firstIndex(where: {
-                    $0.item.as(ExprSyntax.self).map(peeled)?.id == node.id
-                }) else { return false }
-                return [i - 1, i + 1].contains { index in
-                    guard siblings.indices.contains(index),
-                          let other = siblings[index].item.as(FunctionCallExprSyntax.self),
-                          let member = other.calledExpression.as(MemberAccessExprSyntax.self) else { return false }
-                    return member.declName.baseName.text == "resume" &&
-                        member.base?.as(DeclReferenceExprSyntax.self)?.baseName.text == parameter
+                if continuationSites[closure.id] == nil {
+                    let visitor = ContinuationResumes(parameter: parameter)
+                    visitor.walk(closure.statements)
+                    let calls = visitor.unshadowedCalls()
+                    continuationSites[closure.id] = calls.count > 1 ? calls : []
                 }
+                return continuationSites[closure.id]?.contains(node.id) == true
             }
             if let function = item.as(FunctionDeclSyntax.self) {
                 return function.signature.parameterClause.parameters.contains {
@@ -300,6 +399,65 @@ enum ParityEdits {
             cursor = item.parent
         }
         return false
+    }
+
+    private final class ContinuationResumes: SyntaxVisitor {
+        let parameter: String
+        private var calls: [FunctionCallExprSyntax] = []
+        private var shadows: Set<SyntaxIdentifier> = []
+
+        init(parameter: String) {
+            self.parameter = parameter
+            super.init(viewMode: .sourceAccurate)
+        }
+
+        override func visit(_ node: CodeBlockItemSyntax) -> SyntaxVisitorContinueKind {
+            if let expression = node.item.as(ExprSyntax.self), let call = peeled(expression).as(FunctionCallExprSyntax.self),
+               let member = call.calledExpression.as(MemberAccessExprSyntax.self), member.declName.baseName.text == "resume",
+               member.base?.as(DeclReferenceExprSyntax.self)?.baseName.text == parameter {
+                calls.append(call)
+            }
+            return .visitChildren
+        }
+
+        override func visit(_ node: IdentifierPatternSyntax) -> SyntaxVisitorContinueKind {
+            if node.identifier.text == parameter, let scope = bindingScope(node) { shadows.insert(scope) }
+            return .skipChildren
+        }
+
+        override func visit(_ node: CatchClauseSyntax) -> SyntaxVisitorContinueKind {
+            if parameter == "error", node.catchItems.isEmpty { shadows.insert(node.body.statements.id) }
+            return .visitChildren
+        }
+
+        private func bindingScope(_ node: IdentifierPatternSyntax) -> SyntaxIdentifier? {
+            var cursor = node.parent
+            while let item = cursor {
+                if item.is(CodeBlockItemListSyntax.self) { return item.id }
+                if let branch = item.as(IfExprSyntax.self) { return branch.body.statements.id }
+                if let loop = item.as(WhileStmtSyntax.self) { return loop.body.statements.id }
+                if let loop = item.as(ForStmtSyntax.self) { return loop.body.statements.id }
+                if let clause = item.as(CatchClauseSyntax.self) { return clause.body.statements.id }
+                if let branch = item.as(SwitchCaseSyntax.self) { return branch.statements.id }
+                cursor = item.parent
+            }
+            return nil
+        }
+
+        func unshadowedCalls() -> Set<SyntaxIdentifier> {
+            Set(calls.compactMap { call in
+                var cursor = call.parent
+                while let item = cursor {
+                    if shadows.contains(item.id) { return nil }
+                    cursor = item.parent
+                }
+                return call.id
+            })
+        }
+
+        override func visit(_ node: ClosureExprSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+        override func visit(_ node: FunctionDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+        override func visit(_ node: IfConfigDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
     }
 
     private static func callName(_ call: FunctionCallExprSyntax) -> String? {
