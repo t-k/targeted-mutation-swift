@@ -52,6 +52,44 @@ import Testing
         let result = CommandResult(code: 1, signal: 0, timedOut: scenario.timedOut, output: scenario.output)
         #expect(BuildClassifier.verdict(result, file: "Sources/Edited.swift") == scenario.expected)
     }
+    let projectRoot = URL(fileURLWithPath: "/tmp/work", isDirectory: true)
+    let callerError = CommandResult(code: 1, signal: 0, timedOut: false,
+                                    output: "/tmp/work/Tests/EditedTests.swift:12:5: error: type mismatch")
+    #expect(BuildClassifier.verdict(callerError, file: "Sources/Edited.swift", projectRoot: projectRoot) == .nonViable)
+    let externalError = CommandResult(code: 1, signal: 0, timedOut: false,
+                                      output: "/other/pkg/Sources/Edited.swift:12:5: error: unrelated")
+    #expect(BuildClassifier.verdict(externalError, file: "Sources/Edited.swift", projectRoot: projectRoot) == .buildError)
+}
+
+@Test func swiftTestingEventStreamDisambiguatesDuplicateNamesAcrossSuites() {
+    let stream = """
+    {"kind":"test","payload":{"id":"DTests.SuiteA/testEdge()/DTests.swift:5:18","kind":"function","name":"testEdge()"}}
+    {"kind":"test","payload":{"id":"DTests.SuiteB/testEdge()/DTests.swift:6:18","kind":"function","name":"testEdge()"}}
+    {"kind":"event","payload":{"kind":"testEnded","messages":[{"symbol":"pass","text":"Test testEdge() passed after 0.001 seconds."}],"testID":"DTests.SuiteA/testEdge()/DTests.swift:5:18"}}
+    {"kind":"event","payload":{"kind":"testEnded","messages":[{"symbol":"fail","text":"Test testEdge() failed after 0.001 seconds."}],"testID":"DTests.SuiteB/testEdge()/DTests.swift:6:18"}}
+    {"kind":"event","payload":{"kind":"runEnded","messages":[{"symbol":"fail","text":"Test run with 2 tests in 2 suites failed."}]}}
+    """
+    let parsed = TestResult.parse(CommandResult(code: 1, signal: 0, timedOut: false, output: ""), eventStream: Data(stream.utf8))
+    #expect(parsed.state == .failed)
+    #expect(parsed.inventory == [
+        "swift-testing:DTests.SuiteA/testEdge()/DTests.swift:5:18",
+        "swift-testing:DTests.SuiteB/testEdge()/DTests.swift:6:18"
+    ])
+    #expect(parsed.failedTests == ["swift-testing:DTests.SuiteB/testEdge()/DTests.swift:6:18"])
+
+    let skippedStream = """
+    {"kind":"test","payload":{"id":"DTests.SuiteA/active()/DTests.swift:5:18","kind":"function","name":"active()"}}
+    {"kind":"test","payload":{"id":"DTests.SuiteA/disabled()/DTests.swift:6:18","kind":"function","name":"disabled()"}}
+    {"kind":"event","payload":{"kind":"testEnded","messages":[{"symbol":"pass","text":"passed"}],"testID":"DTests.SuiteA/active()/DTests.swift:5:18"}}
+    {"kind":"event","payload":{"kind":"testSkipped","messages":[{"symbol":"skip","text":"skipped"}],"testID":"DTests.SuiteA/disabled()/DTests.swift:6:18"}}
+    {"kind":"event","payload":{"kind":"runEnded","messages":[{"symbol":"pass","text":"passed"}]}}
+    """
+    let withSkip = TestResult.parse(CommandResult(code: 0, signal: 0, timedOut: false, output: ""), eventStream: Data(skippedStream.utf8))
+    #expect(withSkip.state == .passed)
+    #expect(withSkip.inventory == [
+        "swift-testing:DTests.SuiteA/active()/DTests.swift:5:18",
+        "swift-testing:DTests.SuiteA/disabled()/DTests.swift:6:18:skipped"
+    ])
 }
 
 #if os(macOS)

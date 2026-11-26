@@ -1,5 +1,10 @@
 import CTMTProcess
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 struct Lane: Sendable {
     let root: URL
@@ -28,6 +33,10 @@ struct Workspace {
     let projectPath: String
 
     init(project: URL, workspace: URL, excluding: URL? = nil) throws {
+        try self.init(project: project, workspace: workspace, excludingPaths: excluding.map { [$0] } ?? [])
+    }
+
+    init(project: URL, workspace: URL, excludingPaths: [URL]) throws {
         original = Self.canonical(workspace)
         let project = Self.canonical(project)
         guard let path = Self.relative(project, to: original) else {
@@ -39,7 +48,8 @@ struct Workspace {
         seed = root.appendingPathComponent("seed", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
-        do { try Self.copy(from: original, to: seed, snapshotRoot: original, excluding: excluding.map(Self.canonical)?.path) }
+        let excludedSet = Set(excludingPaths.map { Self.canonical($0).path })
+        do { try Self.copy(from: original, to: seed, snapshotRoot: original, excluding: excludedSet) }
         catch {
             try? FileManager.default.removeItem(at: root)
             throw error
@@ -77,18 +87,30 @@ struct Workspace {
         return URL(fileURLWithPath: String(cString: path))
     }
 
-    static func copy(from source: URL, to destination: URL, snapshotRoot: URL, excluding: String? = nil) throws {
+    static func copy(from source: URL, to destination: URL, snapshotRoot: URL, excluding: Set<String> = []) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: destination, withIntermediateDirectories: false)
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
         let entries = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: Array(keys))
-        for entry in entries where !excluded.contains(entry.lastPathComponent) && entry.path != excluding {
+        for entry in entries where !excluded.contains(entry.lastPathComponent) && !excluding.contains(entry.path) {
             let output = destination.appendingPathComponent(entry.lastPathComponent)
             let properties = try entry.resourceValues(forKeys: keys)
             if properties.isSymbolicLink == true {
                 let target = try fm.destinationOfSymbolicLink(atPath: entry.path)
-                guard !target.hasPrefix("/"), relative(canonical(entry), to: snapshotRoot) != nil else {
+                guard !target.hasPrefix("/") else {
                     throw TMTError("Snapshot symlink escapes the workspace: \(entry.path)")
+                }
+                let parentCanonical = canonical(entry.deletingLastPathComponent())
+                let lexicalTarget = URL(fileURLWithPath: target, relativeTo: parentCanonical).standardizedFileURL
+                guard relative(lexicalTarget, to: snapshotRoot) != nil else {
+                    throw TMTError("Snapshot symlink escapes the workspace: \(entry.path)")
+                }
+                if let resolved = realpath(entry.path, nil) {
+                    defer { free(resolved) }
+                    let resolvedURL = URL(fileURLWithPath: String(cString: resolved))
+                    guard relative(resolvedURL, to: snapshotRoot) != nil else {
+                        throw TMTError("Snapshot symlink escapes the workspace: \(entry.path)")
+                    }
                 }
                 try fm.createSymbolicLink(atPath: output.path, withDestinationPath: target)
             } else if properties.isDirectory == true {

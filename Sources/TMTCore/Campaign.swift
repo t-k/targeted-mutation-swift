@@ -30,6 +30,7 @@ public struct Configuration: Sendable {
     public var baselineIDs: Set<String> = []
     public var checkpoint: URL?
     public var resume = false
+    public var excludedOutputPaths: [URL] = []
 
     public init(project: URL, swift: String) {
         self.project = project
@@ -47,7 +48,8 @@ public enum Campaign {
         let telemetry = Telemetry(progress)
         telemetry.phase("Creating workspace snapshot")
         let workspace = try telemetry.measure("snapshot") {
-            try Workspace(project: config.project, workspace: config.workspace ?? config.project, excluding: config.checkpoint)
+            let excluded = (config.checkpoint.map { [$0] } ?? []) + config.excludedOutputPaths
+            return try Workspace(project: config.project, workspace: config.workspace ?? config.project, excludingPaths: excluded)
         }
         do {
             let result = try evaluate(config, workspace: workspace, started: started, telemetry: telemetry)
@@ -264,17 +266,40 @@ public enum Campaign {
             if config.xcode == nil, !config.sourceOnly, pending.contains(where: { $0.schema != nil }) {
                 let shared = control
                 telemetry.phase("Preparing shared test bundle")
-                let variants = try telemetry.measure("shared-prepare") {
+                var variants = try telemetry.measure("shared-prepare") {
                     try Instrumentation.apply(candidates: pending, sources: selection.sources, to: shared)
                 }
                 if !variants.isEmpty {
                     telemetry.phase("Building shared test bundle")
-                    let build = try telemetry.measure("shared-build") { try backend.build(shared) }
+                    var build = try telemetry.measure("shared-build") { try backend.build(shared) }
                     stats.builds += 1
+                    var instrumentedFiles = Set(variants.values.map { $0.candidate.file })
+                    if !build.success, !build.timedOut, !Interruptions.requested, instrumentedFiles.count > 1 {
+                        let failing = BuildClassifier.failedFiles(in: build.output, projectRoot: shared.project, candidates: instrumentedFiles)
+                        if !failing.isEmpty, failing.count < instrumentedFiles.count {
+                            for path in instrumentedFiles {
+                                guard let source = selection.sources[path] else { throw TMTError("Missing source: \(path)") }
+                                try source.text.write(to: shared.source(path), atomically: true, encoding: .utf8)
+                            }
+                            for (id, variant) in variants where failing.contains(variant.candidate.file) {
+                                sourceReasons[id] = "shared-build-failed"
+                            }
+                            let repairedCandidates = pending.filter { !failing.contains($0.file) }
+                            variants = try telemetry.measure("shared-prepare") {
+                                try Instrumentation.apply(candidates: repairedCandidates, sources: selection.sources, to: shared)
+                            }
+                            instrumentedFiles = Set(variants.values.map { $0.candidate.file })
+                            if !variants.isEmpty {
+                                telemetry.phase("Retrying shared test bundle after excluding \(failing.count) file(s)")
+                                build = try telemetry.measure("shared-build") { try backend.build(shared) }
+                                stats.builds += 1
+                            }
+                        }
+                    }
                     for id in variants.keys {
                         sourceReasons[id] = build.success ? "shared-control-mismatch" : "shared-build-failed"
                     }
-                    if build.success {
+                    if build.success, !variants.isEmpty {
                         let trace = try traceDirectory(in: shared)
                         telemetry.phase("Validating shared test bundle")
                         let run = try telemetry.measure("shared-control-test") {
@@ -295,9 +320,15 @@ public enum Campaign {
                                 let finding: Finding?
                                 let operands = observations.integer(variant.site)
                                 let bucket = Observation.distinguishingBucket(for: item)
-                                let certified = config.assumeStandardIntegerOperators && !operands.isEmpty && bucket != nil
+                                let marginOverflow = item.rule == "comparison-margin" &&
+                                    observations.marginOverflows(variant.site, lowered: item.after.hasSuffix(" - 1)"))
+                                let certified = config.assumeStandardIntegerOperators && !operands.isEmpty && bucket != nil && !marginOverflow
                                 if config.deterministic, certified, let bucket, !operands.contains(bucket) {
-                                    finding = Finding(item, .inputGap, "observed", "No test exercised the distinguishing integer input.")
+                                    let isRelative = item.schema?.rightOperand != nil
+                                    let nearest = observations.nearestSummary(variant.site, relative: isRelative)
+                                    let detail = nearest.map { "No test exercised the distinguishing integer input (\($0))." } ??
+                                        "No test exercised the distinguishing integer input."
+                                    finding = Finding(item, .inputGap, "observed", detail)
                                 } else if config.deterministic, !observations.events.isEmpty, !observations.reached(variant.site) {
                                     finding = Finding(item, .unreached, "observed", "No test reached this comparison.")
                                 } else {
@@ -317,20 +348,34 @@ public enum Campaign {
                                     let evidence = Observations(path: active)
                                     let reached = observations.reached(variant.site)
                                     let activated = evidence.activated(variant.selector)
-                                    if let verdict = Assessment.shared(result, baseline: normalInventory, activated: activated, reached: reached || !config.deterministic || observations.events.isEmpty) {
+                                    if let verdict = Assessment.shared(result, baseline: normalInventory, activated: activated,
+                                                                       reached: reached || !config.deterministic || observations.events.isEmpty) {
                                         var status = verdict
                                         if status == .survivor {
-                                            if certified, let bucket, !operands.contains(bucket) { status = .inputGap }
-                                            else if !observations.results(variant.site).isEmpty, !evidence.results(variant.site).isEmpty,
-                                                    observations.results(variant.site) != evidence.results(variant.site) {
+                                            if certified, let bucket, !operands.contains(bucket) {
+                                                status = .inputGap
+                                            } else if evidence.diverged(variant.site) ||
+                                                      (!observations.results(variant.site).isEmpty && !evidence.results(variant.site).isEmpty &&
+                                                       observations.results(variant.site) != evidence.results(variant.site)) {
                                                 status = .assertionGap
                                             }
                                         }
-                                        let detail: String? = status == .assertionGap ? assertionDetail(
-                                            baseline: observations.results(variant.site), mutated: evidence.results(variant.site),
-                                            inventory: result.inventory) :
-                                            status == .inputGap ? "No baseline test exercised the distinguishing integer input." :
-                                            status.incomplete ? result.detail : nil
+                                        let detail: String?
+                                        if status == .assertionGap {
+                                            detail = assertionDetail(baseline: observations.results(variant.site),
+                                                                     mutated: evidence.results(variant.site),
+                                                                     diverged: evidence.diverged(variant.site),
+                                                                     inventory: result.inventory)
+                                        } else if status == .inputGap {
+                                            let isRelative = item.schema?.rightOperand != nil
+                                            let nearest = observations.nearestSummary(variant.site, relative: isRelative)
+                                            detail = nearest.map { "No baseline test exercised the distinguishing integer input (\($0))." } ??
+                                                "No baseline test exercised the distinguishing integer input."
+                                        } else if status.incomplete {
+                                            detail = result.detail
+                                        } else {
+                                            detail = nil
+                                        }
                                         finding = Finding(item, status, "replayed", detail, failedTests: result.failedTests)
                                     } else {
                                         sourceReasons[item.id] = result.state == .passed || result.state == .failed ?
@@ -353,7 +398,7 @@ public enum Campaign {
                         }
                     }
                     if !pending.isEmpty {
-                        for path in Set(variants.values.map { $0.candidate.file }) {
+                        for path in instrumentedFiles {
                             guard let source = selection.sources[path] else { throw TMTError("Missing source: \(path)") }
                             try source.text.write(to: shared.source(path), atomically: true, encoding: .utf8)
                         }
@@ -426,10 +471,13 @@ public enum Campaign {
                       elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18)
     }
 
-    private static func assertionDetail(baseline: Set<Bool>, mutated: Set<Bool>, inventory: [String]) -> String {
+    private static func assertionDetail(baseline: Set<Bool>, mutated: Set<Bool>, diverged: Bool, inventory: [String]) -> String {
         let scope = inventory.count == 1 ? "In \(inventory[0]), assert the affected output." : "Assert the affected output in the selected suite."
-        if baseline.count == 1, mutated.count == 1, let original = baseline.first, let replacement = mutated.first {
+        if baseline.count == 1, mutated.count == 1, let original = baseline.first, let replacement = mutated.first, original != replacement {
             return "The instrumented comparison observed only \(original) on the baseline and only \(replacement) after mutation. " + scope
+        }
+        if diverged {
+            return "The mutated comparison diverged from the original result during execution while all tests still passed. " + scope
         }
         return "The set of observed comparison results changed. " + scope
     }
@@ -446,6 +494,10 @@ public enum Campaign {
             shared.status.distinguishing != source.status.distinguishing {
             return Finding(source.candidate, .auditDisagreement, "audit",
                            "Shared result \(shared.status.rawValue), source result \(source.status.rawValue)")
+        }
+        if shared.status == .killed, source.status == .killed, shared.failedTests != source.failedTests {
+            return Finding(source.candidate, .auditDisagreement, "audit",
+                           "Shared failed tests \(shared.failedTests.joined(separator: ", ")), source failed tests \(source.failedTests.joined(separator: ", "))")
         }
         return Finding(shared.candidate, shared.status, shared.evidence + "+source-audit",
                        shared.detail, failedTests: shared.failedTests)
@@ -468,10 +520,10 @@ public enum Campaign {
             try mutated.write(to: file, atomically: true, encoding: .utf8)
             let build = backend.xcode == nil ? try telemetry.measure("source-build") { try backend.build(lane) } : nil
             if let build, !build.success {
-                result = Finding(item, BuildClassifier.verdict(build, file: item.file), "source-build", build.brief)
+                result = Finding(item, BuildClassifier.verdict(build, file: item.file, projectRoot: lane.project), "source-build", build.brief)
             } else {
                 let suite = try telemetry.measure(backend.xcode == nil ? "source-test" : "source-xcode") {
-                    try backend.test(lane)
+                    try backend.test(lane, editedFile: item.file)
                 }
                 let verdict = Assessment.source(suite, baseline: inventory)
                 result = Finding(item, verdict, "source-replay", verdict.incomplete ? suite.detail : nil,

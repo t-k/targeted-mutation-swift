@@ -1,5 +1,10 @@
 import CTMTProcess
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 public enum Interruptions {
     public static func install() { tmt_install_interrupt_handlers() }
@@ -31,6 +36,9 @@ struct ProcessRunner: Sendable {
         defer { try? FileManager.default.removeItem(at: log) }
         let result = tmt_run_process(executable, args + [nil], vars + [nil], root.path, log.path,
             UInt64((min(max(timeout, 0.001), 86_400) * 1000).rounded(.up)))
+        if result.output_exceeded != 0 {
+            throw TMTError("Command produced more than 64 MiB of output")
+        }
         if result.error != 0 {
             throw TMTError("Could not run \(executable): \(String(cString: strerror(result.error)))")
         }
@@ -48,7 +56,7 @@ struct ProcessRunner: Sendable {
 }
 
 enum TestState: Sendable {
-    case passed, failed, timedOut, unconfirmed
+    case passed, failed, timedOut, nonViable, unconfirmed
 }
 
 struct TestResult: Sendable {
@@ -57,7 +65,22 @@ struct TestResult: Sendable {
     let failedTests: [String]
     let detail: String
 
-    static func parse(_ result: CommandResult) -> TestResult {
+    private struct SwiftTestingRecord: Decodable {
+        struct Message: Decodable {
+            let symbol: String?
+            let text: String?
+        }
+        struct Payload: Decodable {
+            let id: String?
+            let kind: String?
+            let testID: String?
+            let messages: [Message]?
+        }
+        let kind: String
+        let payload: Payload
+    }
+
+    static func parse(_ result: CommandResult, eventStream: Data? = nil) -> TestResult {
         var inventory: [String] = []
         var failures: [String] = []
         var swiftCount: Int?
@@ -65,6 +88,60 @@ struct TestResult: Sendable {
         var xctestRootEnded = false
         var swiftFailed = false
         var xcFailed = false
+        var usedEventStream = false
+        var swiftEventCompleted = false
+
+        if let eventStream, !eventStream.isEmpty {
+            let decoder = JSONDecoder()
+            var functionIDs: Set<String> = []
+            var eventInventory: [String] = []
+            var eventFailures: [String] = []
+            var sawRunEnded = false
+            var streamFailed = false
+            var parseOK = true
+            for rawLine in eventStream.split(separator: 10) where !rawLine.isEmpty {
+                guard let record = try? decoder.decode(SwiftTestingRecord.self, from: Data(rawLine)) else {
+                    parseOK = false
+                    break
+                }
+                if record.kind == "test", record.payload.kind == "function", let id = record.payload.id {
+                    functionIDs.insert(id)
+                } else if record.kind == "event" {
+                    switch record.payload.kind {
+                    case "testEnded":
+                        if let testID = record.payload.testID, functionIDs.contains(testID) {
+                            let symbols = Set((record.payload.messages ?? []).compactMap(\.symbol))
+                            let key = "swift-testing:" + testID
+                            if symbols.contains("skip") {
+                                eventInventory.append(key + ":skipped")
+                            } else {
+                                eventInventory.append(key)
+                                if symbols.contains("fail") { eventFailures.append(key) }
+                            }
+                        }
+                    case "testSkipped":
+                        if let testID = record.payload.testID, functionIDs.contains(testID) {
+                            eventInventory.append("swift-testing:" + testID + ":skipped")
+                        }
+                    case "runEnded":
+                        sawRunEnded = true
+                        let symbols = Set((record.payload.messages ?? []).compactMap(\.symbol))
+                        if symbols.contains("fail") { streamFailed = true }
+                    default:
+                        break
+                    }
+                }
+            }
+            if parseOK, sawRunEnded, !functionIDs.isEmpty || !eventInventory.isEmpty {
+                usedEventStream = true
+                swiftEventCompleted = true
+                inventory += eventInventory
+                failures += eventFailures
+                swiftCount = functionIDs.count
+                swiftFailed = streamFailed || !eventFailures.isEmpty
+            }
+        }
+
         for line in result.output.split(whereSeparator: \.isNewline) {
             let text = line.trimmingCharacters(in: .whitespaces)
             if text.hasPrefix("Test Suite 'All tests' ") || text.hasPrefix("Test Suite 'Selected tests' ") {
@@ -75,7 +152,7 @@ struct TestResult: Sendable {
                 xctestCount = Int(count)
                 xctestRootEnded = false
             }
-            if text.hasPrefix("✔ Test run with ") || text.hasPrefix("✘ Test run with ") {
+            if !usedEventStream, text.hasPrefix("✔ Test run with ") || text.hasPrefix("✘ Test run with ") {
                 swiftCount = text.split(separator: " ").dropFirst(4).first.flatMap { Int($0) }
                 swiftFailed = text.hasPrefix("✘")
             }
@@ -87,7 +164,7 @@ struct TestResult: Sendable {
                     if end.hasPrefix(" failed") { failures.append(key) }
                 }
             }
-            if line.hasPrefix("✔ Test ") || line.hasPrefix("✘ Test ") || line.hasPrefix("↷ Test ") {
+            if !usedEventStream, line.hasPrefix("✔ Test ") || line.hasPrefix("✘ Test ") || line.hasPrefix("↷ Test ") {
                 let body = line.dropFirst(7)
                 for marker in [" passed after ", " failed after ", " skipped"] {
                     guard let at = body.range(of: marker), !body[..<at.lowerBound].hasSuffix("argument") else { continue }
@@ -103,7 +180,7 @@ struct TestResult: Sendable {
         let names = Dictionary(grouping: inventory) { $0.hasPrefix("xctest:") }
         let xcNamed = names[true]?.count ?? 0
         let swiftNamed = names[false]?.count ?? 0
-        let completed = (xctestCount != nil || swiftCount != nil) &&
+        let completed = (xctestCount != nil || swiftCount != nil || swiftEventCompleted) &&
             xcNamed == (xctestCount ?? 0) && swiftNamed == (swiftCount ?? 0) &&
             Set(inventory).count == inventory.count
         let state: TestState
@@ -149,13 +226,27 @@ struct Backend: Sendable {
         try runner.run(swift, swiftArgs("build", lane: lane) + ["--build-tests"], at: lane.project, timeout: buildTimeout)
     }
 
-    func test(_ lane: Lane, environment: [String: String] = [:]) throws -> TestResult {
+    func test(_ lane: Lane, environment: [String: String] = [:], editedFile: String? = nil) throws -> TestResult {
         try lane.withRestoredCheckout {
-            if let xcode { return try xcodeTest(xcode, lane: lane) }
-            var args = swiftArgs("test", lane: lane) + ["--skip-build"]
+            if let xcode { return try xcodeTest(xcode, lane: lane, editedFile: editedFile) }
+            let eventLog = lane.root.appendingPathComponent("events-\(UUID().uuidString).jsonl")
+            defer { try? FileManager.default.removeItem(at: eventLog) }
+            var args = swiftArgs("test", lane: lane) + ["--skip-build", "--event-stream-output-path", eventLog.path]
             if let filter { args += ["--filter", filter] }
-            return TestResult.parse(try runner.run(swift, args, at: lane.project,
-                timeout: testTimeout, environment: environment))
+            let cmd = try runner.run(swift, args, at: lane.project, timeout: testTimeout, environment: environment)
+            let streamData: Data?
+            if let handle = try? FileHandle(forReadingFrom: eventLog) {
+                defer { try? handle.close() }
+                let length = (try? handle.seekToEnd()) ?? 0
+                if length > 64 * 1024 * 1024 {
+                    throw TMTError("Swift Testing event stream exceeded 64 MiB")
+                }
+                try? handle.seek(toOffset: 0)
+                streamData = try? handle.readToEnd()
+            } else {
+                streamData = nil
+            }
+            return TestResult.parse(cmd, eventStream: streamData)
         }
     }
 
@@ -177,7 +268,7 @@ struct Backend: Sendable {
         return paths
     }
 
-    private func xcodeTest(_ config: XcodeConfiguration, lane: Lane) throws -> TestResult {
+    private func xcodeTest(_ config: XcodeConfiguration, lane: Lane, editedFile: String?) throws -> TestResult {
         let bundle = lane.root.appendingPathComponent("result-\(UUID().uuidString).xcresult")
         defer { try? FileManager.default.removeItem(at: bundle) }
         let container = config.container.hasSuffix(".xcworkspace") ? "-workspace" : "-project"
@@ -187,16 +278,25 @@ struct Backend: Sendable {
         if let filter { args.append("-only-testing:\(filter)") }
         let results = try runner.run("/usr/bin/xcrun", args, at: lane.project, timeout: buildTimeout + testTimeout)
         if results.timedOut { return TestResult(state: .timedOut, inventory: [], failedTests: [], detail: results.brief) }
+        func classifyUnconfirmed() -> TestResult {
+            if let editedFile, BuildClassifier.verdict(results, file: editedFile, projectRoot: lane.project) == .nonViable {
+                return TestResult(state: .nonViable, inventory: [], failedTests: [], detail: results.brief)
+            }
+            return TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: results.brief)
+        }
+        guard results.signal == 0 else {
+            return TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: results.brief)
+        }
         let summary = try runner.run("/usr/bin/xcrun", ["xcresulttool", "get", "test-results", "summary", "--path", bundle.path],
                                      at: lane.project, timeout: 30)
         guard summary.success, let metrics = try? JSONDecoder().decode(XcodeSummary.self, from: Data(summary.output.utf8)) else {
-            return TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: results.brief)
+            return classifyUnconfirmed()
         }
         let inventoryRun = try runner.run("/usr/bin/xcrun", ["xcresulttool", "get", "test-results", "tests", "--path", bundle.path],
                                           at: lane.project, timeout: 30)
         guard inventoryRun.success,
               let testTree = try? JSONDecoder().decode(XcodeTestTree.self, from: Data(inventoryRun.output.utf8))
-        else { return TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: results.brief) }
+        else { return classifyUnconfirmed() }
         let cases = testTree.testNodes.flatMap(\.testCases)
         let inventory = cases.compactMap { node -> String? in
             guard let id = node.nodeIdentifier else { return nil }
@@ -204,8 +304,11 @@ struct Backend: Sendable {
         }.sorted()
         let failures = metrics.testFailures.map { "xcode:" + $0.testIdentifierString }
         let tested = metrics.passedTests + metrics.failedTests
-        let state: TestState = tested == 0 || inventory.isEmpty ? .unconfirmed :
-            results.success && metrics.failedTests == 0 ? .passed :
+        let totalReported = tested + metrics.skippedTests
+        if tested == 0 || inventory.isEmpty || inventory.count != totalReported || Set(inventory).count != inventory.count {
+            return classifyUnconfirmed()
+        }
+        let state: TestState = results.success && metrics.failedTests == 0 ? .passed :
             !results.success && !failures.isEmpty ? .failed : .unconfirmed
         return TestResult(state: state, inventory: inventory, failedTests: failures.sorted(), detail: results.brief)
     }
@@ -237,13 +340,44 @@ private struct XcodeTestTree: Decodable {
 }
 
 enum BuildClassifier {
-    static func verdict(_ result: CommandResult, file: String) -> Verdict {
+    private static func pathPrefixes(for projectRoot: URL) -> [String] {
+        var set: Set<String> = []
+        for url in [projectRoot, Workspace.canonical(projectRoot)] {
+            let p = url.path.hasSuffix("/") ? url.path : url.path + "/"
+            set.insert(p)
+            if p.hasPrefix("/private/") { set.insert(String(p.dropFirst("/private".count))) }
+        }
+        return Array(set)
+    }
+
+    static func verdict(_ result: CommandResult, file: String, projectRoot: URL? = nil) -> Verdict {
         if result.timedOut { return .timeout }
         guard result.signal == 0, !result.success else { return .buildError }
-        let filename = (file as NSString).lastPathComponent
-        if result.output.split(whereSeparator: \.isNewline).contains(where: {
-            $0.contains("/\(filename):") && $0.contains(": error:")
-        }) { return .nonViable }
+        let normalizedFile = file.hasPrefix("/") ? String(file.dropFirst()) : file
+        let prefixes = projectRoot.map(pathPrefixes) ?? []
+        for line in result.output.split(whereSeparator: \.isNewline) where line.contains(": error:") {
+            if !prefixes.isEmpty {
+                if prefixes.contains(where: { line.contains($0) }) && line.contains(".swift:") {
+                    return .nonViable
+                }
+            } else {
+                let filename = (normalizedFile as NSString).lastPathComponent
+                if line.contains("/\(normalizedFile):") || (!normalizedFile.contains("/") && line.contains("/\(filename):")) {
+                    return .nonViable
+                }
+            }
+        }
         return .buildError
+    }
+
+    static func failedFiles(in output: String, projectRoot: URL, candidates: Set<String>) -> Set<String> {
+        let prefixes = pathPrefixes(for: projectRoot)
+        var matched: Set<String> = []
+        for line in output.split(whereSeparator: \.isNewline) where line.contains(": error:") {
+            for file in candidates where prefixes.contains(where: { line.contains($0 + file + ":") }) {
+                matched.insert(file)
+            }
+        }
+        return matched
     }
 }

@@ -40,6 +40,7 @@ import Testing
     let sarif = try Reporting.report(report, as: .sarif)
     let text = String(decoding: sarif, as: UTF8.self)
     #expect(text.contains("utf16CodeUnits"))
+    #expect(text.contains("originalUriBaseIds"))
     #expect(text.contains("Sources/A%23%3F.swift"))
     #expect(text.contains("\"startColumn\" : \(candidate.utf16Column)"))
     #expect(candidate.utf16Column == candidate.column - 2)
@@ -64,4 +65,28 @@ import Testing
         let report = Report(findings: findings, stats: RunStats(), elapsedSeconds: 0)
         #expect(report.exitCode == scenario.exitCode)
     }
+}
+
+@Test func gitScopeHandlesCRLFMultipleHunksAndIgnoreDirectives() throws {
+    let manager = FileManager.default
+    let root = manager.temporaryDirectory.appendingPathComponent("tmt-crlf-\(UUID().uuidString)", isDirectory: true)
+    defer { try? manager.removeItem(at: root) }
+    try manager.createDirectory(at: root, withIntermediateDirectories: false)
+    let file = root.appendingPathComponent("Crlf.swift")
+    let old = "func a(_ x: Int) -> Bool { x >= 10 }\r\nlet middle = 0\r\nfunc b(_ x: Int) -> Bool { x >= 20 }\r\n"
+    let new = "func a(_ x: Int) -> Bool { x >= 11 } // tmt:ignore skip revert\r\nlet middle = 0\r\nfunc b(_ x: Int) -> Bool { x >= 21 }\r\n"
+    try old.write(to: file, atomically: true, encoding: .utf8)
+    func git(_ args: [String]) throws {
+        let result = try ProcessRunner().run("git", args, at: root, timeout: 10)
+        try #require(result.success, Comment(rawValue: result.brief))
+    }
+    try git(["init", "-q"])
+    try git(["add", "--", "Crlf.swift"])
+    try git(["-c", "user.name=TMT Test", "-c", "user.email=tmt@example.invalid",
+             "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "baseline"])
+    try new.write(to: file, atomically: true, encoding: .utf8)
+    let scope = try Scope.changes(since: "HEAD", project: root, sources: [SourceFile(path: "Crlf.swift", text: new)], undo: true)
+    #expect(scope.reverts.count == 2)
+    #expect(scope.reverts.first(where: { $0.line == 1 })?.suppression == "skip revert")
+    #expect(scope.reverts.first(where: { $0.line == 3 })?.suppression == nil)
 }

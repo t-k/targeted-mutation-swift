@@ -44,10 +44,14 @@ struct DirectSwiftTests {
     }
 
     func test(environment: [String: String]) throws -> TestResult {
-        try lane.withRestoredCheckout { try run(environment: environment) }
+        try test(in: lane, environment: environment)
     }
 
-    private func run(environment: [String: String]) throws -> TestResult {
+    func test(in targetLane: Lane, environment: [String: String]) throws -> TestResult {
+        try targetLane.withRestoredCheckout { try run(in: targetLane, environment: environment) }
+    }
+
+    private func run(in targetLane: Lane, environment: [String: String]) throws -> TestResult {
         let clock = ContinuousClock.now
         var statuses: [TestResult] = []
         for command in invocations {
@@ -56,7 +60,7 @@ struct DirectSwiftTests {
             if remaining <= 0 {
                 return TestResult(state: .timedOut, inventory: [], failedTests: [], detail: "Replay deadline exceeded")
             }
-            let result = try ProcessRunner().run(command.executable, command.arguments, at: lane.project,
+            let result = try ProcessRunner().run(command.executable, command.arguments, at: targetLane.project,
                                                  timeout: remaining, environment: environment)
             let decoded = TestResult.parse(result)
             // A separate invocation for an unused framework or bundle can legitimately run zero tests.

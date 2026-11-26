@@ -8,6 +8,7 @@ typedef struct {
     int code;
     int signal;
     int timed_out;
+    int output_exceeded;
 } TMTProcessResult;
 
 void tmt_install_interrupt_handlers(void);

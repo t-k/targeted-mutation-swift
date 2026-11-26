@@ -130,14 +130,14 @@ $ echo $?
 
 | Status | Category | Meaning |
 | --- | --- | --- |
-| `input-gap` | Gap (exit `2`) | Recorded integer inputs never hit the exact value separating the mutated comparison or threshold from the original. |
-| `assertion-gap` | Gap (exit `2`) | Replay changed the observed set of Boolean comparison outcomes, yet every selected test still passed. |
-| `source-survivor` | Gap (exit `2`) | Every selected test passed after applying the edit (without narrower operand or Boolean-set divergence evidence). |
+| `input-gap` | Gap (exit `2`) | Recorded integer inputs never hit the exact value separating the mutated comparison, threshold, or variable-RHS margin from the original (includes nearest observed values when available). |
+| `assertion-gap` | Gap (exit `2`) | Replay diverged from the original comparison outcome or changed the observed set of Boolean outcomes, yet every selected test still passed. |
+| `source-survivor` | Gap (exit `2`) | Every selected test passed after applying the edit (without narrower operand or Boolean divergence evidence). |
 | `unreached` | Gap (exit `2`) | The instrumented baseline control never executed this comparison in a deterministic campaign. |
-| `killed` | Distinguished | At least one named test from the baseline inventory failed on the mutated code. |
-| `non-viable` | Distinguished | A SwiftPM isolated source build rejected the edited source file with a compiler error. |
+| `killed` | Distinguished | At least one named test from the baseline inventory failed on the mutated code with the baseline test inventory preserved. |
+| `non-viable` | Distinguished | The Swift compiler rejected the edited source or its callers within the project during isolated SwiftPM or Xcode compilation. |
 | `suppressed` | Suppressed | Silenced by an inline `// tmt:ignore` directive or a `--baseline` file (does not trigger exit `2`). |
-| `timeout`, `unstable`, `build-error`, `error`, `audit-disagreement` | Incomplete (exit `3`) | Execution timed out, test inventory drifted from baseline, an unattributed build/runner failure occurred (including unconfirmed Xcode builds), or `--audit` disagreed between shared and source execution. |
+| `timeout`, `unstable`, `build-error`, `error`, `audit-disagreement` | Incomplete (exit `3`) | Execution timed out, test inventory drifted from baseline, an unattributed build/runner failure occurred, or `--audit` disagreed on distinguishing outcome or failing tests. |
 
 **Reviewing generated suggestions:** Concrete `XCTAssertTrue` / `XCTAssertFalse` calls are synthesized for single-expression top-level `Int -> Bool` functions, and distinguishing case hints are generated syntactically for logical operators (`&&` / `||`, including `!c.isEmpty && c.allSatisfy(...)`), ternary branches and swaps, forced conditions, `??` fallbacks, and `allSatisfy` → `contains`. Always check syntactic suggestions against the intended domain contract. For `assertion-gap` findings, the report names the exact test when a single test was selected.
 
@@ -152,6 +152,7 @@ Focused on high-signal boundary and comparison bugs with minimal candidate noise
 | `comparison-boundary` | `<` ↔ `<=`, `>` ↔ `>=` | `age >= 18` → `age > 18` |
 | `comparison-negation` | `<` ↔ `>=`, `<=` ↔ `>`, `==` ↔ `!=` | `age >= 18` → `age < 18` |
 | `integer-threshold` | Shifts decimal integer RHS by `-1` and `+1` (overflow-checked) | `age >= 18` → `age >= 17`, `age >= 19` |
+| `comparison-margin` | Shifts pure variable RHS by `-1` and `+1` on ordered comparisons | `age >= minAge` → `age >= (minAge - 1)`, `age >= (minAge + 1)` |
 
 #### Full profile (`--full`)
 
@@ -284,7 +285,7 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | `--source-only` | Evaluate the full catalogue purely via isolated per-mutant source builds |
 | `--deterministic` / `--conventional` | Enable (`--deterministic`) or disable (`--conventional`, default) trace-based pruning of unreached/certified variants |
 | `--assume-standard-integer-operators` | Certify fixed-width `Int` boundary and `±1` threshold buckets from runtime operand observations |
-| `--audit` | Re-run shared-bundle verdicts as isolated source builds and check distinguishing agreement (`audit-disagreement` on mismatch; incompatible with `--source-only`) |
+| `--audit` | Re-run shared-bundle verdicts as isolated source builds and check distinguishing and failing-test agreement (`audit-disagreement` on mismatch; incompatible with `--source-only` and `--xcode`) |
 
 ### Execution, Toolchains & Caching
 
@@ -322,8 +323,8 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 
 See [docs/design/execution.md](docs/design/execution.md) for the execution architecture:
 
-1. **Snapshot & baseline validation:** Copies the workspace (using APFS `clonefile` on macOS when available) into a private directory, builds the unmodified package, runs the selected tests, and locks in the exact passing test inventory across XCTest and Swift Testing.
-2. **Shared test bundle & direct `.xctest` replay (SwiftPM):** Instruments non-overlapping eligible comparison sites—and in `--full` mode, eligible explicit `Int` arithmetic/bitwise and `Bool` logical single-return functions—into one shared build. After verifying that the unactivated control matches the baseline inventory and recording reachability/operand buckets, each variant is toggled via environment variables (`TMT_SWIFT_RUN_*`). When `--filter` is unset and direct `.xctest` bundle invocation reproduces the baseline inventory, replays invoke `xctest` (macOS) or the test bundle executable (Linux) directly to skip `swift test` driver overhead.
+1. **Snapshot & baseline validation:** Copies the workspace (using APFS `clonefile` on macOS when available) into a private directory, builds the unmodified package, runs the selected tests (capturing structured Swift Testing event streams via `--event-stream-output-path` so duplicate test names across suites remain unique), and locks in the exact passing test inventory across XCTest and Swift Testing.
+2. **Shared test bundle & direct `.xctest` replay (SwiftPM):** Instruments non-overlapping eligible comparison sites—and in `--full` mode, eligible explicit `Int` arithmetic/bitwise and `Bool` logical single-return functions—into one shared build (automatically excluding any file whose instrumented build fails and retrying once so unaffected files still run on the shared route). After verifying that the unactivated control matches the baseline inventory and recording reachability, nearest observed integer values, and operand buckets, each variant is toggled via environment variables (`TMT_SWIFT_RUN_*`) and checked for direct original-vs-mutant divergence (`assertion-gap`) on pure local/parameter comparisons. When `--filter` is unset and direct `.xctest` bundle invocation reproduces the baseline inventory, replays invoke `xctest` (macOS) or the test bundle executable (Linux) directly to skip `swift test` driver overhead.
 3. **Byte-identical deduplication:** Candidates producing the exact same UTF-8 byte edit, schema site, and observation bucket share one evaluation (`reusedFrom` in JSON), while preserving distinct rule identities and per-ID baseline suppressions.
 4. **Isolated source fallback:** Candidates without a shared schema (such as statement/block deletions, Apple-specific edits, `#if` conditional code, closures, or attributed declarations), rejected shared builds, or unactivated shared runs fall back automatically to worker-isolated source builds (`sourceRoutes` records the exact reason).
 5. **Opt-in baseline build cache (`--build-cache`):** Maintains a `flock`-guarded (`0700`) pristine baseline build image per `(workspace, project)` in a directory disjoint from `--workspace-root`. Each run still executes the baseline build and test suite to validate reuse; busy cache slots fall back to a fresh private lane, and non-timeout cached build failures or unconfirmed cached test launches retry from clean artifacts (real test failures or timeouts discard the cached image and fail the baseline).

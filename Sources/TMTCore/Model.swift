@@ -88,6 +88,7 @@ struct SchemaSite: Codable, Hashable, Sendable {
     let comparisonOperator: String
     let integerParameter: String?
     let threshold: String?
+    var rightOperand: String? = nil
     var integerResult: Bool? = nil
 }
 

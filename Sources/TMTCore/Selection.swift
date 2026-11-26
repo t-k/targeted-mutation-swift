@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 public struct SourceLines: Sendable {
     let file: String
@@ -88,11 +93,13 @@ struct Scope {
                 continue
             }
             guard changed.contains(source.path) else { continue }
-            let diff = try git(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--unified=0", ref, "--", source.path])
+            let diff = try git(["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--unified=0", ref, "--", source.path])
             let map = SourceMap(source.text)
+            let directives = undo ? Scanner.ignoreDirectives(in: source.text) : [:]
             let before = undo ? SourceMap(try git(["show", "\(ref):\(prefix)\(source.path)"], allowFailure: true)) : nil
-            for raw in diff.split(separator: "\n") {
-                let line = String(raw)
+            for rawBytes in diff.utf8.split(separator: 10) {
+                let trimmed = rawBytes.last == 13 ? rawBytes.dropLast() : rawBytes
+                let line = String(decoding: trimmed, as: UTF8.self)
                 guard let match = hunk.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
                       let oldLine = int(match.range(at: 1), line),
                       let newLine = int(match.range(at: 3), line) else { continue }
@@ -106,11 +113,12 @@ struct Scope {
                 let new = map.text(newRange)
                 let start = map.location(newRange.lowerBound)
                 let end = map.location(newRange.upperBound)
+                let suppression = Scanner.suppression(atLine: start.line, directives: directives)
                 reverts.append(Candidate(id: fingerprint([source.path, "pr-revert", String(newLine), new, old]),
                     file: source.path, line: start.line, column: start.byte, utf16Column: start.utf16,
                     endLine: end.line, endUTF16Column: end.utf16, rule: "pr-revert", before: new, after: old,
                     suggestion: "Add a regression test that fails with this hunk restored to its reference-commit state.",
-                    suppression: nil, start: newRange.lowerBound, end: newRange.upperBound, schema: nil))
+                    suppression: suppression, start: newRange.lowerBound, end: newRange.upperBound, schema: nil))
             }
         }
         return Scope(lines: lines, reverts: reverts)
@@ -137,8 +145,13 @@ final class Journal: @unchecked Sendable {
     let restored: [String: Finding]
 
     init(url: URL, key: String, resume: Bool) throws {
-        let descriptor = open(url.path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
+        let descriptor = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
         guard descriptor >= 0 else { throw TMTError("Could not open checkpoint: \(url.path)") }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid() else {
+            close(descriptor)
+            throw TMTError("Checkpoint must be a regular file owned by the current user: \(url.path)")
+        }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         guard flock(handle.fileDescriptor, LOCK_EX | LOCK_NB) == 0 else {
             try handle.close()
@@ -212,6 +225,8 @@ final class Journal: @unchecked Sendable {
             hashes.append(path)
             if symbolic { hashes.append(try fm.destinationOfSymbolicLink(atPath: url.path)) }
             else {
+                let mode = (try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0
+                hashes.append("mode:\(mode)")
                 let data = try Data(contentsOf: url, options: [.mappedIfSafe])
                 hashes.append(dataFingerprint(data))
             }

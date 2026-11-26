@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -52,6 +53,71 @@ static int process_is_current(pid_t pid, const struct proc_bsdinfo *expected) {
     struct proc_bsdinfo actual;
     return process_info(pid, &actual) && expected->pbi_start_tvsec == actual.pbi_start_tvsec &&
         expected->pbi_start_tvusec == actual.pbi_start_tvusec;
+}
+
+typedef struct {
+    pid_t pid;
+    uint64_t start_sec;
+    uint64_t start_usec;
+} TrackedProcess;
+
+typedef struct {
+    TrackedProcess *items;
+    int count;
+    int capacity;
+} TrackedList;
+
+static void tracked_add(TrackedList *list, pid_t pid, const struct proc_bsdinfo *info) {
+    for (int i = 0; i < list->count; ++i) {
+        if (list->items[i].pid == pid &&
+            list->items[i].start_sec == info->pbi_start_tvsec &&
+            list->items[i].start_usec == info->pbi_start_tvusec) {
+            return;
+        }
+    }
+    if (list->count >= list->capacity) {
+        int next = list->capacity == 0 ? 16 : list->capacity * 2;
+        if (next > 4096) return;
+        TrackedProcess *grown = realloc(list->items, (size_t)next * sizeof(*grown));
+        if (!grown) return;
+        list->items = grown;
+        list->capacity = next;
+    }
+    list->items[list->count].pid = pid;
+    list->items[list->count].start_sec = info->pbi_start_tvsec;
+    list->items[list->count].start_usec = info->pbi_start_tvusec;
+    list->count += 1;
+}
+
+static void record_detached_descendants(pid_t parent, const struct proc_bsdinfo *parent_info, pid_t group, TrackedList *tracked) {
+    const int max_count = INT_MAX / (int)sizeof(pid_t);
+    int count = proc_listchildpids(parent, NULL, 0);
+    if (count <= 0 || count > max_count - 8) return;
+    int capacity = count + 8;
+    pid_t *children = malloc((size_t)capacity * sizeof(*children));
+    if (!children) return;
+    count = proc_listchildpids(parent, children, capacity * (int)sizeof(*children));
+    if (count > capacity) count = capacity;
+    for (int index = 0; index < count; ++index) {
+        if (!process_is_current(parent, parent_info)) break;
+        pid_t pid = children[index];
+        struct proc_bsdinfo info;
+        if (pid <= 0 || !process_info(pid, &info) || info.pbi_ppid != (uint32_t)parent) continue;
+        if (info.pbi_pgid != (uint32_t)group) tracked_add(tracked, pid, &info);
+        record_detached_descendants(pid, &info, group, tracked);
+    }
+    free(children);
+}
+
+static void kill_tracked_detached(const TrackedList *tracked) {
+    for (int i = tracked->count - 1; i >= 0; --i) {
+        struct proc_bsdinfo actual;
+        if (process_info(tracked->items[i].pid, &actual) &&
+            actual.pbi_start_tvsec == tracked->items[i].start_sec &&
+            actual.pbi_start_tvusec == tracked->items[i].start_usec) {
+            kill(tracked->items[i].pid, SIGKILL);
+        }
+    }
 }
 
 static void kill_detached_descendants(pid_t parent, const struct proc_bsdinfo *parent_info, pid_t group) {
@@ -128,9 +194,16 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
         pid_t child;
         result.error = posix_spawnp(&child, command, &actions, &attrs, argv, envp);
         if (!result.error) {
+            const uint64_t max_output_bytes = 64ULL * 1024 * 1024;
             uint64_t start = elapsed_ms();
             int status = 0;
             struct timespec short_wait = {.tv_nsec = 2000000};
+#ifdef __APPLE__
+            TrackedList tracked = {0};
+            struct proc_bsdinfo initial_leader;
+            int has_leader = process_info(child, &initial_leader);
+            int poll_ticks = 0;
+#endif
             for (;;) {
                 siginfo_t info = {0};
                 int pending = waitid(P_PID, child, &info, WEXITED | WNOHANG | WNOWAIT);
@@ -139,9 +212,12 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
                     result.error = errno;
                     break;
                 }
-                if (elapsed_ms() - start >= timeout_ms || interrupted) {
-                    result.timed_out = !interrupted;
-                    if (interrupted) result.error = EINTR;
+                struct stat log_stat;
+                int exceeded = (fstat(log, &log_stat) == 0 && (uint64_t)log_stat.st_size > max_output_bytes);
+                if (exceeded || elapsed_ms() - start >= timeout_ms || interrupted) {
+                    if (exceeded) result.output_exceeded = 1;
+                    else if (interrupted) result.error = EINTR;
+                    else result.timed_out = 1;
 #ifdef __APPLE__
                     // SwiftPM can launch its test helper in a different group. Find it while the parent is still attached.
                     kill(-child, SIGSTOP);
@@ -154,9 +230,19 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
 #endif
                     break;
                 }
+#ifdef __APPLE__
+                if (has_leader && (poll_ticks % 8 == 0) && process_is_current(child, &initial_leader)) {
+                    record_detached_descendants(child, &initial_leader, child, &tracked);
+                }
+                poll_ticks += 1;
+#endif
                 nanosleep(&short_wait, NULL);
             }
             // The leader remains waitable until the group is cleaned up, so its PID cannot be reused.
+#ifdef __APPLE__
+            kill_tracked_detached(&tracked);
+            free(tracked.items);
+#endif
             kill(-child, SIGKILL);
             pid_t waited;
             do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);

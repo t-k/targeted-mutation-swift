@@ -7,27 +7,58 @@ struct Variant: Sendable {
 }
 
 struct Observations: Sendable {
+    let root: URL
     let events: Set<String>
 
     init(path: URL) {
+        root = path
         events = Set((try? FileManager.default.contentsOfDirectory(atPath: path.path)) ?? [])
     }
 
     func reached(_ site: String) -> Bool { events.contains("r-\(site)") }
     func activated(_ selector: Int) -> Bool { events.contains("a-\(selector)") }
+    func diverged(_ site: String) -> Bool { events.contains("d-\(site)") }
     func results(_ site: String) -> Set<Bool> {
         Set([false, true].filter { events.contains("v-\(site)-\($0 ? 1 : 0)") })
     }
     func integer(_ site: String) -> Set<String> {
         Set(["below", "left", "equal", "right", "above"].filter { events.contains("i-\(site)-\($0)") })
     }
+    func marginOverflows(_ site: String, lowered: Bool) -> Bool {
+        events.contains(lowered ? "i-\(site)-ovf-lo" : "i-\(site)-ovf-hi")
+    }
+    func nearestSummary(_ site: String, relative: Bool) -> String? {
+        guard events.contains("m-\(site)"),
+              let raw = try? String(contentsOf: root.appendingPathComponent("m-\(site)"), encoding: .utf8) else {
+            return nil
+        }
+        let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "|", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        var values: [String] = []
+        if !parts[0].isEmpty { values.append(String(parts[0])) }
+        if parts[1] == "1" { values.append(relative ? "0" : "equal") }
+        if !parts[2].isEmpty { values.append(String(parts[2])) }
+        guard !values.isEmpty else { return nil }
+        let label = relative ? "nearest observed lhs - rhs" : "nearest observed values"
+        return "\(label): \(values.joined(separator: ", "))"
+    }
 }
 
 enum Observation {
     static func distinguishingBucket(for candidate: Candidate) -> String? {
-        guard let site = candidate.schema, let rhs = site.threshold else { return nil }
+        guard let site = candidate.schema, site.threshold != nil || site.rightOperand != nil else { return nil }
         if candidate.rule == "comparison-boundary" { return "equal" }
-        guard candidate.rule == "integer-threshold",
+        if candidate.rule == "comparison-margin" {
+            let lowered = candidate.after.hasSuffix(" - 1)")
+            let raised = candidate.after.hasSuffix(" + 1)")
+            guard lowered || raised else { return nil }
+            switch site.comparisonOperator {
+            case "<", ">=": return lowered ? "left" : "equal"
+            case "<=", ">": return lowered ? "equal" : "right"
+            default: return nil
+            }
+        }
+        guard candidate.rule == "integer-threshold", let rhs = site.threshold,
               let value = Int64(rhs.replacingOccurrences(of: "_", with: "")), let alternative = Int64(candidate.after) else {
             return nil
         }
@@ -61,17 +92,26 @@ enum Instrumentation {
                 var cases = ""
                 let type = site.integerResult == true ? "Int" : "Bool"
                 let record = site.integerResult == true ? "recordInteger" : "record"
+                let trackDivergence = site.integerResult != true &&
+                    site.integerParameter != nil &&
+                    !["&&", "||"].contains(site.comparisonOperator)
                 for option in options {
                     let new = try replacing(in: original, range: (option.start - site.start)..<(option.end - site.start),
                                             expected: option.before, with: option.after)
                     let variant = Variant(candidate: option, selector: counter, site: key)
-                    cases += "case \(counter): return \(prefix).\(record)(\"\(key)\", (\(new))); "
+                    if trackDivergence {
+                        cases += "case \(counter): return \(prefix).recordMutant(\"\(key)\", original: (\(original)), mutated: (\(new))); "
+                    } else {
+                        cases += "case \(counter): return \(prefix).\(record)(\"\(key)\", (\(new))); "
+                    }
                     variants[option.id] = variant
                     counter += 1
                 }
                 let observe: String
                 if let lhs = site.integerParameter, let rhs = site.threshold {
-                    observe = "if \(prefix).tracksOperands { \(prefix).observe(\"\(key)\", (\(lhs)), (\(rhs))) }; "
+                    observe = "if \(prefix).tracksOperands { \(prefix).observe(\"\(key)\", (\(lhs)), (\(rhs)), relative: false) }; "
+                } else if let lhs = site.integerParameter, let rhs = site.rightOperand {
+                    observe = "if \(prefix).tracksOperands { \(prefix).observe(\"\(key)\", (\(lhs)), (\(rhs)), relative: true) }; "
                 } else { observe = "" }
                 let start = "({ () -> Swift.\(type) in switch \(prefix).pick(\"\(key)\", \(first), \(counter)) { "
                 let end = "default: \(observe)return \(prefix).\(record)(\"\(key)\", (\(original))) } }())"
@@ -103,6 +143,7 @@ enum Instrumentation {
         private final class State: @unchecked Sendable {
             private let lock = Foundation.NSLock()
             private var emitted: Swift.Set<Swift.String> = []
+            private var nearest: [Swift.String: (below: Swift.Int?, equal: Swift.Bool, above: Swift.Int?)] = [:]
 
             func emit(_ event: Swift.String, in directory: Swift.String) {
                 lock.lock()
@@ -112,6 +153,26 @@ enum Instrumentation {
                     if !Foundation.FileManager.default.createFile(atPath: path, contents: nil) {
                         Swift.fatalError("Could not write targeted-mutation-swift trace")
                     }
+                }
+            }
+
+            func updateNearest(_ site: Swift.String, below: Swift.Int?, equal: Swift.Bool, above: Swift.Int?, in directory: Swift.String) {
+                lock.lock()
+                defer { lock.unlock() }
+                var entry = nearest[site] ?? (nil, false, nil)
+                var changed = false
+                if let below, entry.below.map({ below > $0 }) ?? true { entry.below = below; changed = true }
+                if equal, !entry.equal { entry.equal = true; changed = true }
+                if let above, entry.above.map({ above < $0 }) ?? true { entry.above = above; changed = true }
+                guard changed else { return }
+                nearest[site] = entry
+                let lo = entry.below.map(Swift.String.init) ?? ""
+                let eq = entry.equal ? "1" : "0"
+                let hi = entry.above.map(Swift.String.init) ?? ""
+                let payload = (lo + "|" + eq + "|" + hi).data(using: .utf8)
+                let path = directory + "/m-" + site
+                if !Foundation.FileManager.default.createFile(atPath: path, contents: payload) {
+                    Swift.fatalError("Could not write targeted-mutation-swift trace")
                 }
             }
         }
@@ -132,12 +193,20 @@ enum Instrumentation {
             return value
         }
 
+        static func recordMutant(_ site: Swift.String, original: Swift.Bool, mutated: Swift.Bool) -> Swift.Bool {
+            if let directory, watching == site {
+                state.emit("v-" + site + (mutated ? "-1" : "-0"), in: directory)
+                if original != mutated { state.emit("d-" + site, in: directory) }
+            }
+            return mutated
+        }
+
         static func recordInteger(_ site: Swift.String, _ value: Swift.Int) -> Swift.Int {
             if active == 0, let directory { state.emit("r-" + site, in: directory) }
             return value
         }
 
-        static func observe<T, U>(_ site: Swift.String, _ left: T, _ right: U) {
+        static func observe<T, U>(_ site: Swift.String, _ left: T, _ right: U, relative: Swift.Bool) {
             guard let directory, let left = left as? Swift.Int, let right = right as? Swift.Int else { return }
             let (lower, minOverflow) = right.subtractingReportingOverflow(1)
             let (upper, maxOverflow) = right.addingReportingOverflow(1)
@@ -148,6 +217,16 @@ enum Instrumentation {
             else if left < right { bucket = "below" }
             else { bucket = "above" }
             state.emit("i-" + site + "-" + bucket, in: directory)
+            if minOverflow { state.emit("i-" + site + "-ovf-lo", in: directory) }
+            if maxOverflow { state.emit("i-" + site + "-ovf-hi", in: directory) }
+            if relative {
+                let (diff, overflow) = left.subtractingReportingOverflow(right)
+                if !overflow {
+                    state.updateNearest(site, below: diff < 0 ? diff : nil, equal: diff == 0, above: diff > 0 ? diff : nil, in: directory)
+                }
+            } else {
+                state.updateNearest(site, below: left < right ? left : nil, equal: left == right, above: left > right ? left : nil, in: directory)
+            }
         }
     }
 
@@ -157,10 +236,15 @@ enum Instrumentation {
 enum Assessment {
     static func source(_ result: TestResult, baseline: [String]) -> Verdict {
         switch result.state {
-        case .passed: result.inventory == baseline ? .survivor : .unstable
-        case .failed: !result.failedTests.isEmpty && result.failedTests.allSatisfy { baseline.contains($0) } ? .killed : .error
-        case .timedOut: .timeout
-        case .unconfirmed: .error
+        case .passed: return result.inventory == baseline ? .survivor : .unstable
+        case .failed:
+            guard !result.failedTests.isEmpty,
+                  result.failedTests.allSatisfy({ baseline.contains($0) }),
+                  result.inventory == baseline else { return .error }
+            return .killed
+        case .nonViable: return .nonViable
+        case .timedOut: return .timeout
+        case .unconfirmed: return .error
         }
     }
 
@@ -172,7 +256,7 @@ enum Assessment {
             return reached ? nil : .unreached
         case .failed:
             return activated ? source(result, baseline: baseline) : nil
-        case .timedOut, .unconfirmed:
+        case .nonViable, .timedOut, .unconfirmed:
             return nil
         }
     }

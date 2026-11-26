@@ -177,6 +177,7 @@ public enum Reporting {
         }
         let run: [String: Any] = [
             "tool": ["driver": ["name": "targeted-mutation-swift", "rules": rules]],
+            "originalUriBaseIds": ["%SRCROOT%": ["description": ["text": "Project root"]]],
             "columnKind": "utf16CodeUnits", "results": results,
             "invocations": [["executionSuccessful": report.exitCode != 3]]
         ]

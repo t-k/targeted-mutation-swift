@@ -151,8 +151,22 @@ struct SwiftTMT {
         }
         if config.resume, config.checkpoint == nil { throw TMTError("--resume requires --checkpoint") }
         if config.undoChanges, config.since == nil { throw TMTError("--undo-changes requires --since") }
-        if config.audit, config.sourceOnly { throw TMTError("--audit requires the shared execution route") }
+        if config.audit, config.sourceOnly || config.xcode != nil { throw TMTError("--audit requires the SwiftPM shared execution route") }
         if config.buildCache != nil, config.xcode != nil || isList { throw TMTError("--build-cache requires SwiftPM analysis") }
+        if let checkpoint = config.checkpoint {
+            func resolvedPath(_ url: URL) -> String {
+                let parent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+                return parent.appendingPathComponent(url.lastPathComponent).path
+            }
+            let cpPath = resolvedPath(checkpoint)
+            if let output, resolvedPath(output) == cpPath {
+                throw TMTError("--out and --checkpoint must be different files")
+            }
+            if let writeBaseline, resolvedPath(writeBaseline) == cpPath {
+                throw TMTError("--write-baseline and --checkpoint must be different files")
+            }
+        }
+        config.excludedOutputPaths = [output, writeBaseline].compactMap { $0 }
         if let baseline { config.baselineIDs = try Reporting.baseline(from: baseline) }
         if let replayReport { config.replayIDs = try Reporting.replayIDs(Data(contentsOf: replayReport)) }
         let result: Data

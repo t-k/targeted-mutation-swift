@@ -9,9 +9,8 @@ Init == /\ phase = "running"
         /\ signaled = "none"
 
 FinishNormally == /\ phase = "running"
-                  /\ phase' = "reaped"
-                  /\ occupant' = "vacant"
-                  /\ UNCHANGED <<recorded, signaled>>
+                  /\ phase' = "frozen"
+                  /\ UNCHANGED <<occupant, recorded, signaled>>
 
 FreezeGroup == /\ phase = "running"
                /\ phase' = "frozen"

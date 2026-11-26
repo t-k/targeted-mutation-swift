@@ -128,3 +128,36 @@ import Testing
     #expect(throws: TMTError.self) { try Campaign.run(config) }
     #expect(!manager.fileExists(atPath: try #require(config.buildCache).path))
 }
+
+@Test func danglingRelativeSymlinkEscapingWorkspaceIsRejected() throws {
+    let manager = FileManager.default
+    let root = manager.temporaryDirectory.appendingPathComponent("tmt-symlink-\(UUID())", isDirectory: true)
+    defer { try? manager.removeItem(at: root) }
+    let project = root.appendingPathComponent("App", isDirectory: true)
+    try manager.createDirectory(at: project, withIntermediateDirectories: true)
+    try manager.createSymbolicLink(atPath: project.appendingPathComponent("escape").path,
+                                   withDestinationPath: "../../../nonexistent-outside-target")
+    #expect(throws: TMTError.self) {
+        _ = try Workspace(project: project, workspace: project)
+    }
+}
+
+@Test func checkpointIdentityChangesWhenFilePermissionsChange() throws {
+    let manager = FileManager.default
+    let root = manager.temporaryDirectory.appendingPathComponent("tmt-perm-\(UUID())", isDirectory: true)
+    defer { try? manager.removeItem(at: root) }
+    try manager.createDirectory(at: root, withIntermediateDirectories: true)
+    let helper = root.appendingPathComponent("helper.sh")
+    try "#!/bin/sh\necho ok\n".write(to: helper, atomically: true, encoding: .utf8)
+    try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+    var config = Configuration(project: root, swift: "/usr/bin/swift")
+    config.xcode = nil
+    let ws1 = try Workspace(project: root, workspace: root)
+    defer { try? ws1.cleanup() }
+    let id1 = try Journal.identity(workspace: ws1, configuration: config, candidates: [])
+    try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: helper.path)
+    let ws2 = try Workspace(project: root, workspace: root)
+    defer { try? ws2.cleanup() }
+    let id2 = try Journal.identity(workspace: ws2, configuration: config, candidates: [])
+    #expect(id1 != id2)
+}

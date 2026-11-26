@@ -122,3 +122,49 @@ import Testing
     #expect(candidates.filter { $0.line >= 4 }.allSatisfy { $0.schema == nil })
     #expect(try Scanner.scan(file: "Rules.swift", source: source, full: false).isEmpty)
 }
+
+@Test func structMethodAndVariableRhsComparisonsEnableObservationAndMarginEdits() throws {
+    let source = """
+    struct Pricing {
+        static func eligible(_ age: Int, _ minimum: Int) -> Bool {
+            let cap = 100
+            if age >= 18 { return age <= cap }
+            return age >= minimum
+        }
+    }
+    func compound(_ x: Int) -> Bool {
+        return x >= 18 && x % 2 == 1
+    }
+    """
+    let items = try Scanner.scan(file: "Pricing.swift", source: source, full: false)
+    let constBoundary = try #require(items.first { $0.line == 4 && $0.rule == "comparison-boundary" && $0.before == ">=" })
+    #expect(constBoundary.schema?.integerParameter == "age")
+    #expect(constBoundary.schema?.threshold == "18")
+    let margins = items.filter { $0.line == 5 && $0.rule == "comparison-margin" }
+    #expect(Set(margins.map(\.after)) == ["(minimum - 1)", "(minimum + 1)"])
+    #expect(margins.allSatisfy { $0.schema?.rightOperand == "minimum" })
+    let lowered = try #require(margins.first { $0.after == "(minimum - 1)" })
+    let raised = try #require(margins.first { $0.after == "(minimum + 1)" })
+    #expect(Observation.distinguishingBucket(for: lowered) == "left")
+    #expect(Observation.distinguishingBucket(for: raised) == "equal")
+    let compoundBoundary = try #require(items.first { $0.line == 9 && $0.rule == "comparison-boundary" })
+    #expect(compoundBoundary.suggestion == nil)
+}
+
+@Test func inlineIgnoreDoesNotSuppressOuterBlocksOrFollowingLines() throws {
+    let source = """
+    func process(_ xs: [Int], _ out: inout Int) {
+        out = xs.count
+        _ = xs.isEmpty // tmt:ignore debug only
+    }
+    func blockComment(_ x: Int) -> Bool {
+        /* tmt:ignore first line */ let a = x >= 1
+        return x >= 2
+    }
+    """
+    let items = try Scanner.scan(file: "Block.swift", source: source, full: true)
+    let emptyBlock = try #require(items.first { $0.rule == "empty-block" && $0.line == 1 })
+    #expect(emptyBlock.suppression == nil)
+    let secondComparison = try #require(items.first { $0.rule == "comparison-boundary" && $0.line == 7 })
+    #expect(secondComparison.suppression == nil)
+}

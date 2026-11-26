@@ -13,6 +13,48 @@ public enum Scanner {
             ($0.start, $0.end, $0.rule, $0.after) < ($1.start, $1.end, $1.rule, $1.after)
         }
     }
+
+    static func ignoreDirectives(in source: String) -> [Int: (reason: String, standalone: Bool)] {
+        let tree = Parser.parse(source: source)
+        return ignoreDirectives(in: tree, map: SourceMap(source))
+    }
+
+    static func ignoreDirectives(in tree: SourceFileSyntax, map: SourceMap) -> [Int: (reason: String, standalone: Bool)] {
+        var directives: [Int: (String, Bool)] = [:]
+        for token in tree.tokens(viewMode: .sourceAccurate) {
+            for (trivia, start) in [(token.leadingTrivia, token.position.utf8Offset),
+                                    (token.trailingTrivia, token.endPositionBeforeTrailingTrivia.utf8Offset)] {
+                var offset = start
+                for piece in trivia {
+                    let length = piece.sourceLength.utf8Length
+                    switch piece {
+                    case .lineComment(let comment), .blockComment(let comment):
+                        if let range = comment.range(of: "tmt:ignore") {
+                            var reason = String(comment[range.upperBound...])
+                            if reason.hasSuffix("*/") { reason.removeLast(2) }
+                            reason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let startLocation = map.location(offset)
+                            let endOffset = offset + length
+                            let endLocation = map.location(max(offset, endOffset - 1))
+                            let beforeBlank = map.bytes[map.starts[startLocation.line - 1]..<offset].allSatisfy { $0 == 32 || $0 == 9 }
+                            let lineEnd = endLocation.line < map.starts.count ? map.starts[endLocation.line] - 1 : map.bytes.count
+                            let afterBlank = endOffset >= lineEnd ||
+                                map.bytes[endOffset..<lineEnd].allSatisfy { $0 == 32 || $0 == 9 || $0 == 13 }
+                            let standalone = beforeBlank && afterBlank
+                            directives[endLocation.line] = (reason.isEmpty ? "tmt:ignore" : reason, standalone)
+                        }
+                    default: break
+                    }
+                    offset += length
+                }
+            }
+        }
+        return directives
+    }
+
+    static func suppression(atLine line: Int, directives: [Int: (reason: String, standalone: Bool)]) -> String? {
+        directives[line]?.reason ?? (directives[line - 1].flatMap { $0.standalone ? $0.reason : nil })
+    }
 }
 
 private final class Catalogue: SyntaxVisitor {
@@ -49,29 +91,7 @@ private final class Catalogue: SyntaxVisitor {
         self.file = file
         map = SourceMap(source)
         self.full = full
-        var directives: [Int: (String, Bool)] = [:]
-        for token in tree.tokens(viewMode: .sourceAccurate) {
-            for (trivia, start) in [(token.leadingTrivia, token.position.utf8Offset),
-                                    (token.trailingTrivia, token.endPositionBeforeTrailingTrivia.utf8Offset)] {
-                var offset = start
-                for piece in trivia {
-                    switch piece {
-                    case .lineComment(let comment), .blockComment(let comment):
-                        if let range = comment.range(of: "tmt:ignore") {
-                            var reason = String(comment[range.upperBound...])
-                            if reason.hasSuffix("*/") { reason.removeLast(2) }
-                            reason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let location = map.location(offset)
-                            let standalone = map.bytes[map.starts[location.line - 1]..<offset].allSatisfy { $0 == 32 || $0 == 9 }
-                            directives[location.line] = (reason.isEmpty ? "tmt:ignore" : reason, standalone)
-                        }
-                    default: break
-                    }
-                    offset += piece.sourceLength.utf8Length
-                }
-            }
-        }
-        self.directives = directives
+        self.directives = Scanner.ignoreDirectives(in: tree, map: map)
         super.init(viewMode: .sourceAccurate)
     }
 
@@ -95,9 +115,7 @@ private final class Catalogue: SyntaxVisitor {
         let key = fingerprint([file, lexicalScope(context), rule, before, after, anchor])
         let n = occurrences[key, default: 0]
         occurrences[key] = n + 1
-        let refs = start.line...max(start.line, end.byte == 1 ? end.line - 1 : end.line)
-        let suppression = refs.compactMap { directives[$0]?.reason }.first ??
-            (directives[start.line - 1].flatMap { $0.standalone ? $0.reason : nil })
+        let suppression = Scanner.suppression(atLine: start.line, directives: directives)
         candidates.append(Candidate(id: fingerprint([key, String(n)]), file: file,
             line: start.line, column: start.byte, utf16Column: start.utf16,
             endLine: end.line, endUTF16Column: end.utf16, rule: rule, before: before, after: after,
@@ -161,8 +179,8 @@ private final class Catalogue: SyntaxVisitor {
                 let shape = elements.count == 3 ? schema(for: node, left: left, right: right, symbol: symbol) : nil
                 let originalOperator = range(op.operator)
                 let boundaryValue = integer(right)
-                let boundarySuggestion = witness(for: node, left: left, value: boundaryValue,
-                                                  expected: symbol == ">=" || symbol == "<=")
+                let boundarySuggestion = elements.count == 3 ? witness(for: node, left: left, value: boundaryValue,
+                                                  expected: symbol == ">=" || symbol == "<=") : nil
                 if let boundary = Self.boundaries[symbol] {
                     add(originalOperator, rule: "comparison-boundary", after: boundary, schema: shape,
                         suggestion: boundarySuggestion, context: Syntax(node))
@@ -178,6 +196,11 @@ private final class Catalogue: SyntaxVisitor {
                                 expected: symbol == "<" ? input < boundaryValue : symbol == ">" ? input > boundaryValue :
                                     symbol == "<=" ? input <= boundaryValue : input >= boundaryValue), context: Syntax(node))
                     }
+                } else if elements.count == 3, boundaryValue == nil, Self.boundaries[symbol] != nil,
+                          shape?.rightOperand != nil {
+                    let rhsText = right.trimmedDescription
+                    add(range(right), rule: "comparison-margin", after: "(\(rhsText) - 1)", schema: shape, context: Syntax(node))
+                    add(range(right), rule: "comparison-margin", after: "(\(rhsText) + 1)", schema: shape, context: Syntax(node))
                 }
                 if full, Self.boundaries[symbol] != nil {
                     for other in ["<", "<=", ">", ">=", "==", "!="]
@@ -251,13 +274,36 @@ private final class Catalogue: SyntaxVisitor {
             if let decl = current.as(StructDeclSyntax.self), !decl.attributes.isEmpty { return nil }
             if let decl = current.as(ClassDeclSyntax.self), !decl.attributes.isEmpty { return nil }
             if let decl = current.as(EnumDeclSyntax.self), !decl.attributes.isEmpty { return nil }
+            if let decl = current.as(ActorDeclSyntax.self), !decl.attributes.isEmpty { return nil }
+            if let decl = current.as(ExtensionDeclSyntax.self), !decl.attributes.isEmpty { return nil }
             parent = current.parent
         }
         let position = range(node)
-        let observation = witness(for: node, left: left, value: integer(right), expected: false) != nil
+        let pureLeft = isPureLocalOrParameter(name, in: function)
+        let hasLiteralThreshold = integer(right) != nil
+        let rightVarName = right.as(DeclReferenceExprSyntax.self)?.baseName.text
+        let pureRightVar = rightVarName.map { isPureLocalOrParameter($0, in: function) } ?? false
+        let observeInteger = pureLeft && (hasLiteralThreshold || pureRightVar)
         return SchemaSite(start: position.lowerBound, end: position.upperBound,
-                          comparisonOperator: symbol, integerParameter: observation ? name : nil,
-                          threshold: observation ? right.trimmedDescription : nil)
+                          comparisonOperator: symbol, integerParameter: observeInteger ? name : nil,
+                          threshold: observeInteger && hasLiteralThreshold ? right.trimmedDescription : nil,
+                          rightOperand: observeInteger && !hasLiteralThreshold ? rightVarName : nil)
+    }
+
+    private func isPureLocalOrParameter(_ name: String, in function: FunctionDeclSyntax?) -> Bool {
+        guard let function else { return false }
+        if function.signature.parameterClause.parameters.contains(where: { ($0.secondName ?? $0.firstName).text == name }) {
+            return true
+        }
+        if let body = function.body {
+            for item in body.statements {
+                if let decl = item.item.as(VariableDeclSyntax.self), decl.bindingSpecifier.text == "let",
+                   decl.bindings.contains(where: { $0.pattern.as(IdentifierPatternSyntax.self)?.identifier.text == name }) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func comparisonSchema(for expression: ExprSyntax, soleReturn: Bool = false) -> SchemaSite? {

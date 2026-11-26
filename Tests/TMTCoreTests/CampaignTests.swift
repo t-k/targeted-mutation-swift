@@ -81,6 +81,10 @@ import Testing
         #expect(verdict == scenario.expected,
                 Comment(rawValue: "\(scenario.state), shared=\(scenario.shared), active=\(scenario.active), names=\(scenario.names)"))
     }
+    let partialFailure = TestResult(state: .failed, inventory: [baseline[0]], failedTests: [baseline[0]], detail: "")
+    #expect(Assessment.source(partialFailure, baseline: baseline) == .error)
+    let nonViable = TestResult(state: .nonViable, inventory: [], failedTests: [], detail: "")
+    #expect(Assessment.source(nonViable, baseline: baseline) == .nonViable)
 }
 
 @Test func thresholdDistinguishingInputsAreExact() throws {
