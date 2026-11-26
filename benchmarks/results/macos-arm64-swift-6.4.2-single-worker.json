@@ -1,0 +1,113 @@
+{
+  "platform": "macOS-27.2.1-arm64-arm-64bit",
+  "swift": "Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)\nTarget: arm64-apple-macosx27.2.0",
+  "tmt": "targeted-mutation-swift 0.1.0",
+  "mutantkit": "mutantkit 1.3.2",
+  "tmtMode": "full catalogue filtered to matching rules",
+  "mutantkitMode": "optimized schemata using a precomputed plan",
+  "operators": [
+    ">= \u2192 >",
+    ">= \u2192 <"
+  ],
+  "sites": 2,
+  "workers": 1,
+  "warmup": 0,
+  "measuredPairs": 2,
+  "peerPlanningSeconds": 0.1363065,
+  "seconds": {
+    "tmt-replay": [
+      12.569504084,
+      12.106727249999999
+    ],
+    "mutantkit": [
+      24.1313465,
+      22.286191333000005
+    ]
+  },
+  "medians": {
+    "tmt-replay": 12.338115667,
+    "mutantkit": 23.208768916500002
+  },
+  "details": {
+    "tmt-replay": {
+      "builds": 2,
+      "directReplays": 4,
+      "mutationReplays": 4,
+      "resumed": 0,
+      "sourceRuns": 0,
+      "timing": {
+        "baseline-build": {
+          "invocations": 1,
+          "seconds": 7.973439667
+        },
+        "baseline-test": {
+          "invocations": 1,
+          "seconds": 0.769698583
+        },
+        "direct-validation": {
+          "invocations": 1,
+          "seconds": 0.069368541
+        },
+        "discovery": {
+          "invocations": 1,
+          "seconds": 0.386801166
+        },
+        "shared-build": {
+          "invocations": 1,
+          "seconds": 1.572232375
+        },
+        "shared-control-test": {
+          "invocations": 1,
+          "seconds": 0.763024958
+        },
+        "shared-prepare": {
+          "invocations": 1,
+          "seconds": 0.000367458
+        },
+        "shared-replay": {
+          "invocations": 4,
+          "seconds": 0.38522412600000006
+        },
+        "snapshot": {
+          "invocations": 1,
+          "seconds": 0.0029475
+        }
+      }
+    },
+    "mutantkit": {
+      "score": {
+        "excluded": {},
+        "killed": 2,
+        "noCoverage": 0,
+        "survived": 2
+      },
+      "executionStrategy": {
+        "effectiveCount": 4,
+        "fallbackCount": 0,
+        "fallbackReasonCounts": {},
+        "plannerFallbackReasonCounts": {},
+        "requested": "schemata"
+      },
+      "integrity": {
+        "buildFailures": 0,
+        "buildObserved": 4,
+        "classified": 4,
+        "discovered": 4,
+        "executed": 4,
+        "explicitlySkipped": 0,
+        "planned": 4,
+        "reported": 4,
+        "skippedByReason": [],
+        "sourceApplied": 4,
+        "violations": []
+      }
+    }
+  },
+  "tmtRevision": "7636118",
+  "tmtBuild": "Release with Xcode host SwiftSyntax",
+  "matchedEdits": 4,
+  "matchingVerdicts": {
+    "killed": 2,
+    "survived": 2
+  }
+}

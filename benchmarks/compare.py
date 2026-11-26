@@ -97,7 +97,7 @@ def main():
                 order.reverse()
             for name in order:
                 if name == "tmt-replay":
-                    seconds, stdout = run([tools[0], "analyze", str(project), "--rule", "comparison-boundary",
+                    seconds, stdout = run([tools[0], "analyze", str(project), "--full", "--rule", "comparison-boundary",
                                            "--rule", "comparison-negation", "--jobs", str(options.jobs), "--format", "json"], env, (2,))
                     report = json.loads(stdout)
                     found = {}
@@ -127,10 +127,13 @@ def main():
             "swift": run(["/usr/bin/swift", "--version"], env)[1].strip(),
             "tmt": run([tools[0], "--version"], env)[1].strip(),
             "mutantkit": run([tools[1], "--version"], env)[1].splitlines()[0],
+            "tmtMode": "full catalogue filtered to matching rules",
+            "mutantkitMode": "optimized schemata using a precomputed plan",
             "operators": [">= → >", ">= → <"],
             "sites": options.sites,
             "workers": options.jobs,
             "warmup": options.warmup,
+            "measuredPairs": options.runs,
             "peerPlanningSeconds": discover,
             "seconds": measurements,
             "medians": {name: statistics.median(times) for name, times in measurements.items()},
