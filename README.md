@@ -1,10 +1,34 @@
 # targeted-mutation-swift
 
-Find Swift tests that miss a boundary input or let a changed result pass. The tool shares a mutation vocabulary with the Rust, TypeScript, and Go implementations of Targeted Mutation Testing.
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Swift 6.0+](https://img.shields.io/badge/swift-6.0%2B-orange.svg)](Package.swift)
 
-## Install
+**Targeted mutation testing for Swift (`targeted-mutation-swift`)**: finds the boundary inputs and assertions your XCTest and Swift Testing suites miss—across SwiftPM packages and Xcode projects. Part of the Targeted Mutation Testing family alongside the Rust (`cargo tmt`) and TypeScript (`targeted-mutation`) implementations.
 
-Build with a Swift 6 toolchain. The package resolves a pinned SwiftSyntax dependency. Xcode analysis uses the selected Xcode installation and its `xcresulttool get test-results` commands. SwiftPM analysis uses the selected Xcode toolchain on macOS and `swift` on Linux. Override the driver with `--swift` or `TMT_SWIFT_DRIVER`.
+---
+
+## Why Targeted Mutation Testing?
+
+Conventional mutation testing tools mutate syntax blindly (`>=` → `>`), rebuild the project once per mutant, re-run tests in the dark, and leave you with raw `survived` verdicts to diagnose by hand.
+
+`targeted-mutation-swift` separates *what was not reached*, *what lacked a boundary input*, and *what ran with a flipped outcome without failing an assertion*:
+
+| Capability | Conventional Swift mutation testing | `targeted-mutation-swift` |
+| --- | --- | --- |
+| **Boundary & threshold gaps** | Operator swaps only (`>=` → `>`) | Swaps boundaries (`>=` → `>`), negates comparisons (`>=` → `<`), and shifts integer thresholds (`18` → `17`, `19`) with observed operand bucket checks |
+| **Survivor diagnosis (RIPR)** | Single `survived` bucket | Separates **`input-gap`**, **`assertion-gap`**, **`source-survivor`**, and **`unreached`** |
+| **Actionable test guidance** | Manual inspection | Emits concrete `XCTAssertTrue` / `XCTAssertFalse` calls for eligible integer boundaries and distinguishing input hints for logical, ternary, condition, and `??` edits |
+| **SwiftPM execution cost** | Full rebuild per mutant (`O(M)` builds) | Compiles eligible comparisons and typed single-return expressions into **one shared test bundle**, replays `.xctest` bundles directly, deduplicates identical byte edits (`reusedFrom`), and caches validated baseline build artifacts (`--build-cache`) |
+| **Fallback & verification** | Single execution strategy | Automatically routes unsupported contexts and Apple-specific edits to isolated source builds, with `--audit` to cross-check shared verdicts against exact source builds |
+| **PR & CI ergonomics** | Changed-line filtering only | Git diff scoping (`--since`), inverse hunk reversion (`--undo-changes`), survivor-only reruns (`--replay-survivors`), stable baselines, deterministic sharding, crash-safe checkpoints, and SARIF 2.1.0 |
+
+---
+
+## Quick Start
+
+### Install
+
+Build from source with a Swift 6 toolchain (macOS 13+ or Linux). The package resolves a pinned `swift-syntax` (`602.0.0`) dependency by default.
 
 ```sh
 swift build -c release
@@ -13,116 +37,339 @@ install -m 755 "$(swift build -c release --show-bin-path)/targeted-mutation-swif
 targeted-mutation-swift --version
 ```
 
-## Run
+- **Toolchain selection:** On macOS, SwiftPM analysis uses `/usr/bin/swift` (the active Xcode toolchain) by default, and Xcode analysis uses `xcrun xcodebuild` and `xcresulttool get test-results`. On Linux, SwiftPM analysis uses `swift` from `PATH`. Override the SwiftPM driver at any time with `--swift <PATH>` or `TMT_SWIFT_DRIVER`.
+- **Security note:** `targeted-mutation-swift` snapshots your workspace into a private temporary directory (`0700`) and builds and executes your project's tests and build plugins there. Run it only on code you trust.
 
-```sh
-targeted-mutation-swift analyze .
-targeted-mutation-swift analyze . --full --format json
-targeted-mutation-swift analyze . --full --audit
-targeted-mutation-swift list . --full --include 'Sources/**/Pricing.swift'
-targeted-mutation-swift analyze . --candidate CANDIDATE_ID --full
+### Catching missing boundaries and weak assertions
+
+Suppose `Sources/Demo/Eligibility.swift` defines two threshold checks:
+
+```swift
+public func isEligible(_ age: Int) -> Bool {
+    return age >= 18
+}
+
+public func hasDiscount(_ total: Int) -> Bool {
+    return total >= 5000
+}
 ```
 
-See the [migration guide](docs/migration.md) for matching an existing tool's test scope, comparing exact edits, and migrating CI gates.
+And `Tests/DemoTests/EligibilityTests.swift` exercises interior values on `isEligible` while calling `hasDiscount` without asserting its return value:
 
-### Focus and rerun
+```swift
+import Demo
+import XCTest
+
+final class EligibilityTests: XCTestCase {
+    func testEligibility() {
+        XCTAssertFalse(isEligible(16))
+        XCTAssertTrue(isEligible(21))
+        _ = hasDiscount(5000)
+    }
+}
+```
+
+Run `targeted-mutation-swift`:
+
+```text
+$ targeted-mutation-swift analyze . --assume-standard-integer-operators
+Sources/Demo/Eligibility.swift:2:16 input-gap [replayed] comparison-boundary >= → > [2db946a56ba7af4afcb79d3cb51a2087]
+  No baseline test exercised the distinguishing integer input.
+  Suggested test  XCTAssertTrue(isEligible(18))
+Sources/Demo/Eligibility.swift:2:19 input-gap [replayed] integer-threshold 18 → 17 [6fb8b6acef14ce2e9b13955d03dfabbf]
+  No baseline test exercised the distinguishing integer input.
+  Suggested test  XCTAssertFalse(isEligible(17))
+Sources/Demo/Eligibility.swift:2:19 input-gap [replayed] integer-threshold 18 → 19 [4a6cb8fdda7cdbbee25888949db65433]
+  No baseline test exercised the distinguishing integer input.
+  Suggested test  XCTAssertTrue(isEligible(18))
+Sources/Demo/Eligibility.swift:6:18 assertion-gap [replayed] comparison-boundary >= → > [5e18b70ecefc71c71b547afbda4f08ba]
+  The instrumented comparison observed only true on the baseline and only false after mutation. In xctest:-[DemoTests.EligibilityTests testEligibility], assert the affected output.
+  Suggested test  XCTAssertTrue(hasDiscount(5000))
+Sources/Demo/Eligibility.swift:6:18 assertion-gap [replayed] comparison-negation >= → < [c0c8374c07bdedc794810e903fd9af66]
+  The instrumented comparison observed only true on the baseline and only false after mutation. In xctest:-[DemoTests.EligibilityTests testEligibility], assert the affected output.
+Sources/Demo/Eligibility.swift:6:21 input-gap [replayed] integer-threshold 5000 → 4999 [c06745c8a1b0a4735fec4f430af3db9a]
+  No baseline test exercised the distinguishing integer input.
+  Suggested test  XCTAssertFalse(hasDiscount(4999))
+Sources/Demo/Eligibility.swift:6:21 assertion-gap [replayed] integer-threshold 5000 → 5001 [f2b555fe4ab0f2a54700cc9ac208544c]
+  The instrumented comparison observed only true on the baseline and only false after mutation. In xctest:-[DemoTests.EligibilityTests testEligibility], assert the affected output.
+  Suggested test  XCTAssertTrue(hasDiscount(5000))
+8 candidates in 9.870s  assertion-gap=3 input-gap=4 killed=1
+Builds 2, binary replays 8, source runs 0, resumed 0
+Accumulated phase time  baseline-build 5.717s (1)  baseline-test 0.765s (1)  direct-validation 0.067s (1)  discovery 0.538s (1)  shared-build 1.471s (1)  shared-control-test 0.742s (1)  shared-prepare 0.000s (1)  shared-replay 0.563s (8)  snapshot 0.003s (1)
+$ echo $?
+2
+```
+
+Add the suggested boundary and output assertions:
+
+```swift
+func testEligibility() {
+    XCTAssertFalse(isEligible(17))
+    XCTAssertTrue(isEligible(18))
+    XCTAssertFalse(hasDiscount(4999))
+    XCTAssertTrue(hasDiscount(5000))
+}
+```
+
+Re-run to verify all 8 candidates are killed in 2 builds (baseline + shared bundle):
+
+```text
+$ targeted-mutation-swift analyze . --assume-standard-integer-operators
+8 candidates in 10.048s  killed=8
+Builds 2, binary replays 8, source runs 0, resumed 0
+Accumulated phase time  baseline-build 5.608s (1)  baseline-test 0.772s (1)  direct-validation 0.068s (1)  discovery 0.373s (1)  shared-build 1.475s (1)  shared-control-test 0.745s (1)  shared-prepare 0.000s (1)  shared-replay 1.001s (8)  snapshot 0.002s (1)
+$ echo $?
+0
+```
+
+---
+
+## Understanding Findings & Mutation Catalogue
+
+### Verdicts
+
+| Status | Category | Meaning |
+| --- | --- | --- |
+| `input-gap` | Gap (exit `2`) | Recorded integer inputs never hit the exact value separating the mutated comparison or threshold from the original. |
+| `assertion-gap` | Gap (exit `2`) | Replay changed the observed set of Boolean comparison outcomes, yet every selected test still passed. |
+| `source-survivor` | Gap (exit `2`) | Every selected test passed after applying the edit (without narrower operand or Boolean-set divergence evidence). |
+| `unreached` | Gap (exit `2`) | The instrumented baseline control never executed this comparison in a deterministic campaign. |
+| `killed` | Distinguished | At least one named test from the baseline inventory failed on the mutated code. |
+| `non-viable` | Distinguished | A SwiftPM isolated source build rejected the edited source file with a compiler error. |
+| `suppressed` | Suppressed | Silenced by an inline `// tmt:ignore` directive or a `--baseline` file (does not trigger exit `2`). |
+| `timeout`, `unstable`, `build-error`, `error`, `audit-disagreement` | Incomplete (exit `3`) | Execution timed out, test inventory drifted from baseline, an unattributed build/runner failure occurred (including unconfirmed Xcode builds), or `--audit` disagreed between shared and source execution. |
+
+**Reviewing generated suggestions:** Concrete `XCTAssertTrue` / `XCTAssertFalse` calls are synthesized for single-expression top-level `Int -> Bool` functions, and distinguishing case hints are generated syntactically for logical operators (`&&` / `||`, including `!c.isEmpty && c.allSatisfy(...)`), ternary branches and swaps, forced conditions, `??` fallbacks, and `allSatisfy` → `contains`. Always check syntactic suggestions against the intended domain contract. For `assertion-gap` findings, the report names the exact test when a single test was selected.
+
+### Mutation Catalogue
+
+#### Default profile
+
+Focused on high-signal boundary and comparison bugs with minimal candidate noise:
+
+| Rule | Edit | Example |
+| --- | --- | --- |
+| `comparison-boundary` | `<` ↔ `<=`, `>` ↔ `>=` | `age >= 18` → `age > 18` |
+| `comparison-negation` | `<` ↔ `>=`, `<=` ↔ `>`, `==` ↔ `!=` | `age >= 18` → `age < 18` |
+| `integer-threshold` | Shifts decimal integer RHS by `-1` and `+1` (overflow-checked) | `age >= 18` → `age >= 17`, `age >= 19` |
+
+#### Full profile (`--full`)
+
+Includes everything in the default profile plus comprehensive syntactic, value, control-flow, and Apple-platform rules:
+
+| Family | Rules | What it mutates |
+| --- | --- | --- |
+| **Comparisons & conditions** | `comparison-operator`, `comparison-constant`, `condition-constant`, `condition-negation` | Additional `<`/`<=`/`>`/`>=`/`==`/`!=` alternatives on ordered comparisons (`==`/`!=` operator flips come from `comparison-negation`), replacing comparisons and `if`/`while`/`guard` conditions with `true`/`false`, and negating condition expressions (`!(cond)`) |
+| **Arithmetic, bitwise & assignment** | `arithmetic-operator`, `compound-assignment`, `unary-sign`, `remove-bitwise-not` | `+`, `-`, `*`, `/`, `%` (routing literal `/ 0` and `% 0` replacements to isolated source builds), wrapping `&+`/`&-`/`&*`, bitwise `&`/`\|`/`^`, shifts `<<`/`>>`, compound assignments (`+=` → `-=`, `*=`, `=`, etc.), unary `+` ↔ `-`, and `~x` → `(x)` |
+| **Booleans & logic** | `logical-operator`, `logical-operand`, `boolean-literal`, `boolean-value`, `remove-not` | `&&` ↔ `\|\|`, dropping either operand of `&&`/`\|\|`, flipping `true` ↔ `false`, forcing typed or inferred Boolean initializers (including parenthesized expressions, `===`/`!==`, and `Bool?` boolean expressions) to `true`/`false`, and `!x` → `(x)` |
+| **Optionals & ternaries** | `nil-coalescing`, `nil-coalescing-fallback`, `optional-force`, `remove-force-unwrap`, `ternary-branch`, `ternary-swap` | Keeping LHS or fallback of `??` (including each link in chained `a ?? b ?? c`), `?` → `!` on optional chains, removing `!` force unwraps, fixing ternaries to either branch, and swapping branches of simple, compound, and nested ternaries |
+| **Literals, collections & returns** | `integer-literal`, `float-literal`, `string-empty`, `empty-array`, `remove-array-element`, `empty-dictionary`, `return-value`, `range-boundary` | Integer literals → `0`/`1`, float literals → `0.0`/`1.0`, non-empty strings → `""`, non-empty arrays → `[]` plus single-element removal on 2–8 element arrays, non-empty dictionaries → `[:]`, `...` ↔ `..<`, and neutral return replacements (`true`/`false`, `""` for `String`/`Substring`, `0`/`1`/`-1` for signed numbers/`Double`/`Float`/`CGFloat`, `0`/`1` for unsigned integers, `nil` for optionals, `[]` for `Array`/`Set`, `[:]` for `Dictionary`) across functions, getters, subscripts, and closures |
+| **Methods & control flow** | `method-alternative`, `remove-call`, `empty-block`, `remove-else`, `loop-control` | `min` ↔ `max`, `first` ↔ `last`, `prefix` ↔ `suffix`, `dropFirst` ↔ `dropLast`, `floor` ↔ `ceil`, `allSatisfy`/`starts` → `contains`, `hasPrefix` ↔ `hasSuffix`/`contains`, `filter` → `map`, `map` ↔ `compactMap`; removing void calls and discarded `_ = ...` expressions (preserving `super.init`/`self.init` and trap calls); emptying `if`/`while`/`for`/`defer`/void-function blocks; deleting `else` branches; and swapping unlabeled `break` ↔ `continue` |
+
+#### Apple-specific rules (included in `--full`, evaluated via isolated source builds)
+
+| Rule | Target pattern & safety guards |
+| --- | --- |
+| `apple-continuation-resume-removal` | Replaces `continuation.resume(...)` with `()` on explicitly typed `CheckedContinuation` / `UnsafeContinuation` parameters, locals, and `self` properties (including optionals), or on inferred `withChecked*`/`withUnsafe*` continuation closure parameters when another unshadowed `resume` exists on that parameter (e.g., in a sibling branch). Hanging tests surface as `timeout`. |
+| `apple-post-await-cancellation-guard-removal` | Replaces `guard !Task.isCancelled else { return }` immediately following a statement containing `await` with `()`. |
+| `apple-required-decode-introduction` | Replaces `decoder.decodeIfPresent(T.self, forKey: k) ?? fallback` with required `decoder.decode(T.self, forKey: k)`. |
+| `apple-foreground-event-replacement` | Swaps `UIApplication.didBecomeActiveNotification` ↔ `UIApplication.willEnterForegroundNotification`. |
+| `apple-task-id-removal` | Removes the `id:` argument from SwiftUI `.task(id: ...)` modifiers so task re-triggering on state changes goes untested if unasserted. |
+| `apple-accessibility-label-removal` | Removes `.accessibilityLabel(...)` (including the `isEnabled:` overload) from view modifier chains. |
+| `apple-hit-area-shape-removal` | Removes `.contentShape(Rectangle())` applied directly to a SwiftUI `Button` chain or inside its label hierarchy. |
+
+---
+
+## Workflows
+
+### Focus, inspect, and replay survivors
+
+Preview candidates without compiling, narrow to specific files or lines, and re-run only surviving gaps while iterating on tests:
 
 ```sh
+# List candidates on specific lines without building
 targeted-mutation-swift list . --full --lines Sources/Pricing.swift:12-28
+
+# Analyze a slice with live stderr progress and save findings as JSONL
 targeted-mutation-swift analyze . --full --lines Sources/Pricing.swift:12-28 \
   --progress --format jsonl --out before.jsonl
 
-# After strengthening the tests:
+# Replay a single candidate by ID
+targeted-mutation-swift analyze . --full --candidate CANDIDATE_ID
+
+# After strengthening tests, re-evaluate only previous gaps (input-gap, assertion-gap, source-survivor, unreached)
 targeted-mutation-swift analyze . --replay-survivors before.jsonl --progress
 ```
 
-Repeat `--lines` with `FILE`, `FILE:LINE`, or `FILE:START-END` relative to the project. Candidates must overlap the selected lines. An unknown file produces a diagnostic. When combined with `--since`, changed and selected lines must overlap the edit at the same line.
+- **Line & file scoping:** Repeat `--lines` with `FILE`, `FILE:LINE`, or `FILE:START-END` relative to the project (unknown files fail fast with a diagnostic). Repeat `--include` and `--exclude` with project-relative globs (`*`, `**`, `?`). SwiftPM source discovery uses `swift package describe --type json` (including custom target paths); explicit `--include` globs can also opt test targets into mutation. Use `--workspace-root` when the package references local path dependencies in an enclosing directory.
+- **Survivor replay:** `--replay-survivors` accepts schema 1 JSON or JSONL reports, searches the full catalogue automatically, and composes with `--lines`, `--rule`, and `--shard`. Empty survivor sets run zero builds; stale candidate IDs fail before building. Pass the original `--include` options if custom targets were included, and pass `--since` with `--undo-changes` again when replaying `pr-revert` candidates.
+- **Inline suppression:** Place `// tmt:ignore <reason>` on the mutated line or as a standalone comment on the line immediately above to mark candidates `suppressed` with the recorded reason.
 
-`--replay-survivors` takes previous schema 1 JSON or JSONL findings and reevaluates input gaps, assertion gaps, source survivors, and unreached candidates against the current tests. It searches the full catalogue and supports `--lines`, `--rule`, and `--shard` filters. Use the same file discovery options if the previous report included custom targets. Empty selections run zero mutants. Candidate IDs that can no longer be found produce a diagnostic before building. For undo edits, pass the corresponding `--since` and `--undo-changes` options again.
+### Xcode projects and workspaces (macOS)
 
-`--progress` prints phase transitions and completed candidate counts to stderr. Completion lines include the most recently reported candidate ID, verdict, and duration. Checkpoints persist finished verdicts with `--checkpoint PATH`; `--resume` reuses them for matching campaign inputs.
-
-A SwiftPM manifest supplies the source inventory, including custom target paths. Repeat `--include` or `--exclude` to match project-relative globs. Explicit includes can select test targets. Use `--workspace-root` to include enclosing directories for local package dependencies. Comments such as `// tmt:ignore Generated by a template` suppress mutations on their line or on the next line when the comment stands alone.
-
-For an Xcode project or workspace, use a shared scheme. The Xcode backend runs exact source edits in separate derived data and reads the named results from the result bundle.
+Pass a shared scheme and project-relative `.xcodeproj` or `.xcworkspace`. The Xcode backend runs exact source edits with isolated `-derivedDataPath` and inspects per-run `.xcresult` bundles via `xcresulttool` (using `--build-timeout + --timeout` as the combined `xcodebuild test` deadline; candidates in files not compiled by the selected scheme's `.SwiftFileList` report `error`):
 
 ```sh
 targeted-mutation-swift analyze . --full \
   --xcode App.xcworkspace --scheme App \
-  --destination 'platform=iOS Simulator,name=iPhone 17'
+  --destination 'platform=iOS Simulator,name=iPhone 17' \
+  --filter AppTests/PricingTests
 ```
 
-Use `--filter` to select a SwiftPM regex or an Xcode test identifier.
-
-## Findings
-
-| Status | Meaning |
-| --- | --- |
-| `input-gap` | Recorded integer inputs miss the exact value separating the mutation from the original comparison. |
-| `assertion-gap` | A replay changed the set of Boolean results produced by the comparison and the tests still passed. |
-| `source-survivor` | The selected tests passed after the edit. |
-| `unreached` | The instrumented control did not record this comparison in a deterministic campaign. |
-| `killed` | A named test from the original suite failed after the edit or activated replay. |
-| `non-viable` | The Swift compiler rejected the edited source. |
-| `suppressed` | A source directive or previous baseline suppressed the gap. |
-| `timeout`, `unstable`, `build-error`, `error`, `audit-disagreement` | The run could not establish a verdict. |
-
-Integer boundary findings can include a concrete `XCTAssertTrue` or `XCTAssertFalse` call for a directly callable function accepting a single `Int`. Check the suggestion against the intended contract. Logical edits, ternary branches, forced conditions, and nil-coalescing fallbacks can suggest distinguishing cases for a test. These suggestions are derived from syntax and should be checked against the intended contract. For an assertion gap, the report describes the change in observed Boolean results and names the test when it is the only test selected.
-
-The default catalogue covers comparison boundary swaps, comparison negations, and adjacent decimal integer thresholds. `--full` adds ordered and equality comparisons, arithmetic, bitwise, wrapping and assignment operators, logical connectors and operands, negation, conditions, ranges, optionals, ternaries, literal and return replacements, array elements, selected method alternatives, call removal, block and `else` deletion, and loop control. `--source-only` uses exact source builds for the full catalogue. Repeat `--rule` or `--candidate` to narrow the requested scope.
-
-Full mode also removes explicitly discarded expressions such as `_ = (flush(), notify())`, swaps branches of compound and nested ternaries, and replaces each link of a chained `??` with its fallback. It can force typed Boolean initializers and inferred comparison or logical initializers, including parenthesized expressions and syntactically Boolean expressions assigned to an optional `Bool`. Neutral return values cover explicitly typed functions, computed properties, subscripts, and closures, including parenthesized types, `Substring`, and `CGFloat`.
-
-Apple-specific source edits include continuation resume removal, post-await cancellation guard removal, required decoding, foreground notification replacement, task ID removal, accessibility label removal, and rectangle hit-area removal on Buttons and within their labels. Resume removal recognizes explicitly typed continuation parameters, local variables, and `self` properties, including optionals. For an inferred continuation-constructor parameter, it requires another recognizable resume on that same parameter, which can be in a separate branch. A test that stops completing after the edit is reported as a timeout. The isolated source backend runs these edits against the selected platform's tests.
-
-## Pull requests and CI
+### Pull requests, baselines, sharding, and CI
 
 ```sh
+# PR gate: analyze changed lines + verify tracked Git hunks in discovered Swift files fail when reverted
 base="$(git merge-base HEAD origin/main)"
 targeted-mutation-swift analyze . --since "$base" --undo-changes \
   --full --format sarif --out mutation.sarif
 
+# Record a baseline of existing gaps (stable across line-number shifts within the same scope)
 targeted-mutation-swift analyze . --full --write-baseline mutation-baseline.json
-targeted-mutation-swift analyze . --full --baseline mutation-baseline.json \
-  --shard 0/4 --checkpoint mutation-shard-0.jsonl
 
+# Run deterministic shard 0 of 4 with baseline suppression and a crash-safe checkpoint journal
 targeted-mutation-swift analyze . --full --baseline mutation-baseline.json \
-  --shard 0/4 --checkpoint mutation-shard-0.jsonl --resume
+  --shard 0/4 --checkpoint /tmp/mutation-shard-0.jsonl
+
+# Resume an interrupted shard (reuses completed verdicts when workspace, options, env, and toolchain match)
+targeted-mutation-swift analyze . --full --baseline mutation-baseline.json \
+  --shard 0/4 --checkpoint /tmp/mutation-shard-0.jsonl --resume
 ```
 
-Git selection reads the tracked diff to the supplied reference and includes untracked matching files. `--undo-changes` adds inverse tracked hunks as independent edits. Use a merge base when the PR branch has diverged. A checkpoint stores completed verdicts and binds them to the snapshot, candidates, build settings, and toolchain. Use one journal per shard.
+- **Diff & hunk reversion:** `--since <REV>` scopes candidates to added/modified lines in tracked files plus untracked matching files (when combined with `--lines`, the Git diff and `--lines` must overlap on an edited line). Adding `--undo-changes` synthesizes `pr-revert` candidates that restore each changed Git hunk in discovered present tracked Swift files to `<REV>` independently (deleted and untracked files do not emit `pr-revert` candidates).
+- **Migration from other Swift mutation tools:** See [docs/migration.md](docs/migration.md) for side-by-side guidance when migrating from Muter, MutantKit, SwiftMutator, or `swift-mutation-testing`.
+
+### Exit codes & report formats
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | Complete with no unsuppressed gaps, or a successful listing |
-| `1` | Usage, workspace, or baseline failure |
-| `2` | Complete with unsuppressed gaps |
-| `3` | One or more incomplete verdicts |
-| `130` | Interrupted |
+| `0` | Analysis completed with no unsuppressed gaps (or `list` / `--help` / `--version` succeeded) |
+| `1` | Invalid CLI usage, workspace/baseline error, or unmodified baseline build/tests failed |
+| `2` | Analysis completed with one or more unsuppressed test gaps (`input-gap`, `assertion-gap`, `source-survivor`, `unreached`) and zero incomplete verdicts |
+| `3` | Incomplete campaign (`timeout`, `unstable`, `build-error`, `error`, or `audit-disagreement`; takes precedence over exit `2`) |
+| `130` | Interrupted (`SIGINT` / `SIGTERM`) |
 
-JSON and JSONL use schema version 1. SARIF uses UTF-16 source columns and partial fingerprints. Use the project's repository as the SARIF upload source root. Text findings include the candidate ID for `--candidate` and render terminal control characters harmlessly. Text and JSON include phase durations and source-route reasons; JSONL places the summary in its first line and the route reason on each applicable finding. Phase timings add the durations of tasks within each phase. Parallel tasks can overlap, so use the report's elapsed time for end-to-end comparisons. Restored verdicts retain their individual route reason; aggregate route counts cover the current run. Xcode build and test share one phase.
+- **`text` (default):** For `analyze`, prints unsuppressed gaps and incomplete findings with candidate IDs, source-route reasons, suggestions, summary counts, and phase timings (sanitizing terminal escape sequences, control characters, and BiDi overrides). For `list`, prints one candidate line per entry.
+- **`json` & `jsonl`:** For `analyze`, uses schema version `1` (`jsonl` emits a summary header object on line 1 followed by one `Finding` record per line; deduplicated candidates retain their own ID and reference the evaluated owner via `reusedFrom`). For `list`, `json` emits a `Candidate` array and `jsonl` emits one `Candidate` per line without a header.
+- **`sarif` (`analyze` only):** SARIF 2.1.0 with `utf16CodeUnits` columns, percent-encoded `%SRCROOT%`-relative URIs (upload with the project directory as the SARIF source root), and `targetedMutationId/v1` partial fingerprints (`list --format sarif` exits `1`).
 
-## How replay works
+---
 
-The tool snapshots the workspace and runs the original suite. It then compiles eligible complete comparison expressions into the same test bundle. Full mode can also replay selected arithmetic and logical edits in single-return functions with explicit `Int` or `Bool` types. The runtime records which alternative ran. An identical byte edit with the same replay and observation conditions can share one execution across rule IDs. JSON keeps every candidate and identifies the owner of a reused result with `reusedFrom`. Baseline suppressions apply to each ID. Direct bundle execution is selected after reproducing the SwiftPM control inventory. Rejected instruments, missing activation, and unsupported expression contexts use a private source build. `--audit` checks the shared results against exact source mutants. Xcode uses source builds.
+## CLI Reference
 
-For repeated SwiftPM runs, pass `--build-cache "$HOME/.cache/targeted-mutation-swift"`. Use a local, trusted location outside the workspace. The cache keeps one original build image per project and workspace pair. SwiftPM builds and runs the baseline tests on each invocation. A busy slot uses a fresh private workspace. A failed cached build or unconfirmed cached test launch can retry from clean artifacts. Scratch artifacts from mutation runs are discarded. Keep changing build inputs within `--workspace-root` for reliable reuse. The text and JSON reports show the cache outcome.
+Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 
-`--deterministic` declares that the selected tests and their reachability are repeatable, and that every relevant subprocess receives the trace environment and shares the trace directory. Pair it with `--assume-standard-integer-operators` to prune proven integer boundary and threshold survivors. This assumes the comparison resolves to the standard Swift integer operation. The [Lean boundary model](formal/Boundary.lean) proves the distinguishing buckets under that assumption. The [coalescing model](formal/Coalescing.lean) proves the value semantics of the right-associated fallback edits for pure option values. Use `--audit` to compare against source execution on a new project.
+### Scope & Selection
 
-The checkout is restored after each test invocation. On macOS, cancellation also stops attached descendants that SwiftPM started in separate process groups. Keep state outside that checkout, including external services and Simulator state, repeatable across runs. Build plugins, workspace-local dependencies, and tests must support relocation. Use an appropriate `--build-timeout` for initial package resolution and SDK builds. The Xcode fixture covers a host XCTest scheme. Simulator, UI test, and physical-device qualification require representative application projects.
+| Option | Description |
+| --- | --- |
+| `[PROJECT]` | Package or project directory to analyze (default: current directory `.`) |
+| `--list` | Alias for the `list` subcommand; preview candidates without building or testing |
+| `--include <GLOB>` | Keep only project-relative paths matching `<GLOB>` (repeatable; enables test-target discovery in SwiftPM) |
+| `--exclude <GLOB>` | Exclude project-relative paths matching `<GLOB>` (repeatable) |
+| `--lines <FILE[:LINE[-LINE]]>` | Restrict candidates to overlapping project-relative file/line spans (repeatable) |
+| `--since <REV>` | Restrict to lines changed since Git `<REV>` plus untracked files (use `git merge-base` on diverged branches) |
+| `--undo-changes` | Also evaluate inverse tracked Git hunks (`pr-revert`); requires `--since` |
+| `--rule <RULE>` | Keep only candidates from `<RULE>` (repeatable) |
+| `--candidate <ID>` | Evaluate only specific candidate IDs from `list` or a prior report (repeatable) |
+| `--replay-survivors <PATH>` | Re-evaluate gap candidates from a prior schema 1 JSON or JSONL report |
+| `--shard <INDEX/TOTAL>` | Select deterministic zero-based hash shard `INDEX` of `TOTAL` |
+| `--workspace-root <PATH>` | Enclosing directory to snapshot when the package uses local relative dependencies |
 
-## Development and benchmarks
+### Catalogue & Soundness
+
+| Option | Description |
+| --- | --- |
+| `--full` | Enable the full Swift and Apple syntax mutation catalogue |
+| `--source-only` | Evaluate the full catalogue purely via isolated per-mutant source builds |
+| `--deterministic` / `--conventional` | Enable (`--deterministic`) or disable (`--conventional`, default) trace-based pruning of unreached/certified variants |
+| `--assume-standard-integer-operators` | Certify fixed-width `Int` boundary and `±1` threshold buckets from runtime operand observations |
+| `--audit` | Re-run shared-bundle verdicts as isolated source builds and check distinguishing agreement (`audit-disagreement` on mismatch; incompatible with `--source-only`) |
+
+### Execution, Toolchains & Caching
+
+| Option | Description |
+| --- | --- |
+| `--filter <PATTERN>` (or `--test`) | Test filter: SwiftPM `--filter` regex or Xcode `-only-testing:` identifier |
+| `--xcode <PATH>` | Analyze a project-relative `.xcodeproj` or `.xcworkspace` on macOS (requires `--scheme`) |
+| `--scheme <NAME>` | Shared Xcode scheme to build and test (requires `--xcode`) |
+| `--destination <DEST>` | Xcode destination specifier (default: `platform=macOS`; requires `--xcode`) |
+| `--swift <PATH>` | SwiftPM driver executable (overrides `TMT_SWIFT_DRIVER` and platform default) |
+| `--swift-build-system <SYSTEM>` | Pass `--build-system native` or `--build-system swiftbuild` to SwiftPM |
+| `-j, --jobs <N>` | Concurrency budget `1...64` for SwiftPM builds and isolated source workers (default: `min(4, cores)`) |
+| `--timeout <SECONDS>` | Per-test-run timeout in `(0, 86400]`s (default: `120`; combined as `--build-timeout + --timeout` for `xcodebuild test`) |
+| `--build-timeout <SECONDS>` | Per-build timeout in `(0, 86400]`s (default: `600`; combined as `--build-timeout + --timeout` for `xcodebuild test`) |
+| `--build-cache <PATH>` | Trusted directory disjoint from `--workspace-root` for reusing validated SwiftPM baseline build artifacts |
+
+### Baselines, Checkpoints & Output
+
+| Option | Description |
+| --- | --- |
+| `--baseline <PATH>` | Suppress gap findings whose candidate IDs appear in `<PATH>` (JSON ID array or prior JSON report) |
+| `--write-baseline <PATH>` | Atomically write current gap and baseline-suppressed candidate IDs to `<PATH>` |
+| `--checkpoint <PATH>` | Persist completed non-incomplete verdicts to a locked journal file (use one file per shard) |
+| `--resume` | Reuse verdicts from `--checkpoint <PATH>` when snapshot, candidates, options, env, and toolchain match |
+| `--format <text\|json\|jsonl\|sarif>` | Output format (default: `text`) |
+| `--out <PATH>` | Write the formatted report atomically to `<PATH>` instead of stdout |
+| `--progress` | Print phase transitions and throttled candidate completion progress to stderr |
+| `-h, --help` / `--version` | Show CLI usage or print version |
+
+---
+
+## Architecture, Formal Models & Operational Notes
+
+### Hybrid replay pipeline
+
+See [docs/design/execution.md](docs/design/execution.md) for the execution architecture:
+
+1. **Snapshot & baseline validation:** Copies the workspace (using APFS `clonefile` on macOS when available) into a private directory, builds the unmodified package, runs the selected tests, and locks in the exact passing test inventory across XCTest and Swift Testing.
+2. **Shared test bundle & direct `.xctest` replay (SwiftPM):** Instruments non-overlapping eligible comparison sites—and in `--full` mode, eligible explicit `Int` arithmetic/bitwise and `Bool` logical single-return functions—into one shared build. After verifying that the unactivated control matches the baseline inventory and recording reachability/operand buckets, each variant is toggled via environment variables (`TMT_SWIFT_RUN_*`). When `--filter` is unset and direct `.xctest` bundle invocation reproduces the baseline inventory, replays invoke `xctest` (macOS) or the test bundle executable (Linux) directly to skip `swift test` driver overhead.
+3. **Byte-identical deduplication:** Candidates producing the exact same UTF-8 byte edit, schema site, and observation bucket share one evaluation (`reusedFrom` in JSON), while preserving distinct rule identities and per-ID baseline suppressions.
+4. **Isolated source fallback:** Candidates without a shared schema (such as statement/block deletions, Apple-specific edits, `#if` conditional code, closures, or attributed declarations), rejected shared builds, or unactivated shared runs fall back automatically to worker-isolated source builds (`sourceRoutes` records the exact reason).
+5. **Opt-in baseline build cache (`--build-cache`):** Maintains a `flock`-guarded (`0700`) pristine baseline build image per `(workspace, project)` in a directory disjoint from `--workspace-root`. Each run still executes the baseline build and test suite to validate reuse; busy cache slots fall back to a fresh private lane, and non-timeout cached build failures or unconfirmed cached test launches retry from clean artifacts (real test failures or timeouts discard the cached image and fail the baseline).
+
+### Determinism & machine-checked invariants
+
+- **`--deterministic` and `--assume-standard-integer-operators`:** `--deterministic` declares that test execution and reachability are repeatable and that any subprocesses spawned under test inherit `TMT_SWIFT_RUN_*` and share the trace directory. Pairing it with `--assume-standard-integer-operators` prunes proven `input-gap` survivors directly from baseline operand buckets without re-running tests, assuming `<`/`<=`/`>`/`>=` resolve to Swift's standard fixed-width integer comparisons.
+- **Formal models (`formal/`):**
+  - [formal/Boundary.lean](formal/Boundary.lean): Lean 4 proofs of the exact distinguishing integer buckets (`equal`, `left`, `right`) for `<`, `<=`, `>`, `>=` boundary swaps and `±1` threshold shifts.
+  - [formal/Coalescing.lean](formal/Coalescing.lean): Lean 4 proof of right-associated `??` chain link removal semantics for pure `Option` values.
+  - [formal/Campaign.tla](formal/Campaign.tla), [formal/Progress.tla](formal/Progress.tla), [formal/Performance.tla](formal/Performance.tla), and [formal/ProcessCleanup.tla](formal/ProcessCleanup.tla): TLA+ specifications model-checked with TLC covering exclusive worker ownership, checkout restoration before durable checkpointing, monotone progress reporting, pristine build-cache publication, and PID-reuse-safe detached process cleanup.
+
+### Operational caveats
+
+- **Checkout restoration & external state:** Each test invocation backs up the lane's checkout immediately beforehand and restores it afterward (in source builds, the mutated source file is then restored to its original snapshot), and macOS timeouts/interrupts also stop detached child processes tracked via `libproc`. Keep state outside the checkout (databases, network services, fixed ports, Simulator state) repeatable across runs, and ensure build plugins and tests tolerate directory relocation.
+- **Timing metrics:** `stats.timing` sums task durations within each phase; parallel worker phases can exceed wall-clock `elapsedSeconds`. Always compare end-to-end `elapsedSeconds` across runs.
+- **Xcode qualification:** Xcode projects always use isolated source builds (build and test share the `baseline-xcode` / `source-xcode` phases). The bundled Xcode fixture covers a macOS host XCTest scheme; qualify Simulator lifecycle, UI tests, and physical-device schemes on representative application targets.
+
+---
+
+## Development & Benchmarks
 
 ```sh
+# Run unit tests
 swift test --jobs 4
+
+# End-to-end SwiftPM smoke verification (XCTest + Swift Testing, source audit, checkpoints, and sharding)
 python3 benchmarks/smoke.py "$(swift build --show-bin-path)/targeted-mutation-swift"
+
+# End-to-end Xcode smoke verification (macOS with Xcode and xcodegen installed)
+python3 benchmarks/smoke.py "$(swift build --show-bin-path)/targeted-mutation-swift" --xcode-only
+
+# Formal verification (Lean 4 & TLA+ TLC)
 lean formal/Boundary.lean
+lean formal/Coalescing.lean
 tla2tools -config formal/Campaign.cfg formal/Campaign.tla
 tla2tools -config formal/Progress.cfg formal/Progress.tla
 tla2tools -config formal/Performance.cfg formal/Performance.tla
+tla2tools -config formal/ProcessCleanup.cfg formal/ProcessCleanup.tla
 ```
 
-The [peer benchmark](benchmarks/compare.py) compares matching edits with MutantKit's optimized execution profile. The [performance benchmark](benchmarks/performance.py) compares two TMT builds against identical arithmetic, Boolean, and duplicate edits. It checks candidate IDs, named failures, and the original source bytes before recording build and replay timings. The Swift compiler, SDK, project fixtures, and supported schemata determine the measured speed.
+- **Host SwiftSyntax fast build:** Setting `TMT_SWIFT_HOST_LIB` to a toolchain library directory providing compatible `SwiftSyntax` / `SwiftParser` / `SwiftOperators` modules builds without fetching `swift-syntax` from GitHub (see [Package.swift](Package.swift)).
+- **Benchmarks:** [benchmarks/compare.py](benchmarks/compare.py) benchmarks matched comparison edits and verdicts against MutantKit 1.3.2 (`--require-schemata`), and [benchmarks/performance.py](benchmarks/performance.py) compares build counts, shared replay, edit deduplication, and `--build-cache` hit/miss timings across revisions (recorded results in [benchmarks/results/](benchmarks/results/)).
 
-Apache-2.0. See [LICENSE](LICENSE).
+---
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
