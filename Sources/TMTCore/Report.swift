@@ -9,7 +9,8 @@ public enum Reporting {
         switch format {
         case .json: return try json(report, pretty: true)
         case .jsonl:
-            var output = try json(["schema": report.schema, "candidates": report.candidates, "exitCode": Int(report.exitCode)])
+            var output = try json(JSONLHeader(schema: report.schema, candidates: report.candidates, exitCode: report.exitCode,
+                                             stats: report.stats, elapsedSeconds: report.elapsedSeconds, counts: report.counts))
             for item in report.findings { output.append(try json(item)) }
             return output
         case .sarif: return try sarif(report)
@@ -17,13 +18,24 @@ public enum Reporting {
             var lines: [String] = []
             for finding in report.findings where finding.status.gap || finding.status.incomplete {
                 let item = finding.candidate
-                lines.append("\(safe(item.file)):\(item.line):\(item.column) \(finding.status.rawValue) [\(finding.evidence)] \(item.rule) \(safe(item.before)) → \(safe(item.after))")
+                lines.append("\(safe(item.file)):\(item.line):\(item.column) \(finding.status.rawValue) [\(finding.evidence)] \(item.rule) \(safe(item.before)) → \(safe(item.after)) [\(item.id)]")
+                if let route = finding.routeReason { lines.append("  Source route  \(safe(route))") }
                 if let detail = finding.detail, !detail.isEmpty { lines.append("  \(safe(String(detail.prefix(500))))") }
                 if finding.status.gap, let suggestion = item.suggestion { lines.append("  Suggested test  \(safe(suggestion))") }
             }
             let counts = report.counts.keys.sorted().map { "\($0)=\(report.counts[$0, default: 0])" }.joined(separator: " ")
             lines.append("\(report.candidates) candidates in \(String(format: "%.3f", report.elapsedSeconds))s  \(counts)")
             lines.append("Builds \(report.stats.builds), binary replays \(report.stats.mutationReplays), source runs \(report.stats.sourceRuns), resumed \(report.stats.resumed)")
+            if let timing = report.stats.timing, !timing.isEmpty {
+                let phases = timing.sorted(by: { $0.key < $1.key }).map {
+                    "\($0.key) \(String(format: "%.3f", $0.value.seconds))s (\($0.value.invocations))"
+                }
+                lines.append("Accumulated phase time  " + phases.joined(separator: "  "))
+            }
+            if let routes = report.stats.sourceRoutes, !routes.isEmpty {
+                let reasons = routes.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }
+                lines.append("Source routes  " + reasons.joined(separator: " "))
+            }
             return Data((lines.joined(separator: "\n") + "\n").utf8)
         }
     }
@@ -40,6 +52,73 @@ public enum Reporting {
             return output
         case .sarif: throw TMTError("SARIF requires evaluated findings")
         }
+    }
+
+    public static func replayIDs(_ data: Data) throws -> Set<String> {
+        let decoder = JSONDecoder()
+        let entries: [ReplayEntry]
+        if let report = try? decoder.decode(ReplayReport.self, from: data) {
+            guard report.schema == 1 else { throw TMTError("Unsupported mutation report schema") }
+            guard report.candidates == report.findings.count else {
+                throw TMTError("Previous mutation report has an inconsistent candidate count")
+            }
+            entries = report.findings
+        } else {
+            let lines = data.split(separator: 10).filter { $0.contains { ![9, 13, 32].contains($0) } }
+            guard let first = lines.first,
+                  let header = try? decoder.decode(ReplayHeader.self, from: Data(first)),
+                  header.schema == 1, header.candidates == lines.count - 1 else {
+                throw TMTError("Expected a complete schema 1 JSON or JSONL mutation report")
+            }
+            do { entries = try lines.dropFirst().map { try decoder.decode(ReplayEntry.self, from: Data($0)) } }
+            catch { throw TMTError("Invalid finding in previous mutation report") }
+        }
+        var ids: Set<String> = []
+        var gaps: Set<String> = []
+        for entry in entries {
+            guard !entry.candidate.id.isEmpty, ids.insert(entry.candidate.id).inserted else {
+                throw TMTError("Previous mutation report contains empty or duplicate IDs")
+            }
+            if entry.status.gap { gaps.insert(entry.candidate.id) }
+        }
+        return gaps
+    }
+
+    private struct JSONLHeader: Encodable {
+        let schema: Int
+        let candidates: Int
+        let exitCode: Int32
+        let stats: RunStats
+        let elapsedSeconds: Double
+        let counts: [String: Int]
+    }
+
+    private struct ReplayReport: Decodable {
+        let schema: Int
+        let candidates: Int
+        let findings: [ReplayEntry]
+    }
+
+    private struct ReplayHeader: Decodable {
+        let schema: Int
+        let candidates: Int
+        private enum CodingKeys: String, CodingKey { case schema, candidates, exitCode, findings }
+
+        init(from decoder: any Decoder) throws {
+            let keys = try decoder.container(keyedBy: CodingKeys.self)
+            guard !keys.contains(.findings) else {
+                throw TMTError("JSONL header must not contain findings")
+            }
+            schema = try keys.decode(Int.self, forKey: .schema)
+            candidates = try keys.decode(Int.self, forKey: .candidates)
+            _ = try keys.decode(Int.self, forKey: .exitCode)
+        }
+    }
+
+    private struct ReplayEntry: Decodable {
+        struct Identity: Decodable { let id: String }
+        let candidate: Identity
+        let status: Verdict
     }
 
     public static func baseline(from url: URL) throws -> Set<String> {

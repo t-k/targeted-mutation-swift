@@ -5,16 +5,19 @@ struct ParityEdit {
     let bytes: Range<Int>
     let rule: String
     let replacement: String
+    let suggestion: String?
 
-    init(bytes: Range<Int>, rule: String, replacement: String) {
+    init(bytes: Range<Int>, rule: String, replacement: String, suggestion: String? = nil) {
         self.bytes = bytes
         self.rule = rule
         self.replacement = replacement
+        self.suggestion = suggestion
     }
 
-    init(_ node: some SyntaxProtocol, _ rule: String, _ replacement: String, offset: Int = 0) {
+    init(_ node: some SyntaxProtocol, _ rule: String, _ replacement: String, offset: Int = 0,
+         suggestion: String? = nil) {
         let range = Self.range(node)
-        self.init(bytes: (range.lowerBound + offset)..<(range.upperBound + offset), rule: rule, replacement: replacement)
+        self.init(bytes: (range.lowerBound + offset)..<(range.upperBound + offset), rule: rule, replacement: replacement, suggestion: suggestion)
     }
 
     static func range(_ node: some SyntaxProtocol) -> Range<Int> {
@@ -45,7 +48,8 @@ enum ParityEdits {
             if standardComparison || logicalInitializer,
                !elements[0].is(TryExprSyntax.self), !elements[0].is(AwaitExprSyntax.self) {
                 let rule = standardComparison ? "comparison-constant" : "boolean-value"
-                return ["true", "false"].map { ParityEdit(node, rule, $0) }
+                return ["true", "false"].map { ParityEdit(node, rule, $0,
+                    suggestion: TestGuidance.condition(node.trimmedDescription, replacedWith: $0)) }
             }
             if op != "??" && !standardComparison && !logicalInitializer { return [] }
         }
@@ -335,7 +339,8 @@ enum ParityEdits {
             let symbol = node.operator.as(BinaryOperatorExprSyntax.self)?.operator.text
             if symbol == "??" {
                 if complex {
-                    edits.append(ParityEdit(node, "nil-coalescing-fallback", "(\(node.rightOperand.trimmedDescription))", offset: offset))
+                    edits.append(ParityEdit(node, "nil-coalescing-fallback", "(\(node.rightOperand.trimmedDescription))", offset: offset,
+                                             suggestion: TestGuidance.nilFallback(left: node.leftOperand, right: node.rightOperand)))
                 }
                 if let call = peeled(node.leftOperand).as(FunctionCallExprSyntax.self),
                    let method = call.calledExpression.as(MemberAccessExprSyntax.self)?.declName.baseName,
@@ -347,7 +352,8 @@ enum ParityEdits {
             }
             if let symbol, comparisons.contains(symbol), !isStatement || node.parent != nil {
                 for constant in ["true", "false"] {
-                    edits.append(ParityEdit(node, "comparison-constant", constant, offset: offset))
+                    edits.append(ParityEdit(node, "comparison-constant", constant, offset: offset,
+                        suggestion: TestGuidance.condition(node.trimmedDescription, replacedWith: constant)))
                 }
             }
             return .visitChildren
@@ -365,7 +371,9 @@ enum ParityEdits {
                                          expected: node.elseExpression.trimmedDescription, with: "(\(node.thenExpression.trimmedDescription))"),
                let swap = try? replacing(in: tail, range: (first.lowerBound - base)..<(first.upperBound - base),
                                          expected: node.thenExpression.trimmedDescription, with: "(\(node.elseExpression.trimmedDescription))") {
-                edits.append(ParityEdit(node, "ternary-swap", "(\(swap))", offset: offset))
+                edits.append(ParityEdit(node, "ternary-swap", "(\(swap))", offset: offset,
+                                         suggestion: TestGuidance.ternary(condition: node.condition,
+                                             then: node.thenExpression, otherwise: node.elseExpression)))
             }
             return .visitChildren
         }

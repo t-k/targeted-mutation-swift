@@ -139,14 +139,16 @@ public struct Finding: Codable, Sendable {
     public let evidence: String
     public let detail: String?
     public let failedTests: [String]
+    public let routeReason: String?
 
     init(_ candidate: Candidate, _ status: Verdict, _ evidence: String,
-         _ detail: String? = nil, failedTests: [String] = []) {
+         _ detail: String? = nil, failedTests: [String] = [], routeReason: String? = nil) {
         self.candidate = candidate
         self.status = status
         self.evidence = evidence
         self.detail = detail
         self.failedTests = failedTests
+        self.routeReason = routeReason
     }
 }
 
@@ -156,6 +158,8 @@ public struct RunStats: Codable, Sendable {
     public internal(set) var directReplays = 0
     public internal(set) var sourceRuns = 0
     public internal(set) var resumed = 0
+    public internal(set) var timing: [String: PhaseTiming]?
+    public internal(set) var sourceRoutes: [String: Int]?
 }
 
 public struct Report: Codable, Sendable {

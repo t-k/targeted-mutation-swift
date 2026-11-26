@@ -114,7 +114,7 @@ private final class Catalogue: SyntaxVisitor {
         for (edit, context) in supplemental {
             let identity = EditIdentity(bytes: edit.bytes, replacement: edit.replacement)
             guard seen.insert(identity).inserted else { continue }
-            add(edit.bytes, rule: edit.rule, after: edit.replacement, context: context)
+            add(edit.bytes, rule: edit.rule, after: edit.replacement, suggestion: edit.suggestion, context: context)
         }
     }
 
@@ -191,13 +191,18 @@ private final class Catalogue: SyntaxVisitor {
             default: family = "arithmetic-operator"
             }
             for other in Self.alternatives[symbol, default: []] {
-                append(op.operator, rule: family, after: other)
+                let recognizableOperands = slot == 1 &&
+                    (elements.count == 3 || elements[3].is(UnresolvedTernaryExprSyntax.self))
+                let hint = family == "logical-operator" ? TestGuidance.logical(symbol,
+                    left: recognizableOperands ? left : nil, right: recognizableOperands ? right : nil) : nil
+                append(op.operator, rule: family, after: other, suggestion: hint)
             }
             if elements.count == 3 {
                 if symbol == "&&" || symbol == "||" || symbol == "??" {
                     append(node, rule: symbol == "??" ? "nil-coalescing" : "logical-operand", after: "(\(left.trimmedDescription))")
                     append(node, rule: symbol == "??" ? "nil-coalescing-fallback" : "logical-operand",
-                           after: "(\(right.trimmedDescription))")
+                           after: "(\(right.trimmedDescription))",
+                           suggestion: symbol == "??" ? TestGuidance.nilFallback(left: left, right: right) : nil)
                 }
             }
         }
@@ -312,7 +317,10 @@ private final class Catalogue: SyntaxVisitor {
 
     override func visit(_ node: ConditionElementSyntax) -> SyntaxVisitorContinueKind {
         if full, let expression = node.condition.as(ExprSyntax.self) {
-            for value in ["true", "false"] { append(expression, rule: "condition-constant", after: value) }
+            for value in ["true", "false"] {
+                append(expression, rule: "condition-constant", after: value,
+                       suggestion: TestGuidance.condition(expression.trimmedDescription, replacedWith: value))
+            }
             append(expression, rule: "condition-negation", after: "!(\(expression.trimmedDescription))")
         }
         return .visitChildren
@@ -320,9 +328,12 @@ private final class Catalogue: SyntaxVisitor {
 
     override func visit(_ node: TernaryExprSyntax) -> SyntaxVisitorContinueKind {
         if full {
-            append(node, rule: "ternary-branch", after: "(\(node.thenExpression.trimmedDescription))")
-            append(node, rule: "ternary-branch", after: "(\(node.elseExpression.trimmedDescription))")
-            append(node, rule: "ternary-swap", after: "(\(node.condition.trimmedDescription) ? (\(node.elseExpression.trimmedDescription)) : (\(node.thenExpression.trimmedDescription)))")
+            append(node, rule: "ternary-branch", after: "(\(node.thenExpression.trimmedDescription))",
+                   suggestion: TestGuidance.ternaryBranch(condition: node.condition, originalAlternative: node.elseExpression, alwaysThen: true))
+            append(node, rule: "ternary-branch", after: "(\(node.elseExpression.trimmedDescription))",
+                   suggestion: TestGuidance.ternaryBranch(condition: node.condition, originalAlternative: node.thenExpression, alwaysThen: false))
+            append(node, rule: "ternary-swap", after: "(\(node.condition.trimmedDescription) ? (\(node.elseExpression.trimmedDescription)) : (\(node.thenExpression.trimmedDescription)))",
+                   suggestion: TestGuidance.ternary(condition: node.condition, then: node.thenExpression, otherwise: node.elseExpression))
         }
         return .visitChildren
     }
@@ -332,9 +343,12 @@ private final class Catalogue: SyntaxVisitor {
             if let seq = node.parent?.parent?.as(SequenceExprSyntax.self) {
                 let expressions = Array(seq.elements)
                 if expressions.count == 3, expressions[1].id == node.id {
-                    append(seq, rule: "ternary-branch", after: "(\(node.thenExpression.trimmedDescription))")
-                    append(seq, rule: "ternary-branch", after: "(\(expressions[2].trimmedDescription))")
-                    append(seq, rule: "ternary-swap", after: "(\(expressions[0].trimmedDescription) ? (\(expressions[2].trimmedDescription)) : (\(node.thenExpression.trimmedDescription)))")
+                    append(seq, rule: "ternary-branch", after: "(\(node.thenExpression.trimmedDescription))",
+                           suggestion: TestGuidance.ternaryBranch(condition: expressions[0], originalAlternative: expressions[2], alwaysThen: true))
+                    append(seq, rule: "ternary-branch", after: "(\(expressions[2].trimmedDescription))",
+                           suggestion: TestGuidance.ternaryBranch(condition: expressions[0], originalAlternative: node.thenExpression, alwaysThen: false))
+                    append(seq, rule: "ternary-swap", after: "(\(expressions[0].trimmedDescription) ? (\(expressions[2].trimmedDescription)) : (\(node.thenExpression.trimmedDescription)))",
+                           suggestion: TestGuidance.ternary(condition: expressions[0], then: node.thenExpression, otherwise: expressions[2]))
                 }
             }
         }
@@ -365,7 +379,9 @@ private final class Catalogue: SyntaxVisitor {
         if full {
             queue(ParityEdits.member(node), in: node)
             let name = node.declName.baseName
-            for other in Self.methodAlternatives[name.text, default: []] { append(name, rule: "method-alternative", after: other) }
+            for other in Self.methodAlternatives[name.text, default: []] {
+                append(name, rule: "method-alternative", after: other, suggestion: TestGuidance.alternative(node, replacing: other))
+            }
         }
         return .visitChildren
     }

@@ -1,12 +1,62 @@
 import Foundation
 
+public struct SourceLines: Sendable {
+    let file: String
+    let lines: ClosedRange<Int>?
+
+    public init(_ input: String) throws {
+        let parts = input.split(separator: ":", omittingEmptySubsequences: false)
+        guard (1...2).contains(parts.count), let path = parts.first, !path.hasPrefix("/") else {
+            throw TMTError("Expected a project-relative --lines FILE[:LINE[-LINE]]")
+        }
+        let components = path.split(separator: "/").filter { $0 != "." }
+        guard !components.isEmpty, !components.contains("..") else {
+            throw TMTError("Expected a project-relative --lines file")
+        }
+        file = components.joined(separator: "/")
+        if parts.count == 1 {
+            lines = nil
+        } else {
+            let interval = parts[1].split(separator: "-", omittingEmptySubsequences: false)
+            guard (1...2).contains(interval.count),
+                  interval.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }),
+                  let lower = Int(interval[0]), let upper = Int(interval[interval.count - 1]),
+                  lower > 0, lower <= upper else {
+                throw TMTError("Invalid --lines range: \(parts[1])")
+            }
+            lines = lower...upper
+        }
+    }
+
+    func contains(_ candidate: Candidate) -> Bool {
+        candidate.file == file && (lines?.overlaps(candidate.editedLines) ?? true)
+    }
+}
+
+private extension Candidate {
+    var editedLines: ClosedRange<Int> {
+        let inclusiveEnd = endUTF16Column == 1 ? endLine - 1 : endLine
+        return line...max(line, inclusiveEnd)
+    }
+}
+
 struct Scope {
     let lines: [String: [Range<Int>]]
     let reverts: [Candidate]
 
-    func contains(_ candidate: Candidate) -> Bool {
-        lines[candidate.file, default: []].contains {
-            $0.lowerBound <= max(candidate.line, candidate.endLine) && candidate.line < $0.upperBound
+    func contains(_ candidate: Candidate) -> Bool { contains(candidate, restricting: []) }
+
+    func contains(_ candidate: Candidate, restricting selection: [SourceLines]) -> Bool {
+        let spans = selection.filter { $0.file == candidate.file }
+        guard selection.isEmpty || !spans.isEmpty else { return false }
+        return lines[candidate.file, default: []].contains { changed in
+            guard !changed.isEmpty else { return false }
+            let relevant = changed.lowerBound...(changed.upperBound - 1)
+            let edited = candidate.editedLines
+            let lower = max(relevant.lowerBound, edited.lowerBound)
+            let upper = min(relevant.upperBound, edited.upperBound)
+            guard lower <= upper else { return false }
+            return selection.isEmpty || spans.contains { $0.lines?.overlaps(lower...upper) ?? true }
         }
     }
 

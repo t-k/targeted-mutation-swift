@@ -42,6 +42,8 @@ struct SwiftTMT {
         var output: URL?
         var baseline: URL?
         var writeBaseline: URL?
+        var replayReport: URL?
+        var showProgress = false
         var xcode: String?
         var scheme: String?
         var destination = "platform=macOS"
@@ -90,6 +92,11 @@ struct SwiftTMT {
             case "--exclude": config.excludes.append(try value())
             case "--rule": config.rules.append(try value())
             case "--candidate": config.selectedIDs.insert(try value())
+            case "--lines": config.lines.append(try SourceLines(value()))
+            case "--replay-survivors":
+                guard replayReport == nil else { throw TMTError("--replay-survivors accepts one report") }
+                replayReport = location(try value())
+            case "--progress": try flag(); showProgress = true
             case "--filter", "--test": config.filter = try value()
             case "--swift": config.swift = try value()
             case "--swift-build-system":
@@ -145,13 +152,14 @@ struct SwiftTMT {
         if config.undoChanges, config.since == nil { throw TMTError("--undo-changes requires --since") }
         if config.audit, config.sourceOnly { throw TMTError("--audit requires the shared execution route") }
         if let baseline { config.baselineIDs = try Reporting.baseline(from: baseline) }
+        if let replayReport { config.replayIDs = try Reporting.replayIDs(Data(contentsOf: replayReport)) }
         let result: Data
         let code: Int32
         if isList {
             result = try Reporting.candidates(Campaign.preview(config), as: format)
             code = 0
         } else {
-            let report = try Campaign.run(config)
+            let report = try Campaign.run(config, progress: showProgress ? writeProgress : nil)
             result = try Reporting.report(report, as: format)
             if let writeBaseline { try Reporting.baseline(report).write(to: writeBaseline, options: .atomic) }
             code = report.exitCode
@@ -159,6 +167,10 @@ struct SwiftTMT {
         if let output { try result.write(to: output, options: .atomic) }
         else { try FileHandle.standardOutput.write(contentsOf: result) }
         return code
+    }
+
+    private static func writeProgress(_ message: String) {
+        FileHandle.standardError.write(Data(("targeted-mutation-swift: " + Reporting.safe(message) + "\n").utf8))
     }
 
     static let help = """
@@ -172,6 +184,9 @@ struct SwiftTMT {
       --source-only                    Build each full-catalogue edit in isolation
       --rule RULE                      Keep only this rule (repeatable)
       --candidate ID                   Replay a candidate from list or a report (repeatable)
+      --lines FILE[:LINE[-LINE]]       Restrict edits to project-relative lines (repeatable)
+      --replay-survivors PATH          Reevaluate survivors from a JSON or JSONL report
+      --progress                       Print campaign progress to stderr
       --deterministic                  Prune observed unreachable variants
       --assume-standard-integer-operators
                                       Enable fixed-width Int boundary suggestions from observations

@@ -16,6 +16,8 @@ public struct Configuration: Sendable {
     public var excludes: [String] = []
     public var rules: [String] = []
     public var selectedIDs: Set<String> = []
+    public var replayIDs: Set<String>?
+    public var lines: [SourceLines] = []
     public var filter: String?
     public var since: String?
     public var undoChanges = false
@@ -39,11 +41,15 @@ public enum Campaign {
         try plan(config, checkout: config.project.resolvingSymlinksInPath().standardizedFileURL).candidates
     }
 
-    public static func run(_ config: Configuration) throws -> Report {
+    public static func run(_ config: Configuration, progress: (@Sendable (String) -> Void)? = nil) throws -> Report {
         let started = ContinuousClock.now
-        let workspace = try Workspace(project: config.project, workspace: config.workspace ?? config.project, excluding: config.checkpoint)
+        let telemetry = Telemetry(progress)
+        telemetry.phase("Creating workspace snapshot")
+        let workspace = try telemetry.measure("snapshot") {
+            try Workspace(project: config.project, workspace: config.workspace ?? config.project, excluding: config.checkpoint)
+        }
         do {
-            let result = try evaluate(config, workspace: workspace, started: started)
+            let result = try evaluate(config, workspace: workspace, started: started, telemetry: telemetry)
             try workspace.cleanup()
             return result
         } catch {
@@ -58,20 +64,49 @@ public enum Campaign {
     }
 
     private static func plan(_ config: Configuration, checkout: URL) throws -> Plan {
+        guard config.shardCount > 0, (0..<config.shardCount).contains(config.shardIndex) else { throw TMTError("Invalid shard") }
+        for path in Set(config.lines.map(\.file)).sorted() {
+            var directory: ObjCBool = false
+            let file = checkout.appendingPathComponent(path)
+            guard file.pathExtension == "swift",
+                  FileManager.default.fileExists(atPath: file.path, isDirectory: &directory),
+                  !directory.boolValue else { throw TMTError("Unknown Swift source in --lines: \(path)") }
+        }
+        if config.replayIDs?.isEmpty == true, config.selectedIDs.isEmpty {
+            return Plan(sources: [:], candidates: [])
+        }
         let inventory = config.xcode == nil ? try SwiftPMInventory.load(driver: config.swift, project: checkout) : nil
         let sources = try SourceFile.discover(project: checkout, include: config.includes,
             exclude: config.excludes, swiftPM: config.xcode == nil,
             allowed: inventory?.paths(includeTestTargets: !config.includes.isEmpty))
         let scope = try config.since.map { try Scope.changes(since: $0, project: config.project, sources: sources, undo: config.undoChanges) }
         var candidates: [Candidate] = []
-        for source in sources {
-            let scanned = try Scanner.scan(file: source.path, source: source.text, full: config.full || config.sourceOnly)
-            candidates += scanned.filter { scope?.contains($0) ?? true }
+        let requested = config.selectedIDs.union(config.replayIDs ?? [])
+        var available: Set<String> = []
+        func lineMatches(_ candidate: Candidate) -> Bool {
+            config.lines.isEmpty || config.lines.contains { $0.contains(candidate) }
         }
-        candidates += scope?.reverts ?? []
-        let ids = Set(candidates.map(\.id))
-        if !config.selectedIDs.isSubset(of: ids) {
-            throw TMTError("Unknown candidate IDs: \(config.selectedIDs.subtracting(ids).sorted().joined(separator: ", "))")
+        for source in sources {
+            if requested.isEmpty, !config.lines.isEmpty,
+               !config.lines.contains(where: { $0.file == source.path }) { continue }
+            let scanned = try Scanner.scan(file: source.path, source: source.text,
+                full: config.full || config.sourceOnly || config.replayIDs != nil)
+            if !requested.isEmpty { available.formUnion(scanned.lazy.map(\.id).filter { requested.contains($0) }) }
+            candidates += scanned.filter { scope?.contains($0, restricting: config.lines) ?? lineMatches($0) }
+        }
+        if let reverts = scope?.reverts {
+            if !requested.isEmpty { available.formUnion(reverts.lazy.map(\.id).filter { requested.contains($0) }) }
+            candidates += reverts.filter(lineMatches)
+        }
+        if let replay = config.replayIDs {
+            let stale = replay.subtracting(available)
+            guard stale.isEmpty else {
+                throw TMTError("Previous report contains \(stale.count) stale or unavailable candidate IDs: \(stale.sorted().prefix(5).joined(separator: ", ")). List current candidates or check the source selection.")
+            }
+            candidates = candidates.filter { replay.contains($0.id) }
+        }
+        if !config.selectedIDs.isSubset(of: available) {
+            throw TMTError("Unknown candidate IDs: \(config.selectedIDs.subtracting(available).sorted().joined(separator: ", "))")
         }
         if !config.selectedIDs.isEmpty { candidates = candidates.filter { config.selectedIDs.contains($0.id) } }
         if !config.rules.isEmpty { candidates = candidates.filter { config.rules.contains($0.rule) } }
@@ -85,9 +120,11 @@ public enum Campaign {
         return Plan(sources: Dictionary(uniqueKeysWithValues: sources.map { ($0.path, $0) }), candidates: candidates)
     }
 
-    private static func evaluate(_ config: Configuration, workspace: Workspace, started: ContinuousClock.Instant) throws -> Report {
+    private static func evaluate(_ config: Configuration, workspace: Workspace, started: ContinuousClock.Instant,
+                                 telemetry: Telemetry) throws -> Report {
         let project = workspace.projectPath.isEmpty ? workspace.seed : workspace.seed.appendingPathComponent(workspace.projectPath)
-        let selection = try plan(config, checkout: project)
+        telemetry.phase("Discovering mutations")
+        let selection = try telemetry.measure("discovery") { try plan(config, checkout: project) }
         var byID: [String: Finding] = [:]
         var stats = RunStats()
         let journal: Journal?
@@ -107,6 +144,16 @@ public enum Campaign {
             }
         }
 
+        telemetry.selected(selection.candidates.count, resumed: stats.resumed)
+        for item in selection.candidates {
+            if let finding = byID[item.id] { telemetry.complete(applyBaseline(finding, config: config)) }
+        }
+        var sourceReasons: [String: String] = [:]
+        for item in pending {
+            sourceReasons[item.id] = config.xcode != nil ? "xcode-source-build" :
+                config.sourceOnly ? "source-only-requested" : item.schema == nil ? "no-shared-schema" : "shared-variant-not-emitted"
+        }
+
         let backend = Backend(swift: config.swift, xcode: config.xcode, filter: config.filter, buildTimeout: config.buildTimeout,
                               testTimeout: config.timeout, buildJobs: max(1, min(config.jobs, 8)), swiftBuildSystem: config.swiftBuildSystem)
         var normalInventory: [String] = []
@@ -115,40 +162,60 @@ public enum Campaign {
             let control = try workspace.makeLane("baseline")
             reusableLane = control
             if config.xcode == nil {
-                let build = try backend.build(control)
+                telemetry.phase("Building baseline")
+                let build = try telemetry.measure("baseline-build") { try backend.build(control) }
                 stats.builds += 1
                 guard build.success else { throw TMTError("Baseline build failed: \(build.brief)") }
             } else { stats.builds += 1 }
-            let suite = try backend.test(control)
+            telemetry.phase(config.xcode == nil ? "Running baseline tests" : "Building and testing Xcode baseline")
+            let suite = try telemetry.measure(config.xcode == nil ? "baseline-test" : "baseline-xcode") {
+                try backend.test(control)
+            }
             guard suite.state == .passed else { throw TMTError("Baseline tests did not pass or no tests executed: \(suite.detail)") }
             normalInventory = suite.inventory
             if config.xcode != nil {
                 let compiled = backend.compiledXcodeFiles(control)
                 pending = pending.filter { candidate in
                     if compiled.contains(candidate.file) { return true }
-                    byID[candidate.id] = Finding(candidate, .error, "xcode-build-inventory",
+                    let finding = Finding(candidate, .error, "xcode-build-inventory",
                         "The selected scheme did not list this source file in its compiled inputs.")
+                    byID[candidate.id] = finding
+                    telemetry.complete(finding)
                     return false
                 }
             }
 
             if config.xcode == nil, !config.sourceOnly, pending.contains(where: { $0.schema != nil }) {
                 let shared = control
-                let variants = try Instrumentation.apply(candidates: pending, sources: selection.sources, to: shared)
+                telemetry.phase("Preparing shared test bundle")
+                let variants = try telemetry.measure("shared-prepare") {
+                    try Instrumentation.apply(candidates: pending, sources: selection.sources, to: shared)
+                }
                 if !variants.isEmpty {
-                    let build = try backend.build(shared)
+                    telemetry.phase("Building shared test bundle")
+                    let build = try telemetry.measure("shared-build") { try backend.build(shared) }
                     stats.builds += 1
+                    for id in variants.keys {
+                        sourceReasons[id] = build.success ? "shared-control-mismatch" : "shared-build-failed"
+                    }
                     if build.success {
                         let trace = try traceDirectory(in: shared)
-                        let run = try backend.test(shared, environment: ["TMT_SWIFT_RUN_TRACE": trace.path])
+                        telemetry.phase("Validating shared test bundle")
+                        let run = try telemetry.measure("shared-control-test") {
+                            try backend.test(shared, environment: ["TMT_SWIFT_RUN_TRACE": trace.path])
+                        }
                         if run.state == .passed, run.inventory == normalInventory {
                             let observations = Observations(path: trace)
-                            let direct = try? DirectSwiftTests.validated(backend: backend, lane: shared, expected: normalInventory)
+                            let direct = try? telemetry.measure("direct-validation") {
+                                try DirectSwiftTests.validated(backend: backend, lane: shared, expected: normalInventory)
+                            }
+                            telemetry.phase("Evaluating shared candidates")
                             var fallback: [Candidate] = []
                             for item in pending {
                                 guard !Interruptions.requested, let variant = variants[item.id] else {
                                     fallback.append(item); continue
                                 }
+                                let candidateStarted = ContinuousClock.now
                                 let finding: Finding?
                                 let operands = observations.integer(variant.site)
                                 let bucket = Observation.distinguishingBucket(for: item)
@@ -167,8 +234,10 @@ public enum Campaign {
                                     let result: TestResult
                                     if let direct {
                                         stats.directReplays += 1
-                                        result = try direct.test(environment: environment)
-                                    } else { result = try backend.test(shared, environment: environment) }
+                                        result = try telemetry.measure("shared-replay") { try direct.test(environment: environment) }
+                                    } else {
+                                        result = try telemetry.measure("shared-replay") { try backend.test(shared, environment: environment) }
+                                    }
                                     let evidence = Observations(path: active)
                                     let reached = observations.reached(variant.site)
                                     let activated = evidence.activated(variant.selector)
@@ -181,16 +250,27 @@ public enum Campaign {
                                                 status = .assertionGap
                                             }
                                         }
-                                        let detail = status == .assertionGap ? "Observed comparison results changed. Add an assertion for the affected output." :
+                                        let detail: String? = status == .assertionGap ? assertionDetail(
+                                            baseline: observations.results(variant.site), mutated: evidence.results(variant.site),
+                                            inventory: result.inventory) :
                                             status == .inputGap ? "No baseline test exercised the distinguishing integer input." :
                                             status.incomplete ? result.detail : nil
                                         finding = Finding(item, status, "replayed", detail, failedTests: result.failedTests)
-                                    } else { finding = nil }
+                                    } else {
+                                        sourceReasons[item.id] = result.state == .passed || result.state == .failed ?
+                                            "activation-unconfirmed" : "shared-replay-unconfirmed"
+                                        finding = nil
+                                    }
                                 }
                                 if let finding {
                                     byID[item.id] = finding
-                                    if config.audit { fallback.append(item) }
-                                    else { try journal?.record(finding) }
+                                    if config.audit {
+                                        sourceReasons[item.id] = "source-audit"
+                                        fallback.append(item)
+                                    } else {
+                                        try journal?.record(finding)
+                                        telemetry.complete(applyBaseline(finding, config: config), since: candidateStarted)
+                                    }
                                 } else { fallback.append(item) }
                             }
                             pending = fallback
@@ -207,6 +287,7 @@ public enum Campaign {
         }
 
         if !pending.isEmpty {
+            telemetry.phase("Evaluating \(pending.count) source candidates")
             let workerCount = config.xcode == nil ? min(max(config.jobs, 1), pending.count) : 1
             var lanes = reusableLane.map { [$0] } ?? []
             for index in lanes.count..<workerCount { lanes.append(try workspace.makeLane("source-\(index)")) }
@@ -214,6 +295,7 @@ public enum Campaign {
             let inventory = normalInventory
             let workers = lanes
             let preliminary = byID
+            let reasons = sourceReasons
             let oracleBackend = Backend(swift: backend.swift, xcode: backend.xcode, filter: backend.filter,
                                         buildTimeout: backend.buildTimeout, testTimeout: backend.testTimeout,
                                         buildJobs: max(1, config.jobs / workerCount), swiftBuildSystem: backend.swiftBuildSystem)
@@ -223,30 +305,52 @@ public enum Campaign {
                         output.append(Finding(item, .error, "source-replay", "Interrupted or source snapshot missing"), ran: false)
                         continue
                     }
-                    let finding = sourceEdit(item, source: source, backend: oracleBackend,
-                                             lane: workers[worker], inventory: inventory)
-                    let final = config.audit ? reconcile(finding, shared: preliminary[item.id]) : finding
-                    do { try journal?.record(final) }
-                    catch { output.recordError(String(describing: error)) }
+                    let candidateStarted = ContinuousClock.now
+                    let result = sourceEdit(item, source: source, backend: oracleBackend,
+                                            lane: workers[worker], inventory: inventory, telemetry: telemetry)
+                    let finding = config.audit ? reconcile(result, shared: preliminary[item.id]) : result
+                    let final = Finding(item, finding.status, finding.evidence, finding.detail,
+                                        failedTests: finding.failedTests, routeReason: reasons[item.id])
                     output.append(final, ran: true)
+                    do {
+                        try journal?.record(final)
+                        telemetry.complete(applyBaseline(final, config: config), since: candidateStarted)
+                    } catch {
+                        output.recordError(String(describing: error))
+                        break
+                    }
                     if finding.status == .error && finding.evidence == "restore-failed" { break }
                 }
             }
             stats.sourceRuns += output.runs
             stats.builds += output.runs
             if let journalError = output.journalError { throw TMTError("Checkpoint write failed: \(journalError)") }
+            let routes = Dictionary(grouping: output.findings.compactMap(\.routeReason), by: { $0 }).mapValues(\.count)
+            stats.sourceRoutes = routes.isEmpty ? nil : routes
             for finding in output.findings { byID[finding.candidate.id] = finding }
         }
-        let findings = selection.candidates.map { item -> Finding in
-            var finding = byID[item.id] ?? Finding(item, .error, "campaign", "Candidate was not evaluated")
-            if config.baselineIDs.contains(item.id), finding.status.gap {
-                finding = Finding(item, .suppressed, "baseline", finding.status.rawValue)
-            }
+        let findings = selection.candidates.map { item in
+            let finding = applyBaseline(byID[item.id] ?? Finding(item, .error, "campaign", "Candidate was not evaluated"), config: config)
+            telemetry.complete(finding)
             return finding
         }
+        stats.timing = telemetry.snapshot()
         let elapsed = started.duration(to: .now).components
         return Report(findings: findings, stats: stats,
                       elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18)
+    }
+
+    private static func assertionDetail(baseline: Set<Bool>, mutated: Set<Bool>, inventory: [String]) -> String {
+        let scope = inventory.count == 1 ? "In \(inventory[0]), assert the affected output." : "Assert the affected output in the selected suite."
+        if baseline.count == 1, mutated.count == 1, let original = baseline.first, let replacement = mutated.first {
+            return "The instrumented comparison observed only \(original) on the baseline and only \(replacement) after mutation. " + scope
+        }
+        return "The set of observed comparison results changed. " + scope
+    }
+
+    private static func applyBaseline(_ finding: Finding, config: Configuration) -> Finding {
+        guard config.baselineIDs.contains(finding.candidate.id), finding.status.gap else { return finding }
+        return Finding(finding.candidate, .suppressed, "baseline", finding.status.rawValue, routeReason: finding.routeReason)
     }
 
     private static func reconcile(_ source: Finding, shared: Finding?) -> Finding {
@@ -267,7 +371,7 @@ public enum Campaign {
     }
 
     private static func sourceEdit(_ item: Candidate, source: SourceFile, backend: Backend, lane: Lane,
-                                   inventory: [String]) -> Finding {
+                                   inventory: [String], telemetry: Telemetry) -> Finding {
         let file = lane.source(item.file)
         let result: Finding
         do {
@@ -275,11 +379,13 @@ public enum Campaign {
             guard current == source.text else { throw TMTError("Source checkout changed between mutants") }
             let mutated = try item.applying(to: source.text)
             try mutated.write(to: file, atomically: true, encoding: .utf8)
-            let build = backend.xcode == nil ? try backend.build(lane) : nil
+            let build = backend.xcode == nil ? try telemetry.measure("source-build") { try backend.build(lane) } : nil
             if let build, !build.success {
                 result = Finding(item, BuildClassifier.verdict(build, file: item.file), "source-build", build.brief)
             } else {
-                let suite = try backend.test(lane)
+                let suite = try telemetry.measure(backend.xcode == nil ? "source-test" : "source-xcode") {
+                    try backend.test(lane)
+                }
                 let verdict = Assessment.source(suite, baseline: inventory)
                 result = Finding(item, verdict, "source-replay", verdict.incomplete ? suite.detail : nil,
                                  failedTests: suite.failedTests)
