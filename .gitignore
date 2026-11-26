@@ -1,0 +1,7 @@
+.build/
+.swiftpm/
+.worktree/
+docs.local/
+DerivedData/
+__pycache__/
+.DS_Store
