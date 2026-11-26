@@ -150,7 +150,11 @@ import Testing
     let helper = root.appendingPathComponent("helper.sh")
     try "#!/bin/sh\necho ok\n".write(to: helper, atomically: true, encoding: .utf8)
     try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
-    var config = Configuration(project: root, swift: "/usr/bin/swift")
+    let driver = manager.temporaryDirectory.appendingPathComponent("tmt-swift-driver-\(UUID())")
+    defer { try? manager.removeItem(at: driver) }
+    try "#!/bin/sh\necho 'swift fixture compiler'\n".write(to: driver, atomically: true, encoding: .utf8)
+    try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: driver.path)
+    var config = Configuration(project: root, swift: driver.path)
     config.xcode = nil
     let ws1 = try Workspace(project: root, workspace: root)
     defer { try? ws1.cleanup() }
