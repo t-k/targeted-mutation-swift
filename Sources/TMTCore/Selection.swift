@@ -1,0 +1,172 @@
+import Foundation
+
+struct Scope {
+    let lines: [String: [Range<Int>]]
+    let reverts: [Candidate]
+
+    func contains(_ candidate: Candidate) -> Bool {
+        lines[candidate.file, default: []].contains {
+            $0.lowerBound <= max(candidate.line, candidate.endLine) && candidate.line < $0.upperBound
+        }
+    }
+
+    static func changes(since revision: String, project: URL, sources: [SourceFile], undo: Bool) throws -> Scope {
+        let runner = ProcessRunner()
+        func git(_ args: [String], allowFailure: Bool = false) throws -> String {
+            let result = try runner.run("git", args, at: project, timeout: 30)
+            if !result.success && !allowFailure { throw TMTError("git \(args.first ?? ""): \(result.brief)") }
+            return result.success ? result.output : ""
+        }
+        let ref = try git(["rev-parse", "--verify", "--end-of-options", revision + "^{commit}"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ref.isEmpty, ref.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            throw TMTError("Invalid Git commit")
+        }
+        let prefix = try git(["rev-parse", "--show-prefix"]).trimmingCharacters(in: .newlines)
+        let tracked = try git(["diff", "--name-only", "--no-renames", "-z", ref, "--", "."])
+        let untracked = try git(["ls-files", "--others", "--exclude-standard", "-z", "--", "."])
+        let changed = Set(tracked.split(separator: "\0").map {
+            $0.hasPrefix(prefix) ? String($0.dropFirst(prefix.count)) : String($0)
+        })
+        let untrackedPaths = Set(untracked.split(separator: "\0").map(String.init))
+        let hunk = try NSRegularExpression(pattern: #"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@"#)
+        var lines: [String: [Range<Int>]] = [:]
+        var reverts: [Candidate] = []
+        for source in sources {
+            if untrackedPaths.contains(source.path) {
+                lines[source.path] = [1..<(SourceMap(source.text).starts.count + 1)]
+                continue
+            }
+            guard changed.contains(source.path) else { continue }
+            let diff = try git(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--unified=0", ref, "--", source.path])
+            let map = SourceMap(source.text)
+            let before = undo ? SourceMap(try git(["show", "\(ref):\(prefix)\(source.path)"], allowFailure: true)) : nil
+            for raw in diff.split(separator: "\n") {
+                let line = String(raw)
+                guard let match = hunk.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+                      let oldLine = int(match.range(at: 1), line),
+                      let newLine = int(match.range(at: 3), line) else { continue }
+                let oldCount = int(match.range(at: 2), line) ?? 1
+                let newCount = int(match.range(at: 4), line) ?? 1
+                if newCount > 0 { lines[source.path, default: []].append(newLine..<(newLine + newCount)) }
+                guard let before,
+                      let oldRange = lineSpan(before, first: oldLine, count: oldCount),
+                      let newRange = lineSpan(map, first: newLine, count: newCount) else { continue }
+                let old = before.text(oldRange)
+                let new = map.text(newRange)
+                let start = map.location(newRange.lowerBound)
+                let end = map.location(newRange.upperBound)
+                reverts.append(Candidate(id: fingerprint([source.path, "pr-revert", String(newLine), new, old]),
+                    file: source.path, line: start.line, column: start.byte, utf16Column: start.utf16,
+                    endLine: end.line, endUTF16Column: end.utf16, rule: "pr-revert", before: new, after: old,
+                    suggestion: "Add a regression test that fails with this hunk restored to its reference-commit state.",
+                    suppression: nil, start: newRange.lowerBound, end: newRange.upperBound, schema: nil))
+            }
+        }
+        return Scope(lines: lines, reverts: reverts)
+    }
+
+    private static func int(_ range: NSRange, _ line: String) -> Int? {
+        Range(range, in: line).flatMap { Int(line[$0]) }
+    }
+
+    private static func lineSpan(_ map: SourceMap, first: Int, count: Int) -> Range<Int>? {
+        let startingIndex = count == 0 ? first : first - 1
+        guard startingIndex >= 0, startingIndex <= map.starts.count else { return nil }
+        let endIndex = startingIndex + count
+        guard endIndex <= map.starts.count else { return nil }
+        let lower = startingIndex < map.starts.count ? map.starts[startingIndex] : map.bytes.count
+        let upper = endIndex < map.starts.count ? map.starts[endIndex] : map.bytes.count
+        return lower..<upper
+    }
+}
+
+final class Journal: @unchecked Sendable {
+    private let handle: FileHandle
+    private let lock = NSLock()
+    let restored: [String: Finding]
+
+    init(url: URL, key: String, resume: Bool) throws {
+        let descriptor = open(url.path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { throw TMTError("Could not open checkpoint: \(url.path)") }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        guard flock(handle.fileDescriptor, LOCK_EX | LOCK_NB) == 0 else {
+            try handle.close()
+            throw TMTError("Checkpoint is already in use: \(url.path)")
+        }
+        self.handle = handle
+        let bytes = try handle.readToEnd() ?? Data()
+        let header = Data(("tmt-swift-v1 " + key + "\n").utf8)
+        if resume, !bytes.isEmpty {
+            guard bytes.starts(with: header) else { throw TMTError("Checkpoint does not match the workspace, toolchain, or options") }
+            let end = (bytes.lastIndex(of: 10) ?? 0) + 1
+            let decoded = try bytes[header.count..<end].split(separator: 10).map {
+                try JSONDecoder().decode(Finding.self, from: Data($0))
+            }
+            self.restored = Dictionary(decoded.filter { !$0.status.incomplete }.map { ($0.candidate.id, $0) },
+                                       uniquingKeysWith: { _, last in last })
+            try handle.truncate(atOffset: UInt64(end))
+            try handle.seek(toOffset: UInt64(end))
+        } else {
+            guard bytes.isEmpty else { throw TMTError("Checkpoint exists. Pass --resume or use a new file.") }
+            self.restored = [:]
+            try handle.write(contentsOf: header)
+            try handle.synchronize()
+        }
+    }
+
+    deinit { try? handle.close() }
+
+    func record(_ finding: Finding) throws {
+        guard !finding.status.incomplete else { return }
+        var bytes = try JSONEncoder().encode(finding)
+        bytes.append(10)
+        lock.lock()
+        defer { lock.unlock() }
+        try handle.write(contentsOf: bytes)
+        try handle.synchronize()
+    }
+
+    static func identity(workspace: Workspace, configuration: Configuration, candidates: [Candidate]) throws -> String {
+        let fm = FileManager.default
+        guard let files = fm.enumerator(at: workspace.seed, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else {
+            throw TMTError("Could not fingerprint checkpoint inputs")
+        }
+        var inputs: [(String, URL, Bool)] = []
+        for case let file as URL in files {
+            let props = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            if props.isRegularFile == true || props.isSymbolicLink == true,
+               let relative = Workspace.relative(file, to: workspace.seed) {
+                inputs.append((relative, file, props.isSymbolicLink == true))
+            }
+        }
+        let environment = ProcessInfo.processInfo.environment.sorted(by: { $0.key < $1.key })
+            .filter { !$0.key.hasPrefix("TMT_SWIFT_RUN_") && !["SHLVL", "_"].contains($0.key) }
+            .map { "\($0.key)=\($0.value)" }
+        var hashes = [configuration.project.path, String(reflecting: configuration.xcode), configuration.swift,
+                      configuration.filter ?? "", configuration.swiftBuildSystem ?? "", String(configuration.sourceOnly), String(configuration.audit),
+                      String(configuration.deterministic), String(configuration.assumeStandardIntegerOperators),
+                      String(configuration.timeout), String(configuration.buildTimeout)]
+        if configuration.xcode == nil {
+            let version = try ProcessRunner().run(configuration.swift, ["--version"], at: configuration.project, timeout: 30)
+            guard version.success else { throw TMTError("Could not fingerprint Swift toolchain: \(version.brief)") }
+            hashes.append(version.output)
+        } else {
+            let version = try ProcessRunner().run("/usr/bin/xcrun", ["xcodebuild", "-version"], at: configuration.project, timeout: 30)
+            guard version.success else { throw TMTError("Could not fingerprint Xcode: \(version.brief)") }
+            hashes.append(version.output)
+        }
+        for (path, url, symbolic) in inputs.sorted(by: { $0.0 < $1.0 }) {
+            hashes.append(path)
+            if symbolic { hashes.append(try fm.destinationOfSymbolicLink(atPath: url.path)) }
+            else {
+                let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+                var value: UInt64 = 0xcbf29ce484222325
+                for byte in data { value = (value ^ UInt64(byte)) &* 0x100000001b3 }
+                hashes.append("\(data.count):\(value)")
+            }
+        }
+        hashes += candidates.map(\.id)
+        return fingerprint(hashes + environment)
+    }
+}

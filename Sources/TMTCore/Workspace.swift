@@ -1,0 +1,193 @@
+import CTMTProcess
+import Foundation
+
+struct Lane: Sendable {
+    let root: URL
+    let checkout: URL
+    let project: URL
+    let build: URL
+
+    func source(_ path: String) -> URL { project.appendingPathComponent(path) }
+}
+
+struct Workspace {
+    static let excluded = Set([".build", ".git", ".worktree", ".DS_Store", "docs.local", "DerivedData", ".tmt"])
+    let original: URL
+    let root: URL
+    let seed: URL
+    let projectPath: String
+
+    init(project: URL, workspace: URL, excluding: URL? = nil) throws {
+        original = Self.canonical(workspace)
+        let project = Self.canonical(project)
+        guard let path = Self.relative(project, to: original) else {
+            throw TMTError("The project must be contained in --workspace-root")
+        }
+        projectPath = path
+        root = Self.canonical(FileManager.default.temporaryDirectory).appendingPathComponent("tmt-swift-\(UUID().uuidString)", isDirectory: true)
+        guard Self.relative(root, to: original) == nil else { throw TMTError("Workspace contains the tool's temporary directory") }
+        seed = root.appendingPathComponent("seed", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        do { try Self.copy(from: original, to: seed, snapshotRoot: original, excluding: excluding.map(Self.canonical)?.path) }
+        catch {
+            try? FileManager.default.removeItem(at: root)
+            throw error
+        }
+    }
+
+    func cleanup() throws { try FileManager.default.removeItem(at: root) }
+
+    func makeLane(_ name: String) throws -> Lane {
+        let subdir = root.appendingPathComponent(name, isDirectory: true)
+        let checkout = subdir.appendingPathComponent(original.lastPathComponent, isDirectory: true)
+        try FileManager.default.createDirectory(at: subdir, withIntermediateDirectories: false)
+        try Self.copy(from: seed, to: checkout, snapshotRoot: seed)
+        let project = projectPath.isEmpty ? checkout : checkout.appendingPathComponent(projectPath, isDirectory: true)
+        return Lane(root: subdir, checkout: checkout, project: project, build: subdir.appendingPathComponent("build"))
+    }
+
+    static func relative(_ url: URL, to root: URL) -> String? {
+        func under(_ path: String, _ root: String) -> String? {
+            if path == root { return "" }
+            let prefix = root.hasSuffix("/") ? root : root + "/"
+            return path.hasPrefix(prefix) ? String(path.dropFirst(prefix.count)) : nil
+        }
+        return under(url.path, root.path) ?? under(canonical(url).path, canonical(root).path)
+    }
+
+    static func canonical(_ url: URL) -> URL {
+        guard let path = realpath(url.path, nil) else { return url.standardizedFileURL }
+        defer { free(path) }
+        return URL(fileURLWithPath: String(cString: path))
+    }
+
+    private static func copy(from source: URL, to destination: URL, snapshotRoot: URL, excluding: String? = nil) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: destination, withIntermediateDirectories: false)
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        let entries = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: Array(keys))
+        for entry in entries where !excluded.contains(entry.lastPathComponent) && entry.path != excluding {
+            let output = destination.appendingPathComponent(entry.lastPathComponent)
+            let properties = try entry.resourceValues(forKeys: keys)
+            if properties.isSymbolicLink == true {
+                let target = try fm.destinationOfSymbolicLink(atPath: entry.path)
+                guard !target.hasPrefix("/"), relative(canonical(entry), to: snapshotRoot) != nil else {
+                    throw TMTError("Snapshot symlink escapes the workspace: \(entry.path)")
+                }
+                try fm.createSymbolicLink(atPath: output.path, withDestinationPath: target)
+            } else if properties.isDirectory == true {
+                try copy(from: entry, to: output, snapshotRoot: snapshotRoot, excluding: excluding)
+            } else if properties.isRegularFile == true {
+                if tmt_clone_file(entry.path, output.path) != 0 { try fm.copyItem(at: entry, to: output) }
+            }
+        }
+    }
+}
+
+struct SwiftPMInventory: Decodable {
+    struct Target: Decodable {
+        let path: String
+        let sources: [String]
+        let type: String
+    }
+
+    let targets: [Target]
+
+    static func load(driver: String, project: URL) throws -> SwiftPMInventory {
+        let result = try ProcessRunner().run(driver,
+            ["package", "--package-path", project.path, "describe", "--type", "json"], at: project, timeout: 60)
+        guard result.success else { throw TMTError("SwiftPM target discovery failed: \(result.brief)") }
+        // SwiftPM can emit a warning around the JSON for an empty or unusual target.
+        guard let start = result.output.firstIndex(of: "{"), let end = result.output.lastIndex(of: "}") else {
+            throw TMTError("SwiftPM returned no target inventory: \(result.brief)")
+        }
+        return try JSONDecoder().decode(Self.self, from: Data(result.output[start...end].utf8))
+    }
+
+    func paths(includeTestTargets: Bool) -> Set<String> {
+        let sourceTypes = Set(["library", "executable", "snippet", "macro"])
+        return Set(targets.flatMap { target -> [String] in
+            guard sourceTypes.contains(target.type) || (includeTestTargets && target.type == "test") else { return [] }
+            return target.sources.map {
+                let relative = (target.path as NSString).appendingPathComponent($0)
+                return relative.hasPrefix("./") ? String(relative.dropFirst(2)) : relative
+            }
+        })
+    }
+}
+
+struct SourceFile: Sendable {
+    let path: String
+    let text: String
+
+    static func discover(project: URL, include: [String], exclude: [String],
+                         swiftPM: Bool, allowed: Set<String>? = nil) throws -> [SourceFile] {
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        var problem: (any Error)?
+        guard let enumerator = FileManager.default.enumerator(at: project, includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles], errorHandler: { _, error in problem = error; return false }) else {
+            throw TMTError("Could not enumerate source files")
+        }
+        let filters = try include.map(PathPattern.init)
+        let exclusions = try exclude.map(PathPattern.init)
+        var files: [SourceFile] = []
+        for case let file as URL in enumerator {
+            let values = try file.resourceValues(forKeys: Set(keys))
+            if values.isSymbolicLink == true { enumerator.skipDescendants(); continue }
+            if values.isDirectory == true {
+                if Workspace.excluded.contains(file.lastPathComponent) ||
+                    ["Pods", "Carthage", "Vendor", "vendor", "node_modules", "Tests", "UITests", "Specs"].contains(file.lastPathComponent) && filters.isEmpty && allowed == nil {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            guard values.isRegularFile == true, file.pathExtension == "swift",
+                  file.lastPathComponent != "Package.swift", let path = Workspace.relative(file, to: project),
+                  !exclusions.contains(where: { $0.matches(path) }),
+                  allowed?.contains(path) ?? true else { continue }
+            if !filters.isEmpty {
+                guard filters.contains(where: { $0.matches(path) }) else { continue }
+            } else if swiftPM {
+                guard allowed != nil || path.hasPrefix("Sources/") else { continue }
+            } else if file.deletingLastPathComponent().pathComponents.contains(where: { $0.hasSuffix("Tests") }) {
+                continue
+            }
+            files.append(SourceFile(path: path, text: try String(contentsOf: file, encoding: .utf8)))
+        }
+        if let problem { throw problem }
+        return files.sorted { $0.path < $1.path }
+    }
+}
+
+private struct PathPattern {
+    let regex: NSRegularExpression
+
+    init(_ pattern: String) throws {
+        var regex = "^"
+        var i = pattern.startIndex
+        while i < pattern.endIndex {
+            let next = pattern.index(after: i)
+            switch pattern[i] {
+            case "*" where next < pattern.endIndex && pattern[next] == "*":
+                let after = pattern.index(after: next)
+                if after < pattern.endIndex, pattern[after] == "/" {
+                    regex += "(?:.*/)?"
+                    i = after
+                } else {
+                    regex += ".*"
+                    i = next
+                }
+            case "*": regex += "[^/]*"
+            case "?": regex += "[^/]"
+            default: regex += NSRegularExpression.escapedPattern(for: String(pattern[i]))
+            }
+            i = pattern.index(after: i)
+        }
+        self.regex = try NSRegularExpression(pattern: regex + "$")
+    }
+
+    func matches(_ path: String) -> Bool {
+        regex.firstMatch(in: path, range: NSRange(path.startIndex..., in: path)) != nil
+    }
+}

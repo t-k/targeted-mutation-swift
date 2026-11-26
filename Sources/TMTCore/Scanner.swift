@@ -1,0 +1,389 @@
+import Foundation
+internal import SwiftParser
+internal import SwiftSyntax
+
+public enum Scanner {
+    public static func scan(file: String, source: String, full: Bool) throws -> [Candidate] {
+        let tree = Parser.parse(source: source)
+        guard !tree.hasError else { throw TMTError("SwiftSyntax could not parse \(file)") }
+        let visitor = Catalogue(tree: tree, file: file, source: source, full: full)
+        visitor.walk(tree)
+        return visitor.candidates.sorted {
+            ($0.start, $0.end, $0.rule, $0.after) < ($1.start, $1.end, $1.rule, $1.after)
+        }
+    }
+}
+
+private final class Catalogue: SyntaxVisitor {
+    private static let boundaries = ["<": "<=", "<=": "<", ">": ">=", ">=": ">"]
+    private static let complements = ["<": ">=", "<=": ">", ">": "<=", ">=": "<", "==": "!=", "!=": "=="]
+    private static let alternatives: [String: [String]] = [
+        "+": ["-", "*"], "-": ["+", "/"], "*": ["/", "+"], "/": ["*", "%"], "%": ["/", "*"],
+        "+=": ["-=", "*=", "="], "-=": ["+=", "/=", "="], "*=": ["/=", "+=", "="],
+        "/=": ["*=", "%=", "="], "%=": ["/=", "*=", "="],
+        "&+": ["&-", "&*"], "&-": ["&+", "&*"], "&*": ["&+", "&-"],
+        "&+=": ["&-=", "&*=", "="], "&-=": ["&+=", "&*=", "="], "&*=": ["&+=", "&-=", "="],
+        "&": ["|", "^"], "|": ["&", "^"], "^": ["&", "|"],
+        "&=": ["|=", "^=", "="], "|=": ["&=", "^=", "="], "^=": ["&=", "|=", "="],
+        "<<": [">>"], ">>": ["<<"], "<<=": [">>=", "="], ">>=": ["<<=", "="],
+        "&&": ["||"], "||": ["&&"], "...": ["..<"], "..<": ["..."]
+    ]
+    private static let methodAlternatives: [String: [String]] = [
+        "min": ["max"], "max": ["min"], "first": ["last"], "last": ["first"],
+        "prefix": ["suffix"], "suffix": ["prefix"], "dropFirst": ["dropLast"], "dropLast": ["dropFirst"],
+        "allSatisfy": ["contains"], "starts": ["contains"], "hasPrefix": ["hasSuffix", "contains"],
+        "hasSuffix": ["hasPrefix", "contains"], "floor": ["ceil"], "ceil": ["floor"],
+        "filter": ["map"], "map": ["compactMap"], "compactMap": ["map"]
+    ]
+    private let file: String
+    private let map: SourceMap
+    private let full: Bool
+    private let directives: [Int: (reason: String, standalone: Bool)]
+    private var occurrences: [String: Int] = [:]
+    private(set) var candidates: [Candidate] = []
+
+    init(tree: SourceFileSyntax, file: String, source: String, full: Bool) {
+        self.file = file
+        map = SourceMap(source)
+        self.full = full
+        var directives: [Int: (String, Bool)] = [:]
+        for token in tree.tokens(viewMode: .sourceAccurate) {
+            for (trivia, start) in [(token.leadingTrivia, token.position.utf8Offset),
+                                    (token.trailingTrivia, token.endPositionBeforeTrailingTrivia.utf8Offset)] {
+                var offset = start
+                for piece in trivia {
+                    switch piece {
+                    case .lineComment(let comment), .blockComment(let comment):
+                        if let range = comment.range(of: "tmt:ignore") {
+                            var reason = String(comment[range.upperBound...])
+                            if reason.hasSuffix("*/") { reason.removeLast(2) }
+                            reason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let location = map.location(offset)
+                            let standalone = map.bytes[map.starts[location.line - 1]..<offset].allSatisfy { $0 == 32 || $0 == 9 }
+                            directives[location.line] = (reason.isEmpty ? "tmt:ignore" : reason, standalone)
+                        }
+                    default: break
+                    }
+                    offset += piece.sourceLength.utf8Length
+                }
+            }
+        }
+        self.directives = directives
+        super.init(viewMode: .sourceAccurate)
+    }
+
+    private func range(_ node: some SyntaxProtocol) -> Range<Int> {
+        node.positionAfterSkippingLeadingTrivia.utf8Offset..<node.endPositionBeforeTrailingTrivia.utf8Offset
+    }
+
+    private func append(_ node: some SyntaxProtocol, rule: String, after: String,
+                        schema: SchemaSite? = nil, suggestion: String? = nil) {
+        add(range(node), rule: rule, after: after, schema: schema, suggestion: suggestion)
+    }
+
+    private func add(_ edit: Range<Int>, rule: String, after: String,
+                     schema: SchemaSite? = nil, suggestion: String? = nil) {
+        guard !edit.isEmpty else { return }
+        let before = map.text(edit)
+        guard before != after else { return }
+        let start = map.location(edit.lowerBound)
+        let end = map.location(edit.upperBound)
+        let anchor = map.line(start.line).trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = fingerprint([file, rule, before, after, anchor])
+        let n = occurrences[key, default: 0]
+        occurrences[key] = n + 1
+        let refs = start.line...max(start.line, end.byte == 1 ? end.line - 1 : end.line)
+        let suppression = refs.compactMap { directives[$0]?.reason }.first ??
+            (directives[start.line - 1].flatMap { $0.standalone ? $0.reason : nil })
+        candidates.append(Candidate(id: fingerprint([key, String(n)]), file: file,
+            line: start.line, column: start.byte, utf16Column: start.utf16,
+            endLine: end.line, endUTF16Column: end.utf16, rule: rule, before: before, after: after,
+            suggestion: suggestion, suppression: suppression, start: edit.lowerBound, end: edit.upperBound,
+            schema: schema))
+    }
+
+    override func visit(_ node: MacroExpansionExprSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+    override func visit(_ node: MacroExpansionDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+
+    override func visit(_ node: SequenceExprSyntax) -> SyntaxVisitorContinueKind {
+        let elements = Array(node.elements)
+        for slot in elements.indices where slot > 0 && slot + 1 < elements.count {
+            guard let op = elements[slot].as(BinaryOperatorExprSyntax.self) else { continue }
+            let left = elements[slot - 1]
+            let right = elements[slot + 1]
+            let symbol = op.operator.text
+            if let complement = Self.complements[symbol] {
+                let shape = elements.count == 3 ? schema(for: node, left: left, right: right, symbol: symbol) : nil
+                let originalOperator = range(op.operator)
+                let boundaryValue = integer(right)
+                let boundarySuggestion = witness(for: node, left: left, value: boundaryValue,
+                                                  expected: symbol == ">=" || symbol == "<=")
+                if let boundary = Self.boundaries[symbol] {
+                    add(originalOperator, rule: "comparison-boundary", after: boundary, schema: shape,
+                        suggestion: boundarySuggestion)
+                }
+                add(originalOperator, rule: "comparison-negation", after: complement, schema: shape)
+                if elements.count == 3, let boundaryValue, Self.boundaries[symbol] != nil {
+                    for step in [-1, 1] {
+                        let (shifted, overflow) = boundaryValue.addingReportingOverflow(Int64(step))
+                        guard !overflow else { continue }
+                        let input = (symbol == ">" || symbol == "<=") ? max(shifted, boundaryValue) : min(shifted, boundaryValue)
+                        add(range(right), rule: "integer-threshold", after: String(shifted), schema: shape,
+                            suggestion: witness(for: node, left: left, value: input,
+                                expected: symbol == "<" ? input < boundaryValue : symbol == ">" ? input > boundaryValue :
+                                    symbol == "<=" ? input <= boundaryValue : input >= boundaryValue))
+                    }
+                }
+                if full, Self.boundaries[symbol] != nil {
+                    for other in ["<", "<=", ">", ">=", "==", "!="]
+                    where other != symbol && other != complement && other != Self.boundaries[symbol] {
+                        add(originalOperator, rule: "comparison-operator", after: other, schema: shape)
+                    }
+                }
+            }
+            guard full else { continue }
+            let family: String
+            switch symbol {
+            case "&&", "||": family = "logical-operator"
+            case "...", "..<": family = "range-boundary"
+            case let op where op.hasSuffix("="): family = "compound-assignment"
+            default: family = "arithmetic-operator"
+            }
+            for other in Self.alternatives[symbol, default: []] {
+                append(op.operator, rule: family, after: other)
+            }
+            if elements.count == 3 {
+                if symbol == "&&" || symbol == "||" || symbol == "??" {
+                    append(node, rule: symbol == "??" ? "nil-coalescing" : "logical-operand", after: "(\(left.trimmedDescription))")
+                    append(node, rule: symbol == "??" ? "nil-coalescing-fallback" : "logical-operand",
+                           after: "(\(right.trimmedDescription))")
+                }
+            }
+        }
+        return .visitChildren
+    }
+
+    private func integer(_ node: ExprSyntax) -> Int64? {
+        let spelling = node.trimmedDescription
+        guard spelling.utf8.allSatisfy({ $0 == 45 || $0 == 95 || (48...57).contains($0) }) else { return nil }
+        return Int64(spelling.replacingOccurrences(of: "_", with: ""))
+    }
+
+    private func enclosingFunction(_ node: some SyntaxProtocol) -> FunctionDeclSyntax? {
+        var current = node.parent
+        while let item = current {
+            if let function = item.as(FunctionDeclSyntax.self) { return function }
+            if item.is(ClosureExprSyntax.self) || item.is(AccessorDeclSyntax.self) { return nil }
+            current = item.parent
+        }
+        return nil
+    }
+
+    private func schema(for node: SequenceExprSyntax, left: ExprSyntax, right: ExprSyntax, symbol: String) -> SchemaSite? {
+        let completeCondition = node.parent?.is(ConditionElementSyntax.self) == true
+        let returned = node.parent?.is(ReturnStmtSyntax.self) == true
+        let function = enclosingFunction(node)
+        let boolReturn = ["Bool", "Swift.Bool"].contains(function?.signature.returnClause?.type.trimmedDescription ?? "")
+        let implicitReturn = boolReturn && node.parent?.is(CodeBlockItemSyntax.self) == true &&
+            function?.body?.statements.count == 1 && function?.body?.statements.first?.item.id == node.id
+        guard completeCondition || ((returned || implicitReturn) && boolReturn) else { return nil }
+        guard let name = left.as(DeclReferenceExprSyntax.self)?.baseName.text,
+              safeOperand(right) || integer(right) != nil, safeOperand(left) else { return nil }
+        var parent = node.parent
+        while let current = parent {
+            if current.is(IfConfigDeclSyntax.self) || current.is(ClosureExprSyntax.self) ||
+                current.is(AttributedTypeSyntax.self) || current.is(StringLiteralExprSyntax.self) ||
+                current.is(AccessorDeclSyntax.self) || current.is(VariableDeclSyntax.self) { return nil }
+            if let decl = current.as(FunctionDeclSyntax.self), !decl.attributes.isEmpty { return nil }
+            if let decl = current.as(StructDeclSyntax.self), !decl.attributes.isEmpty { return nil }
+            if let decl = current.as(ClassDeclSyntax.self), !decl.attributes.isEmpty { return nil }
+            if let decl = current.as(EnumDeclSyntax.self), !decl.attributes.isEmpty { return nil }
+            parent = current.parent
+        }
+        let position = range(node)
+        let observation = witness(for: node, left: left, value: integer(right), expected: false) != nil
+        return SchemaSite(start: position.lowerBound, end: position.upperBound,
+                          comparisonOperator: symbol, integerParameter: observation ? name : nil,
+                          threshold: observation ? right.trimmedDescription : nil)
+    }
+
+    private func safeOperand(_ node: ExprSyntax) -> Bool {
+        node.is(DeclReferenceExprSyntax.self) || node.is(IntegerLiteralExprSyntax.self) ||
+        node.is(FloatLiteralExprSyntax.self) || node.is(BooleanLiteralExprSyntax.self) ||
+        node.is(NilLiteralExprSyntax.self)
+    }
+
+    private func witness(for node: SequenceExprSyntax, left: ExprSyntax, value: Int64?, expected: Bool) -> String? {
+        guard let value, let function = enclosingFunction(node),
+              function.parent?.parent?.parent?.is(SourceFileSyntax.self) == true,
+              function.genericParameterClause == nil, function.signature.effectSpecifiers == nil,
+              function.attributes.isEmpty,
+              ["Bool", "Swift.Bool"].contains(function.signature.returnClause?.type.trimmedDescription ?? ""),
+              let body = function.body, body.statements.count == 1,
+              function.signature.parameterClause.parameters.count == 1,
+              let param = function.signature.parameterClause.parameters.first,
+              ["Int", "Swift.Int"].contains(param.type.trimmedDescription),
+              let name = left.as(DeclReferenceExprSyntax.self)?.baseName.text,
+              (param.secondName ?? param.firstName).text == name,
+              body.statements.first?.item.id == node.id ||
+                body.statements.first?.item.as(ReturnStmtSyntax.self)?.expression?.id == node.id
+        else { return nil }
+        let label = param.firstName.text == "_" ? "" : "\(param.firstName.trimmedDescription): "
+        return "\(expected ? "XCTAssertTrue" : "XCTAssertFalse")(\(function.name.trimmedDescription)(\(label)\(value)))"
+    }
+
+    override func visit(_ node: BooleanLiteralExprSyntax) -> SyntaxVisitorContinueKind {
+        if full { append(node.literal, rule: "boolean-literal", after: node.literal.text == "true" ? "false" : "true") }
+        return .visitChildren
+    }
+
+    override func visit(_ node: IntegerLiteralExprSyntax) -> SyntaxVisitorContinueKind {
+        if full {
+            for new in ["0", "1"] { append(node, rule: "integer-literal", after: new) }
+        }
+        return .visitChildren
+    }
+
+    override func visit(_ node: FloatLiteralExprSyntax) -> SyntaxVisitorContinueKind {
+        if full { for new in ["0.0", "1.0"] { append(node, rule: "float-literal", after: new) } }
+        return .visitChildren
+    }
+
+    override func visit(_ node: StringLiteralExprSyntax) -> SyntaxVisitorContinueKind {
+        if full, node.segments.contains(where: { !$0.trimmedDescription.isEmpty }) {
+            append(node, rule: "string-empty", after: "\"\"")
+        }
+        return .visitChildren
+    }
+
+    override func visit(_ node: PrefixOperatorExprSyntax) -> SyntaxVisitorContinueKind {
+        if full {
+            switch node.operator.text {
+            case "!": append(node, rule: "remove-not", after: "(\(node.expression.trimmedDescription))")
+            case "-", "+": append(node.operator, rule: "unary-sign", after: node.operator.text == "-" ? "+" : "-")
+            case "~": append(node, rule: "remove-bitwise-not", after: "(\(node.expression.trimmedDescription))")
+            default: break
+            }
+        }
+        return .visitChildren
+    }
+
+    override func visit(_ node: ConditionElementSyntax) -> SyntaxVisitorContinueKind {
+        if full, let expression = node.condition.as(ExprSyntax.self) {
+            for value in ["true", "false"] { append(expression, rule: "condition-constant", after: value) }
+            append(expression, rule: "condition-negation", after: "!(\(expression.trimmedDescription))")
+        }
+        return .visitChildren
+    }
+
+    override func visit(_ node: TernaryExprSyntax) -> SyntaxVisitorContinueKind {
+        if full {
+            append(node, rule: "ternary-branch", after: "(\(node.thenExpression.trimmedDescription))")
+            append(node, rule: "ternary-branch", after: "(\(node.elseExpression.trimmedDescription))")
+            append(node, rule: "ternary-swap", after: "(\(node.condition.trimmedDescription) ? (\(node.elseExpression.trimmedDescription)) : (\(node.thenExpression.trimmedDescription)))")
+        }
+        return .visitChildren
+    }
+
+    override func visit(_ node: UnresolvedTernaryExprSyntax) -> SyntaxVisitorContinueKind {
+        if full {
+            if let seq = node.parent?.parent?.as(SequenceExprSyntax.self) {
+                let expressions = Array(seq.elements)
+                if expressions.count == 3, expressions[1].id == node.id {
+                    append(seq, rule: "ternary-branch", after: "(\(node.thenExpression.trimmedDescription))")
+                    append(seq, rule: "ternary-branch", after: "(\(expressions[2].trimmedDescription))")
+                    append(seq, rule: "ternary-swap", after: "(\(expressions[0].trimmedDescription) ? (\(expressions[2].trimmedDescription)) : (\(node.thenExpression.trimmedDescription)))")
+                }
+            }
+        }
+        return .visitChildren
+    }
+
+    override func visit(_ node: OptionalChainingExprSyntax) -> SyntaxVisitorContinueKind {
+        if full { append(node.questionMark, rule: "optional-force", after: "!") }
+        return .visitChildren
+    }
+
+    override func visit(_ node: ForceUnwrapExprSyntax) -> SyntaxVisitorContinueKind {
+        if full { append(node, rule: "remove-force-unwrap", after: node.expression.trimmedDescription) }
+        return .visitChildren
+    }
+
+    override func visit(_ node: MemberAccessExprSyntax) -> SyntaxVisitorContinueKind {
+        if full {
+            let name = node.declName.baseName
+            for other in Self.methodAlternatives[name.text, default: []] { append(name, rule: "method-alternative", after: other) }
+        }
+        return .visitChildren
+    }
+
+    override func visit(_ node: FunctionCallExprSyntax) -> SyntaxVisitorContinueKind {
+        if full, node.parent?.is(CodeBlockItemSyntax.self) == true, node.parent?.as(CodeBlockItemSyntax.self)?.semicolon == nil {
+            append(node, rule: "remove-call", after: "()")
+        }
+        return .visitChildren
+    }
+
+    override func visit(_ node: ArrayExprSyntax) -> SyntaxVisitorContinueKind {
+        if full, node.elements.count > 0 {
+            append(node, rule: "empty-array", after: "[]")
+            if (2...8).contains(node.elements.count) {
+                for index in node.elements.indices {
+                    let contents = node.elements.indices.filter { $0 != index }
+                        .map { node.elements[$0].expression.trimmedDescription }.joined(separator: ", ")
+                    append(node, rule: "remove-array-element", after: "[\(contents)]")
+                }
+            }
+        }
+        return .visitChildren
+    }
+
+    override func visit(_ node: DictionaryExprSyntax) -> SyntaxVisitorContinueKind {
+        if full, !node.content.is(TokenSyntax.self) { append(node, rule: "empty-dictionary", after: "[:]") }
+        return .visitChildren
+    }
+
+    override func visit(_ node: ReturnStmtSyntax) -> SyntaxVisitorContinueKind {
+        guard full, let function = enclosingFunction(node), let expression = node.expression,
+              let type = function.signature.returnClause?.type else { return .visitChildren }
+        let label = type.trimmedDescription.replacingOccurrences(of: "Swift.", with: "")
+        let replacements: [String]
+        switch label {
+        case "Bool": replacements = ["true", "false"]
+        case "String": replacements = ["\"\""]
+        case "Int", "Int8", "Int16", "Int32", "Int64", "Double", "Float": replacements = ["0", "1", "-1"]
+        case "UInt", "UInt8", "UInt16", "UInt32", "UInt64": replacements = ["0", "1"]
+        default: replacements = type.is(OptionalTypeSyntax.self) ? ["nil"] : type.is(ArrayTypeSyntax.self) ? ["[]"] :
+            type.is(DictionaryTypeSyntax.self) ? ["[:]"] : []
+        }
+        for replacement in replacements { append(expression, rule: "return-value", after: replacement) }
+        return .visitChildren
+    }
+
+    override func visit(_ node: IfExprSyntax) -> SyntaxVisitorContinueKind {
+        if full, let keyword = node.elseKeyword, let body = node.elseBody {
+            add(range(keyword).lowerBound..<range(body).upperBound, rule: "remove-else", after: "")
+        }
+        return .visitChildren
+    }
+
+    override func visit(_ node: CodeBlockSyntax) -> SyntaxVisitorContinueKind {
+        if full, !node.statements.isEmpty,
+           node.parent?.is(IfExprSyntax.self) == true || node.parent?.is(WhileStmtSyntax.self) == true ||
+           node.parent?.is(ForStmtSyntax.self) == true || node.parent?.is(DeferStmtSyntax.self) == true ||
+           node.parent?.as(FunctionDeclSyntax.self).map({ $0.signature.returnClause == nil }) == true {
+            append(node, rule: "empty-block", after: "{}")
+        }
+        return .visitChildren
+    }
+
+    override func visit(_ node: BreakStmtSyntax) -> SyntaxVisitorContinueKind {
+        if full, node.label == nil { append(node.breakKeyword, rule: "loop-control", after: "continue") }
+        return .visitChildren
+    }
+
+    override func visit(_ node: ContinueStmtSyntax) -> SyntaxVisitorContinueKind {
+        if full, node.label == nil { append(node.continueKeyword, rule: "loop-control", after: "break") }
+        return .visitChildren
+    }
+}

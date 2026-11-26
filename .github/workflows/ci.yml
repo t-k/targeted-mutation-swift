@@ -1,0 +1,25 @@
+name: Verify Swift mutation testing
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: swift --version
+      - run: swift test --jobs 2
+      - name: Verify test frameworks and the source oracle
+        run: python3 benchmarks/smoke.py "$(swift build --show-bin-path)/targeted-mutation-swift"
+      - name: Verify Xcode fixtures
+        if: runner.os == 'macOS'
+        run: |
+          brew install xcodegen
+          python3 benchmarks/smoke.py "$(swift build --show-bin-path)/targeted-mutation-swift" --xcode-only

@@ -1,0 +1,186 @@
+import Foundation
+
+public struct TMTError: Error, CustomStringConvertible, Sendable {
+    public let description: String
+    public init(_ description: String) { self.description = description }
+}
+
+struct SourceMap {
+    let bytes: [UInt8]
+    let starts: [Int]
+
+    init(_ source: String) {
+        let bytes = Array(source.utf8)
+        self.bytes = bytes
+        starts = [0] + bytes.indices.compactMap { bytes[$0] == 10 ? $0 + 1 : nil }
+    }
+
+    func location(_ offset: Int) -> (line: Int, byte: Int, utf16: Int) {
+        var lo = 0
+        var hi = starts.count
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if starts[mid] <= offset { lo = mid } else { hi = mid }
+        }
+        return (lo + 1, offset - starts[lo] + 1,
+                String(decoding: bytes[starts[lo]..<offset], as: UTF8.self).utf16.count + 1)
+    }
+
+    func line(_ number: Int) -> String {
+        let lower = starts[number - 1]
+        let upper = number < starts.count ? starts[number] - 1 : bytes.count
+        return String(decoding: bytes[lower..<upper], as: UTF8.self)
+    }
+
+    func text(_ range: Range<Int>) -> String {
+        String(decoding: bytes[range], as: UTF8.self)
+    }
+}
+
+func fingerprint(_ pieces: [String]) -> String {
+    var a: UInt64 = 0xcbf29ce484222325
+    var b: UInt64 = 0x84222325cbf29ce4
+    for piece in pieces {
+        for byte in "\(piece.utf8.count):".utf8 {
+            a = (a ^ UInt64(byte)) &* 0x100000001b3
+            b = (b ^ UInt64(byte)) &* 0x9e3779b185ebca87
+        }
+        for byte in piece.utf8 {
+            a = (a ^ UInt64(byte)) &* 0x100000001b3
+            b = (b ^ UInt64(byte)) &* 0x9e3779b185ebca87
+        }
+    }
+    return String(format: "%016llx%016llx", a, b)
+}
+
+public struct Candidate: Codable, Hashable, Sendable {
+    public let id: String
+    public let file: String
+    public let line: Int
+    public let column: Int
+    public let utf16Column: Int
+    public let endLine: Int
+    public let endUTF16Column: Int
+    public let rule: String
+    public let before: String
+    public let after: String
+    public let suggestion: String?
+    public let suppression: String?
+    let start: Int
+    let end: Int
+    let schema: SchemaSite?
+
+    public func applying(to source: String) throws -> String {
+        try replacing(in: source, range: start..<end, expected: before, with: after)
+    }
+
+    func changingSuppression(_ reason: String?) -> Candidate {
+        Candidate(id: id, file: file, line: line, column: column, utf16Column: utf16Column,
+                  endLine: endLine, endUTF16Column: endUTF16Column, rule: rule, before: before,
+                  after: after, suggestion: suggestion, suppression: reason, start: start, end: end,
+                  schema: schema)
+    }
+}
+
+struct SchemaSite: Codable, Hashable, Sendable {
+    let start: Int
+    let end: Int
+    let comparisonOperator: String
+    let integerParameter: String?
+    let threshold: String?
+}
+
+func replacing(in source: String, range: Range<Int>, expected: String, with replacement: String) throws -> String {
+    let bytes = Array(source.utf8)
+    guard range.lowerBound >= 0, range.upperBound <= bytes.count,
+          bytes[range].elementsEqual(expected.utf8) else {
+        throw TMTError("The edit does not match the source snapshot")
+    }
+    var result = bytes
+    result.replaceSubrange(range, with: replacement.utf8)
+    guard let text = String(bytes: result, encoding: .utf8) else { throw TMTError("Edit split a UTF-8 scalar") }
+    return text
+}
+
+public enum Verdict: String, Codable, Sendable {
+    case killed
+    case inputGap = "input-gap"
+    case assertionGap = "assertion-gap"
+    case survivor = "source-survivor"
+    case unreached
+    case nonViable = "non-viable"
+    case suppressed
+    case timeout
+    case unstable
+    case buildError = "build-error"
+    case error
+    case auditDisagreement = "audit-disagreement"
+
+    public var incomplete: Bool {
+        switch self {
+        case .timeout, .unstable, .buildError, .error, .auditDisagreement: true
+        default: false
+        }
+    }
+
+    public var gap: Bool {
+        switch self {
+        case .inputGap, .assertionGap, .survivor, .unreached: true
+        default: false
+        }
+    }
+
+    var distinguishing: Bool { self == .killed || self == .nonViable }
+}
+
+public struct Finding: Codable, Sendable {
+    public let candidate: Candidate
+    public let status: Verdict
+    public let evidence: String
+    public let detail: String?
+    public let failedTests: [String]
+
+    init(_ candidate: Candidate, _ status: Verdict, _ evidence: String,
+         _ detail: String? = nil, failedTests: [String] = []) {
+        self.candidate = candidate
+        self.status = status
+        self.evidence = evidence
+        self.detail = detail
+        self.failedTests = failedTests
+    }
+}
+
+public struct RunStats: Codable, Sendable {
+    public internal(set) var builds = 0
+    public internal(set) var mutationReplays = 0
+    public internal(set) var directReplays = 0
+    public internal(set) var sourceRuns = 0
+    public internal(set) var resumed = 0
+}
+
+public struct Report: Codable, Sendable {
+    public let schema = 1
+    public let candidates: Int
+    public let counts: [String: Int]
+    public let stats: RunStats
+    public let findings: [Finding]
+    public let elapsedSeconds: Double
+
+    init(findings: [Finding], stats: RunStats, elapsedSeconds: Double) {
+        candidates = findings.count
+        counts = Dictionary(grouping: findings, by: { $0.status.rawValue }).mapValues(\.count)
+        self.stats = stats
+        self.findings = findings
+        self.elapsedSeconds = elapsedSeconds
+    }
+
+    public var exitCode: Int32 {
+        if findings.contains(where: { $0.status.incomplete }) { return 3 }
+        if findings.contains(where: { $0.status.gap }) { return 2 }
+        return 0
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schema, candidates, counts, stats, findings, elapsedSeconds
+    }
+}

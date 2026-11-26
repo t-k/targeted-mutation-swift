@@ -1,0 +1,27 @@
+name: Rules
+targetTemplates:
+  Common:
+    platform: macOS
+    deploymentTarget: '14.0'
+    settings:
+      CODE_SIGNING_ALLOWED: 'NO'
+      GENERATE_INFOPLIST_FILE: 'YES'
+      SWIFT_VERSION: '6.0'
+targets:
+  Rules:
+    templates: [Common]
+    type: library.static
+    sources: [Sources]
+  RulesXcodeTests:
+    templates: [Common]
+    type: bundle.unit-test
+    sources: [Tests]
+    dependencies:
+      - target: Rules
+schemes:
+  Rules:
+    build:
+      targets:
+        Rules: all
+    test:
+      targets: [RulesXcodeTests]
