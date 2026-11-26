@@ -211,7 +211,7 @@ final class Journal: @unchecked Sendable {
         var hashes = [dataFingerprint(executable), configuration.project.path, String(reflecting: configuration.xcode), configuration.swift,
                       configuration.filter ?? "", configuration.swiftBuildSystem ?? "", String(configuration.sourceOnly), String(configuration.audit),
                       String(configuration.deterministic), String(configuration.assumeStandardIntegerOperators),
-                      String(configuration.timeout), String(configuration.buildTimeout)]
+                      configuration.timeout.map { "explicit:\($0)" } ?? "adaptive", String(configuration.buildTimeout)]
         if configuration.xcode == nil {
             let version = try ProcessRunner().run(configuration.swift, ["--version"], at: configuration.project, timeout: 30)
             guard version.success else { throw TMTError("Could not fingerprint Swift toolchain: \(version.brief)") }

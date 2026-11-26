@@ -66,7 +66,7 @@ struct DirectSwiftTests {
             // A separate invocation for an unused framework or bundle can legitimately run zero tests.
             if decoded.state == .unconfirmed && result.success && decoded.inventory.isEmpty,
                result.output.contains("Executed 0 tests") || result.output.contains("Test run with 0 tests") { continue }
-            if decoded.state == .unconfirmed || decoded.state == .timedOut { return decoded }
+            if decoded.state == .unconfirmed || decoded.state == .timedOut || decoded.state == .crashed { return decoded }
             statuses.append(decoded)
         }
         let failed = statuses.flatMap(\.failedTests).sorted()

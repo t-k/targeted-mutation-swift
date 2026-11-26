@@ -15,6 +15,7 @@ public struct Configuration: Sendable {
     public var includes: [String] = []
     public var excludes: [String] = []
     public var rules: [String] = []
+    public var excludedRules: [String] = []
     public var selectedIDs: Set<String> = []
     public var replayIDs: Set<String>?
     public var lines: [SourceLines] = []
@@ -24,7 +25,7 @@ public struct Configuration: Sendable {
     public var shardIndex = 0
     public var shardCount = 1
     public var jobs = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount))
-    public var timeout: Double = 120
+    public var timeout: Double? = nil
     public var buildTimeout: Double = 600
     public var buildCache: URL?
     public var baselineIDs: Set<String> = []
@@ -113,6 +114,7 @@ public enum Campaign {
         }
         if !config.selectedIDs.isEmpty { candidates = candidates.filter { config.selectedIDs.contains($0.id) } }
         if !config.rules.isEmpty { candidates = candidates.filter { config.rules.contains($0.rule) } }
+        if !config.excludedRules.isEmpty { candidates = candidates.filter { !config.excludedRules.contains($0.rule) } }
         guard config.shardCount > 0, (0..<config.shardCount).contains(config.shardIndex) else { throw TMTError("Invalid shard") }
         if config.shardCount > 1 {
             candidates = candidates.filter {
@@ -171,8 +173,9 @@ public enum Campaign {
                 config.sourceOnly ? "source-only-requested" : item.schema == nil ? "no-shared-schema" : "shared-variant-not-emitted"
         }
 
-        let backend = Backend(swift: config.swift, xcode: config.xcode, filter: config.filter, buildTimeout: config.buildTimeout,
-                              testTimeout: config.timeout, buildJobs: max(1, min(config.jobs, 8)), swiftBuildSystem: config.swiftBuildSystem)
+        let initialTimeout = config.timeout ?? 120
+        var backend = Backend(swift: config.swift, xcode: config.xcode, filter: config.filter, buildTimeout: config.buildTimeout,
+                              testTimeout: initialTimeout, buildJobs: max(1, min(config.jobs, 8)), swiftBuildSystem: config.swiftBuildSystem)
         var normalInventory: [String] = []
         var reusableLane: Lane?
         var cache: BaselineBuildCache?
@@ -219,11 +222,16 @@ public enum Campaign {
                     staged = true
                 } catch { telemetry.phase("Could not stage baseline build artifacts: \(error)") }
             }
+            var lastBaselineTestSeconds: Double = 0
             func testBaseline() throws -> TestResult {
                 telemetry.phase(config.xcode == nil ? "Running baseline tests" : "Building and testing Xcode baseline")
-                return try telemetry.measure(config.xcode == nil ? "baseline-test" : "baseline-xcode") {
+                let testStart = ContinuousClock.now
+                let res = try telemetry.measure(config.xcode == nil ? "baseline-test" : "baseline-xcode") {
                     try backend.test(control)
                 }
+                let d = testStart.duration(to: .now).components
+                lastBaselineTestSeconds = Double(d.seconds) + Double(d.attoseconds) / 1e18
+                return res
             }
             if config.xcode == nil {
                 var build = try buildBaseline()
@@ -246,6 +254,12 @@ public enum Campaign {
                 }
             }
             guard suite.state == .passed else { throw TMTError("Baseline tests did not pass or no tests executed: \(suite.detail)") }
+            if config.timeout == nil, config.xcode == nil {
+                let adaptive = max(10.0, min(120.0, 5.0 + 5.0 * lastBaselineTestSeconds))
+                backend = Backend(swift: backend.swift, xcode: backend.xcode, filter: backend.filter,
+                                  buildTimeout: backend.buildTimeout, testTimeout: adaptive,
+                                  buildJobs: backend.buildJobs, swiftBuildSystem: backend.swiftBuildSystem)
+            }
             if staged {
                 do { try cache?.publish() }
                 catch { telemetry.phase("Could not publish baseline build artifacts: \(error)") }

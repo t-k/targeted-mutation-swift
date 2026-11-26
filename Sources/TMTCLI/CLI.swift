@@ -37,16 +37,19 @@ struct SwiftTMT {
         let swift = "swift"
         #endif
         var config = Configuration(project: cwd, swift: ProcessInfo.processInfo.environment["TMT_SWIFT_DRIVER"] ?? swift)
-        var format: OutputFormat = .text
+        var format: OutputFormat?
         var project: String?
         var output: URL?
         var baseline: URL?
         var writeBaseline: URL?
         var replayReport: URL?
-        var showProgress = false
+        var configPath: URL?
+        var noConfig = false
+        var showProgress: Bool?
         var xcode: String?
         var scheme: String?
-        var destination = "platform=macOS"
+        var destination: String?
+        var cliSet: Set<String> = []
         var endOptions = false
 
         func location(_ value: String) -> URL {
@@ -79,35 +82,38 @@ struct SwiftTMT {
             }
             switch option {
             case "--list": try flag(); isList = true
-            case "--full": try flag(); config.full = true
-            case "--source-only": try flag(); config.sourceOnly = true
-            case "--conventional": try flag(); config.deterministic = false
-            case "--deterministic": try flag(); config.deterministic = true
-            case "--assume-standard-integer-operators": try flag(); config.assumeStandardIntegerOperators = true
-            case "--audit": try flag(); config.audit = true
+            case "--config": configPath = location(try value())
+            case "--no-config": try flag(); noConfig = true
+            case "--full": try flag(); config.full = true; cliSet.insert("full")
+            case "--source-only": try flag(); config.sourceOnly = true; cliSet.insert("source_only")
+            case "--conventional": try flag(); config.deterministic = false; cliSet.insert("deterministic")
+            case "--deterministic": try flag(); config.deterministic = true; cliSet.insert("deterministic")
+            case "--assume-standard-integer-operators": try flag(); config.assumeStandardIntegerOperators = true; cliSet.insert("assume_standard_integer_operators")
+            case "--audit": try flag(); config.audit = true; cliSet.insert("audit")
             case "--resume": try flag(); config.resume = true
             case "--since": config.since = try value()
             case "--undo-changes": try flag(); config.undoChanges = true
-            case "--include": config.includes.append(try value())
-            case "--exclude": config.excludes.append(try value())
-            case "--rule": config.rules.append(try value())
+            case "--include": config.includes.append(try value()); cliSet.insert("include")
+            case "--exclude": config.excludes.append(try value()); cliSet.insert("exclude")
+            case "--rule": config.rules.append(try value()); cliSet.insert("rule")
+            case "--exclude-rule": config.excludedRules.append(try value()); cliSet.insert("exclude_rule")
             case "--candidate": config.selectedIDs.insert(try value())
             case "--lines": config.lines.append(try SourceLines(value()))
             case "--replay-survivors":
                 guard replayReport == nil else { throw TMTError("--replay-survivors accepts one report") }
                 replayReport = location(try value())
             case "--progress": try flag(); showProgress = true
-            case "--filter", "--test": config.filter = try value()
-            case "--swift": config.swift = try value()
+            case "--filter", "--test": config.filter = try value(); cliSet.insert("filter")
+            case "--swift": config.swift = try value(); cliSet.insert("swift")
             case "--swift-build-system":
                 let selected = try value()
                 guard ["native", "swiftbuild"].contains(selected) else {
                     throw TMTError("--swift-build-system expects native or swiftbuild")
                 }
-                config.swiftBuildSystem = selected
-            case "--workspace-root": config.workspace = location(try value())
+                config.swiftBuildSystem = selected; cliSet.insert("swift_build_system")
+            case "--workspace-root": config.workspace = location(try value()); cliSet.insert("workspace_root")
             case "--checkpoint": config.checkpoint = location(try value())
-            case "--baseline": baseline = location(try value())
+            case "--baseline": baseline = location(try value()); cliSet.insert("baseline")
             case "--write-baseline": writeBaseline = location(try value())
             case "--format":
                 let name = try value()
@@ -116,23 +122,60 @@ struct SwiftTMT {
             case "--out": output = location(try value())
             case "--jobs", "-j":
                 guard let n = Int(try value()), (1...64).contains(n) else { throw TMTError("Set --jobs between 1 and 64") }
-                config.jobs = n
-            case "--timeout": config.timeout = try interval()
-            case "--build-timeout": config.buildTimeout = try interval()
-            case "--build-cache": config.buildCache = location(try value())
+                config.jobs = n; cliSet.insert("jobs")
+            case "--timeout": config.timeout = try interval(); cliSet.insert("timeout")
+            case "--build-timeout": config.buildTimeout = try interval(); cliSet.insert("build_timeout")
+            case "--build-cache": config.buildCache = location(try value()); cliSet.insert("build_cache")
             case "--shard":
                 let parts = try value().split(separator: "/", omittingEmptySubsequences: false)
                 guard parts.count == 2, let i = Int(parts[0]), let n = Int(parts[1]), n > 0,
                       (0..<n).contains(i) else { throw TMTError("Expected zero-based --shard INDEX/TOTAL") }
                 config.shardIndex = i
                 config.shardCount = n
-            case "--xcode": xcode = try value()
-            case "--scheme": scheme = try value()
-            case "--destination": destination = try value()
+            case "--xcode": xcode = try value(); cliSet.insert("xcode")
+            case "--scheme": scheme = try value(); cliSet.insert("scheme")
+            case "--destination": destination = try value(); cliSet.insert("destination")
             default: throw TMTError("Unknown option: \(option)")
             }
         }
         if let project { config.project = location(project) }
+        if configPath != nil && noConfig { throw TMTError("--config and --no-config cannot be combined") }
+        let fileConfig: ProjectConfig?
+        if let configPath { fileConfig = try ProjectConfig.load(from: configPath) }
+        else if !noConfig { fileConfig = try ProjectConfig.discover(in: config.project) }
+        else { fileConfig = nil }
+        if let fc = fileConfig {
+            func resolveRel(_ path: String) -> URL {
+                URL(fileURLWithPath: path, relativeTo: fc.baseDirectory).standardizedFileURL
+            }
+            if !cliSet.contains("full"), let v = fc.full { config.full = v }
+            if !cliSet.contains("source_only"), let v = fc.sourceOnly { config.sourceOnly = v }
+            if !cliSet.contains("deterministic"), let v = fc.deterministic { config.deterministic = v }
+            if !cliSet.contains("assume_standard_integer_operators"), let v = fc.assumeStandardIntegerOperators { config.assumeStandardIntegerOperators = v }
+            if !cliSet.contains("audit"), let v = fc.audit { config.audit = v }
+            if !cliSet.contains("include"), let v = fc.includes { config.includes = v }
+            if !cliSet.contains("exclude"), let v = fc.excludes { config.excludes = v }
+            if !cliSet.contains("rule"), let v = fc.rules { config.rules = v }
+            if !cliSet.contains("exclude_rule"), let v = fc.excludedRules { config.excludedRules = v }
+            if !cliSet.contains("filter"), let v = fc.filter { config.filter = v }
+            if !cliSet.contains("swift"), let v = fc.swift { config.swift = v }
+            if !cliSet.contains("swift_build_system"), let v = fc.swiftBuildSystem { config.swiftBuildSystem = v }
+            if !cliSet.contains("workspace_root"), let v = fc.workspaceRoot { config.workspace = resolveRel(v) }
+            if !cliSet.contains("jobs"), let v = fc.jobs { config.jobs = v }
+            if !cliSet.contains("timeout"), let v = fc.timeout { config.timeout = v }
+            if !cliSet.contains("build_timeout"), let v = fc.buildTimeout { config.buildTimeout = v }
+            if !cliSet.contains("build_cache"), !isList, let v = fc.buildCache { config.buildCache = resolveRel(v) }
+            if !cliSet.contains("baseline"), let v = fc.baseline { baseline = resolveRel(v) }
+            if !cliSet.contains("xcode"), let v = fc.xcode { xcode = v }
+            if !cliSet.contains("scheme"), let v = fc.scheme { scheme = v }
+            if !cliSet.contains("destination"), let v = fc.destination { destination = v }
+            if format == nil, let v = fc.format, let parsed = OutputFormat(rawValue: v) { format = parsed }
+            if showProgress == nil, let v = fc.progress { showProgress = v }
+            if cliSet.contains("source_only"), config.sourceOnly, !cliSet.contains("audit") { config.audit = false }
+        }
+        let resolvedFormat = format ?? .text
+        let resolvedProgress = showProgress ?? false
+        let resolvedDestination = destination ?? "platform=macOS"
         if let xcode {
             #if !os(macOS)
             throw TMTError("Xcode analysis requires macOS")
@@ -143,8 +186,8 @@ struct SwiftTMT {
                   FileManager.default.fileExists(atPath: config.project.appendingPathComponent(xcode).path) else {
                 throw TMTError("--xcode requires a project-relative .xcodeproj or .xcworkspace and --scheme")
             }
-            config.xcode = XcodeConfiguration(container: xcode, scheme: scheme, destination: destination)
-        } else if scheme != nil || destination != "platform=macOS" {
+            config.xcode = XcodeConfiguration(container: xcode, scheme: scheme, destination: resolvedDestination)
+        } else if scheme != nil || resolvedDestination != "platform=macOS" {
             throw TMTError("--scheme and --destination require --xcode")
         } else if !FileManager.default.fileExists(atPath: config.project.appendingPathComponent("Package.swift").path) {
             throw TMTError("No Package.swift at \(config.project.path). Use --xcode for an Xcode project.")
@@ -172,11 +215,11 @@ struct SwiftTMT {
         let result: Data
         let code: Int32
         if isList {
-            result = try Reporting.candidates(Campaign.preview(config), as: format)
+            result = try Reporting.candidates(Campaign.preview(config), as: resolvedFormat)
             code = 0
         } else {
-            let report = try Campaign.run(config, progress: showProgress ? writeProgress : nil)
-            result = try Reporting.report(report, as: format)
+            let report = try Campaign.run(config, progress: resolvedProgress ? writeProgress : nil)
+            result = try Reporting.report(report, as: resolvedFormat)
             if let writeBaseline { try Reporting.baseline(report).write(to: writeBaseline, options: .atomic) }
             code = report.exitCode
         }
@@ -199,9 +242,12 @@ struct SwiftTMT {
       --full                           Use the full syntax mutation catalogue
       --source-only                    Build each full-catalogue edit in isolation
       --rule RULE                      Keep only this rule (repeatable)
+      --exclude-rule RULE              Exclude this rule (repeatable)
       --candidate ID                   Replay a candidate from list or a report (repeatable)
       --lines FILE[:LINE[-LINE]]       Restrict edits to project-relative lines (repeatable)
       --replay-survivors PATH          Reevaluate survivors from a JSON or JSONL report
+      --config PATH                    Load defaults from a .toml or .json file
+      --no-config                      Disable automatic tmt.toml / tmt.json discovery
       --progress                       Print campaign progress to stderr
       --deterministic                  Prune observed unreachable variants
       --assume-standard-integer-operators

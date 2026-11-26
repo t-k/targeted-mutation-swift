@@ -242,6 +242,7 @@ enum Assessment {
                   result.failedTests.allSatisfy({ baseline.contains($0) }),
                   result.inventory == baseline else { return .error }
             return .killed
+        case .crashed: return .killed
         case .nonViable: return .nonViable
         case .timedOut: return .timeout
         case .unconfirmed: return .error
@@ -254,7 +255,7 @@ enum Assessment {
             guard result.inventory == baseline else { return .unstable }
             if activated { return .survivor }
             return reached ? nil : .unreached
-        case .failed:
+        case .failed, .crashed:
             return activated ? source(result, baseline: baseline) : nil
         case .nonViable, .timedOut, .unconfirmed:
             return nil

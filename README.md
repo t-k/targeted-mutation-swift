@@ -134,7 +134,7 @@ $ echo $?
 | `assertion-gap` | Gap (exit `2`) | Replay diverged from the original comparison outcome or changed the observed set of Boolean outcomes, yet every selected test still passed. |
 | `source-survivor` | Gap (exit `2`) | Every selected test passed after applying the edit (without narrower operand or Boolean divergence evidence). |
 | `unreached` | Gap (exit `2`) | The instrumented baseline control never executed this comparison in a deterministic campaign. |
-| `killed` | Distinguished | At least one named test from the baseline inventory failed on the mutated code with the baseline test inventory preserved. |
+| `killed` | Distinguished | At least one named test from the baseline inventory failed (preserving the baseline inventory), or a started SwiftPM test suite terminated with a Swift runtime trap (`SIGTRAP`/`SIGILL`/`SIGABRT`/`Fatal error:`). |
 | `non-viable` | Distinguished | The Swift compiler rejected the edited source or its callers within the project during isolated SwiftPM or Xcode compilation. |
 | `suppressed` | Suppressed | Silenced by an inline `// tmt:ignore` directive or a `--baseline` file (does not trigger exit `2`). |
 | `timeout`, `unstable`, `build-error`, `error`, `audit-disagreement` | Incomplete (exit `3`) | Execution timed out, test inventory drifted from baseline, an unattributed build/runner failure occurred, or `--audit` disagreed on distinguishing outcome or failing tests. |
@@ -238,6 +238,17 @@ targeted-mutation-swift analyze . --full --baseline mutation-baseline.json \
 ```
 
 - **Diff & hunk reversion:** `--since <REV>` scopes candidates to added/modified lines in tracked files plus untracked matching files (when combined with `--lines`, the Git diff and `--lines` must overlap on an edited line). Adding `--undo-changes` synthesizes `pr-revert` candidates that restore each changed Git hunk in discovered present tracked Swift files to `<REV>` independently (deleted and untracked files do not emit `pr-revert` candidates).
+- **Configuration files (`tmt.toml` / `tmt.json`):** Store project defaults in `tmt.toml`, `.config/tmt.toml`, `tmt.json`, or `.config/tmt.json` at the project root (if multiple candidates exist, the tool exits with an error). CLI flags override file defaults; pass `--config <PATH>` for an explicit file or `--no-config` to disable auto-discovery. Unknown keys, control/BiDi characters, non-regular files, and files over 1 MiB are rejected.
+
+```toml
+# tmt.toml
+full = true
+jobs = 4
+include = ["Sources/Core/**/*.swift"]
+exclude_rule = ["empty-block"]
+build_cache = "../.tmt-build-cache"
+```
+
 - **Migration from other Swift mutation tools:** See [docs/migration.md](docs/migration.md) for side-by-side guidance when migrating from Muter, MutantKit, SwiftMutator, or `swift-mutation-testing`.
 
 ### Exit codes & report formats
@@ -272,10 +283,12 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | `--since <REV>` | Restrict to lines changed since Git `<REV>` plus untracked files (use `git merge-base` on diverged branches) |
 | `--undo-changes` | Also evaluate inverse tracked Git hunks (`pr-revert`); requires `--since` |
 | `--rule <RULE>` | Keep only candidates from `<RULE>` (repeatable) |
+| `--exclude-rule <RULE>` | Exclude candidates from `<RULE>` (repeatable) |
 | `--candidate <ID>` | Evaluate only specific candidate IDs from `list` or a prior report (repeatable) |
 | `--replay-survivors <PATH>` | Re-evaluate gap candidates from a prior schema 1 JSON or JSONL report |
 | `--shard <INDEX/TOTAL>` | Select deterministic zero-based hash shard `INDEX` of `TOTAL` |
 | `--workspace-root <PATH>` | Enclosing directory to snapshot when the package uses local relative dependencies |
+| `--config <PATH>` / `--no-config` | Load defaults from an explicit `.toml`/`.json` file, or disable automatic `tmt.toml`/`tmt.json` discovery |
 
 ### Catalogue & Soundness
 
@@ -298,7 +311,7 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | `--swift <PATH>` | SwiftPM driver executable (overrides `TMT_SWIFT_DRIVER` and platform default) |
 | `--swift-build-system <SYSTEM>` | Pass `--build-system native` or `--build-system swiftbuild` to SwiftPM |
 | `-j, --jobs <N>` | Concurrency budget `1...64` for SwiftPM builds and isolated source workers (default: `min(4, cores)`) |
-| `--timeout <SECONDS>` | Per-test-run timeout in `(0, 86400]`s (default: `120`; combined as `--build-timeout + --timeout` for `xcodebuild test`) |
+| `--timeout <SECONDS>` | Per-test-run timeout in `(0, 86400]`s (default: adaptive `clamp(5s + 5×baseline, 10s...120s)` for SwiftPM, `120s` for baseline; combined as `--build-timeout + --timeout` for `xcodebuild test`) |
 | `--build-timeout <SECONDS>` | Per-build timeout in `(0, 86400]`s (default: `600`; combined as `--build-timeout + --timeout` for `xcodebuild test`) |
 | `--build-cache <PATH>` | Trusted directory disjoint from `--workspace-root` for reusing validated SwiftPM baseline build artifacts |
 

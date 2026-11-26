@@ -56,7 +56,7 @@ struct ProcessRunner: Sendable {
 }
 
 enum TestState: Sendable {
-    case passed, failed, timedOut, nonViable, unconfirmed
+    case passed, failed, crashed, timedOut, nonViable, unconfirmed
 }
 
 struct TestResult: Sendable {
@@ -184,11 +184,27 @@ struct TestResult: Sendable {
             xcNamed == (xctestCount ?? 0) && swiftNamed == (swiftCount ?? 0) &&
             Set(inventory).count == inventory.count
         let state: TestState
+        let trapSignals: Set<Int32> = [SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGSEGV]
+        let suiteStarted = result.output.contains("◇ Test run started.") ||
+            result.output.contains("Test Suite 'All tests' started") ||
+            result.output.contains("Test Suite 'Selected tests' started") ||
+            result.output.contains("Test Case '") ||
+            result.output.contains("◇ Test ")
+        let traceWriteFailed = result.output.contains("Could not write targeted-mutation-swift trace")
+        let runtimeTrap = !completed && suiteStarted && !result.success && !traceWriteFailed && (
+            trapSignals.contains(result.signal) ||
+            result.output.contains("Fatal error:") ||
+            result.output.contains("Swift runtime failure:")
+        )
         if result.timedOut { state = .timedOut }
         else if completed, !result.success, !failures.isEmpty, result.signal == 0,
                 failures.allSatisfy({ $0.hasPrefix("xctest:") ? xcFailed : swiftFailed }) { state = .failed }
         else if completed, result.success, inventory.contains(where: { !$0.hasSuffix(":skipped") }),
                 failures.isEmpty, !xcFailed, !swiftFailed { state = .passed }
+        else if runtimeTrap {
+            state = .crashed
+            if failures.isEmpty { failures.append("runtime-trap") }
+        }
         else { state = .unconfirmed }
         return TestResult(state: state, inventory: inventory.sorted(), failedTests: failures.sorted(), detail: result.brief)
     }
