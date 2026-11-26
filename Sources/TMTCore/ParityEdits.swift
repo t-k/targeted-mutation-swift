@@ -363,23 +363,47 @@ enum ParityEdits {
     private static func canRemoveResume(_ node: FunctionCallExprSyntax, receiver: ExprSyntax?,
                                         list: CodeBlockItemListSyntax,
                                         continuationSites: inout [SyntaxIdentifier: Set<SyntaxIdentifier>]) -> Bool {
-        guard let name = receiver?.as(DeclReferenceExprSyntax.self)?.baseName.text,
+        guard let receiver, let target = resumeReceiver(receiver),
               node.arguments.count <= 1,
               node.arguments.allSatisfy({ ["returning", "throwing", "with"].contains($0.label?.text ?? "") }) else { return false }
         if list.count == 1, list.parent?.is(SwitchCaseSyntax.self) == true ||
             list.parent?.as(ClosureExprSyntax.self).map({ $0.signature == nil }) == true { return false }
+        var child = Syntax(node)
         var cursor = node.parent
         while let item = cursor {
+            defer { child = item; cursor = item.parent }
+            if target.isProperty {
+                if let block = item.as(MemberBlockSyntax.self) {
+                    let binding = block.members.lazy.compactMap { namedBinding($0.decl.as(VariableDeclSyntax.self), target.name) }.first
+                    return isContinuationType(binding?.typeAnnotation?.type)
+                }
+                continue
+            }
+            if shadowsContinuation(item, child: child, named: target.name) { return false }
+            if let statements = item.as(CodeBlockItemListSyntax.self),
+               let resolved = localContinuation(in: statements, before: child.position, named: target.name) {
+                return resolved
+            }
             if let closure = item.as(ClosureExprSyntax.self) {
                 let parent = closure.parent
                 let owner = parent?.as(FunctionCallExprSyntax.self) ?? parent?.parent?.parent?.as(FunctionCallExprSyntax.self)
                 guard let owner, let constructor = callName(owner), continuations.contains(constructor) else {
-                    cursor = item.parent
+                    if let clause = closure.signature?.parameterClause {
+                        switch clause {
+                        case .simpleInput(let parameters):
+                            if parameters.contains(where: { $0.name.text == target.name }) { return false }
+                        case .parameterClause(let parameters):
+                            if let parameter = parameters.parameters.first(where: { ($0.secondName ?? $0.firstName).text == target.name }) {
+                                return isContinuationType(parameter.type)
+                            }
+                        }
+                    }
+                    if closure.signature?.capture?.items.contains(where: { $0.name.text == target.name }) == true { return false }
                     continue
                 }
                 let parameter = closure.signature?.parameterClause?.tokens(viewMode: .sourceAccurate)
                     .first { if case .identifier = $0.tokenKind { return true }; return false }?.text ?? "$0"
-                guard name == parameter else { return false }
+                guard target.name == parameter else { return false }
                 if continuationSites[closure.id] == nil {
                     let visitor = ContinuationResumes(parameter: parameter)
                     visitor.walk(closure.statements)
@@ -389,16 +413,82 @@ enum ParityEdits {
                 return continuationSites[closure.id]?.contains(node.id) == true
             }
             if let function = item.as(FunctionDeclSyntax.self) {
-                return function.signature.parameterClause.parameters.contains {
-                    let type = $0.type.trimmedDescription
-                    return ($0.secondName ?? $0.firstName).text == name &&
-                        ["CheckedContinuation<", "UnsafeContinuation<", "Swift.CheckedContinuation<",
-                         "Swift.UnsafeContinuation<"].contains { type.hasPrefix($0) }
+                if let parameter = function.signature.parameterClause.parameters.first(where: {
+                    ($0.secondName ?? $0.firstName).text == target.name
+                }) {
+                    return isContinuationType(parameter.type)
                 }
             }
-            cursor = item.parent
         }
         return false
+    }
+
+    private static func resumeReceiver(_ expression: ExprSyntax) -> (name: String, isProperty: Bool)? {
+        if let name = expression.as(DeclReferenceExprSyntax.self) { return (name.baseName.text, false) }
+        if let optional = expression.as(OptionalChainingExprSyntax.self) { return resumeReceiver(optional.expression) }
+        if let forced = expression.as(ForceUnwrapExprSyntax.self) { return resumeReceiver(forced.expression) }
+        if let member = expression.as(MemberAccessExprSyntax.self),
+           member.base?.as(DeclReferenceExprSyntax.self)?.baseName.text == "self" {
+            return (member.declName.baseName.text, true)
+        }
+        return nil
+    }
+
+    private static func namedBinding(_ declaration: VariableDeclSyntax?, _ name: String) -> PatternBindingSyntax? {
+        declaration?.bindings.first { $0.pattern.as(IdentifierPatternSyntax.self)?.identifier.text == name }
+    }
+
+    private static func localContinuation(in statements: CodeBlockItemListSyntax, before position: AbsolutePosition,
+                                          named name: String) -> Bool? {
+        for statement in statements.prefix(while: { $0.position < position }).reversed() {
+            if let declaration = statement.item.as(VariableDeclSyntax.self) {
+                if let binding = namedBinding(declaration, name) { return isContinuationType(binding.typeAnnotation?.type) }
+                if declaration.bindings.contains(where: { patternBinds(Syntax($0.pattern), name) }) { return false }
+            }
+            if let guardStmt = statement.item.as(GuardStmtSyntax.self), conditionsBind(guardStmt.conditions, name) { return false }
+        }
+        return nil
+    }
+
+    private static func shadowsContinuation(_ scope: Syntax, child: Syntax, named name: String) -> Bool {
+        if let branch = scope.as(IfExprSyntax.self), branch.body.id == child.id { return conditionsBind(branch.conditions, name) }
+        if let loop = scope.as(WhileStmtSyntax.self), loop.body.id == child.id { return conditionsBind(loop.conditions, name) }
+        if let loop = scope.as(ForStmtSyntax.self), loop.body.id == child.id { return patternBinds(Syntax(loop.pattern), name) }
+        if let branch = scope.as(SwitchCaseSyntax.self), branch.statements.id == child.id,
+           case .case(let label) = branch.label {
+            return label.caseItems.contains { patternBinds(Syntax($0.pattern), name) }
+        }
+        if let clause = scope.as(CatchClauseSyntax.self), clause.body.id == child.id {
+            return (name == "error" && clause.catchItems.isEmpty) || clause.catchItems.contains {
+                $0.pattern.map { patternBinds(Syntax($0), name) } ?? (name == "error")
+            }
+        }
+        return false
+    }
+
+    private static func conditionsBind(_ conditions: ConditionElementListSyntax, _ name: String) -> Bool {
+        conditions.contains { element in
+            let pattern = element.condition.as(OptionalBindingConditionSyntax.self)?.pattern ??
+                element.condition.as(MatchingPatternConditionSyntax.self)?.pattern
+            return pattern.map { patternBinds(Syntax($0), name) } == true
+        }
+    }
+
+    private static func patternBinds(_ pattern: Syntax, _ name: String) -> Bool {
+        if let identifier = pattern.as(IdentifierPatternSyntax.self) { return identifier.identifier.text == name }
+        return pattern.children(viewMode: .sourceAccurate).contains { patternBinds($0, name) }
+    }
+
+    private static func isContinuationType(_ type: TypeSyntax?) -> Bool {
+        guard let type else { return false }
+        let written = ungrouped(type)
+        if let wrapped = optionalType(written) { return isContinuationType(wrapped) }
+        if let named = written.as(IdentifierTypeSyntax.self), named.genericArgumentClause?.arguments.count == 2 {
+            return named.name.text == "CheckedContinuation" || named.name.text == "UnsafeContinuation"
+        }
+        guard let member = written.as(MemberTypeSyntax.self), member.baseType.trimmedDescription == "Swift",
+              member.genericArgumentClause?.arguments.count == 2 else { return false }
+        return member.name.text == "CheckedContinuation" || member.name.text == "UnsafeContinuation"
     }
 
     private final class ContinuationResumes: SyntaxVisitor {
@@ -414,7 +504,7 @@ enum ParityEdits {
         override func visit(_ node: CodeBlockItemSyntax) -> SyntaxVisitorContinueKind {
             if let expression = node.item.as(ExprSyntax.self), let call = peeled(expression).as(FunctionCallExprSyntax.self),
                let member = call.calledExpression.as(MemberAccessExprSyntax.self), member.declName.baseName.text == "resume",
-               member.base?.as(DeclReferenceExprSyntax.self)?.baseName.text == parameter {
+               let base = member.base, let receiver = resumeReceiver(base), !receiver.isProperty, receiver.name == parameter {
                 calls.append(call)
             }
             return .visitChildren
@@ -426,7 +516,9 @@ enum ParityEdits {
         }
 
         override func visit(_ node: CatchClauseSyntax) -> SyntaxVisitorContinueKind {
-            if parameter == "error", node.catchItems.isEmpty { shadows.insert(node.body.statements.id) }
+            if parameter == "error", node.catchItems.isEmpty || node.catchItems.contains(where: { $0.pattern == nil }) {
+                shadows.insert(node.body.statements.id)
+            }
             return .visitChildren
         }
 

@@ -258,6 +258,11 @@ private func scan(_ source: String, full: Bool = true) throws -> [Candidate] {
             do { try f(); error.resume(returning: 1) } catch { error.resume() }
         }
     }
+    func filteredCatch() async -> Int {
+        await withCheckedContinuation { error in
+            do { try f(); error.resume(returning: 4) } catch where shouldRecover(error) { error.resume() }
+        }
+    }
     func unrelatedShadow(_ ready: Bool) async -> Int {
         await withCheckedContinuation { current in
             do { let current = 0; inspect(current) }
@@ -267,4 +272,39 @@ private func scan(_ source: String, full: Bool = true) throws -> [Candidate] {
     """
     let edits = try scan(source).filter { $0.rule == "apple-continuation-resume-removal" }
     #expect(Set(edits.map(\.before)) == ["current.resume(returning: 2)", "current.resume(returning: 3)"])
+}
+
+@Test func typedContinuationsCanBeResumedFromOptionalParametersLocalsAndProperties() throws {
+    let source = """
+    struct Reader {
+        var current: CheckedContinuation<Int, Never>?
+        func property() { self.current?.resume(returning: 1) }
+        func parameter(_ c: Swift.Optional<Swift.UnsafeContinuation<Int, Never>>) { c?.resume(returning: 2) }
+        func local(_ original: CheckedContinuation<Int, Never>) {
+            let c: CheckedContinuation<Int, Never>? = original
+            c!.resume(returning: 3)
+        }
+        func other(_ url: URLSessionTask?) { url?.resume() }
+        func shadow(_ current: URLSessionTask?) { current?.resume() }
+    }
+    """
+    let edits = try scan(source).filter { $0.rule == "apple-continuation-resume-removal" }
+    #expect(Set(edits.map(\.before)) == ["self.current?.resume(returning: 1)", "c?.resume(returning: 2)", "c!.resume(returning: 3)"])
+}
+
+@Test func typedResumeLookupDoesNotCrossInnerBindings() throws {
+    let source = """
+    func f(_ task: CheckedContinuation<Void, Never>?, _ tasks: [URLSessionTask], _ next: URLSessionTask?) {
+        for task in tasks { task.resume() }
+        if let task = next { task.resume() }
+        tasks.forEach { task in task.resume() }
+        do { guard let task = next else { return }; task.resume() }
+        task?.resume()
+    }
+    func g(_ error: CheckedContinuation<Void, Never>) {
+        do { try f() } catch where shouldRecover(error) { error.resume() }
+    }
+    """
+    let edits = try scan(source).filter { $0.rule == "apple-continuation-resume-removal" }
+    #expect(edits.map(\.before) == ["task?.resume()"])
 }
