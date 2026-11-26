@@ -1,0 +1,130 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate release tag and lockfile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check that the tag is a commit of main that passed CI
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            printf 'The tagged commit %s is not on main\n' "$GITHUB_SHA" >&2
+            exit 1
+          fi
+          passed="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow CI --commit "$GITHUB_SHA" \
+            --status success --json databaseId --jq length)"
+          if [[ "$passed" -lt 1 ]]; then
+            printf 'No successful CI run for the tagged commit %s\n' "$GITHUB_SHA" >&2
+            exit 1
+          fi
+      - name: Verify actions lockfile
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh extension install github/gh-actions-lock --pin v0.4.1
+          gh actions-lock --verify
+      - name: Check tag matches CLI version
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(sed -n 's/.*static let version = "\([^"]*\)".*/\1/p' Sources/TMTCLI/CLI.swift | head -n 1)"
+          if [[ "$TAG" != "v$version" ]]; then
+            printf 'Tag %s does not match CLI version %s\n' "$TAG" "$version" >&2
+            exit 1
+          fi
+
+  build:
+    name: Build release binary (${{ matrix.target }})
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            target: macos-arm64
+          - os: ubuntu-24.04
+            target: linux-x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          extra_flags=()
+          if [[ "$TARGET" == linux-* ]]; then
+            extra_flags+=(--static-swift-stdlib)
+          fi
+          swift build -c release --jobs 2 "${extra_flags[@]}"
+          bin="$(swift build -c release "${extra_flags[@]}" --show-bin-path)/targeted-mutation-swift"
+          "$bin" --version
+          mkdir -p dist
+          cp "$bin" dist/targeted-mutation-swift
+          chmod 755 dist/targeted-mutation-swift
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/targeted-mutation-swift
+          if-no-files-found: error
+
+  publish:
+    name: Package artifact bundle, Homebrew formula, and GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          path: artifacts
+      - name: Package tarballs, SwiftPM artifact bundle, and Homebrew formula
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.1.0-dryrun' }}
+        run: |
+          chmod 755 artifacts/binary-macos-arm64/targeted-mutation-swift
+          chmod 755 artifacts/binary-linux-x86_64/targeted-mutation-swift
+          python3 scripts/package-release.py \
+            --tag "$TAG" \
+            --macos-arm64 artifacts/binary-macos-arm64/targeted-mutation-swift \
+            --linux-x86-64 artifacts/binary-linux-x86_64/targeted-mutation-swift \
+            --output-dir release-assets
+          ls -la release-assets
+          cat release-assets/SHA256SUMS.txt
+      - name: Create GitHub Release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" release-assets/* \
+            --verify-tag \
+            --title "$TAG" \
+            --generate-notes

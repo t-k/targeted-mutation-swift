@@ -16,16 +16,30 @@ let linkFlags: [LinkerSetting]? = host.map {
 let package = Package(
     name: "targeted-mutation-swift",
     platforms: [.macOS(.v13)],
-    products: [.executable(name: "targeted-mutation-swift", targets: ["TMTCLI"])],
+    products: [
+        .executable(name: "targeted-mutation-swift", targets: ["targeted-mutation-swift"]),
+        .plugin(name: "TMTPlugin", targets: ["TMTPlugin"])
+    ],
     dependencies: host == nil ? [
-        .package(url: "https://github.com/swiftlang/swift-syntax.git", exact: "602.0.0")
+        .package(url: "https://github.com/swiftlang/swift-syntax.git", "600.0.0"..<"603.0.0")
     ] : [],
     targets: [
         .target(name: "CTMTProcess"),
         .target(name: "TMTCore", dependencies: ["CTMTProcess"] + syntax,
                 swiftSettings: swiftFlags, linkerSettings: linkFlags),
-        .executableTarget(name: "TMTCLI", dependencies: ["TMTCore"],
+        .executableTarget(name: "targeted-mutation-swift", dependencies: ["TMTCore"],
+                          path: "Sources/TMTCLI",
                           swiftSettings: swiftFlags, linkerSettings: linkFlags),
+        .plugin(
+            name: "TMTPlugin",
+            capability: .command(
+                intent: .custom(
+                    verb: "tmt",
+                    description: "Run targeted mutation testing on this Swift package"
+                )
+            ),
+            dependencies: ["targeted-mutation-swift"]
+        ),
         .testTarget(name: "TMTCoreTests", dependencies: ["TMTCore"],
                     swiftSettings: swiftFlags, linkerSettings: linkFlags)
     ]

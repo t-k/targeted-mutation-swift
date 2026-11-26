@@ -1,9 +1,10 @@
 # targeted-mutation-swift
 
+[![CI](https://github.com/t-k/targeted-mutation-swift/actions/workflows/ci.yml/badge.svg)](https://github.com/t-k/targeted-mutation-swift/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Swift 6.0+](https://img.shields.io/badge/swift-6.0%2B-orange.svg)](Package.swift)
 
-**Targeted mutation testing for Swift (`targeted-mutation-swift`)**: finds the boundary inputs and assertions your XCTest and Swift Testing suites miss—across SwiftPM packages and Xcode projects. Part of the Targeted Mutation Testing family alongside the Rust (`cargo tmt`) and TypeScript (`targeted-mutation`) implementations.
+**Targeted mutation testing for Swift (`targeted-mutation-swift`)**: finds the boundary inputs and assertions your XCTest and Swift Testing suites miss—across SwiftPM packages and Xcode projects. Part of the Targeted Mutation Testing family alongside the [Rust](https://github.com/t-k/targeted-mutation), [TypeScript](https://github.com/t-k/targeted-mutation-ts), [Go](https://github.com/t-k/targeted-mutation-go), and [Python](https://github.com/t-k/targeted-mutation-python) implementations.
 
 ---
 
@@ -28,7 +29,32 @@ Conventional mutation testing tools mutate syntax blindly (`>=` → `>`), rebuil
 
 ### Install
 
-Build from source with a Swift 6 toolchain (macOS 13+ or Linux). The package resolves a pinned `swift-syntax` (`602.0.0`) dependency by default.
+#### Prebuilt binaries & Mint (fastest)
+
+Tagged releases publish prebuilt binaries for macOS (`arm64`) and Linux (`x86_64`, statically linked Swift stdlib), a Homebrew formula (`targeted-mutation-swift.rb`), a SwiftPM Artifact Bundle (`targeted-mutation-swift.artifactbundle.zip`), and a standalone `.binaryTarget` plugin package (`targeted-mutation-swift-plugin-<tag>.tar.gz`) on [GitHub Releases](https://github.com/t-k/targeted-mutation-swift/releases):
+
+```sh
+# Download and install a prebuilt release tarball (example: macOS arm64)
+TAG="v0.1.0"
+curl -fsSL "https://github.com/t-k/targeted-mutation-swift/releases/download/${TAG}/targeted-mutation-swift-${TAG}-macos-arm64.tar.gz" \
+  | tar -xz -C ~/.local/bin targeted-mutation-swift
+targeted-mutation-swift --version
+
+# Or install via Mint
+mint install t-k/targeted-mutation-swift
+```
+
+#### SwiftPM Command Plugin
+
+Add this repository to your `Package.swift` dependencies (or unpack the release `targeted-mutation-swift-plugin-<tag>.tar.gz` package, which wraps `targeted-mutation-swift.artifactbundle.zip` in a `.binaryTarget` so `swift-syntax` is never built), then invoke with `--disable-sandbox` (required because the tool runs `swift build` / `swift test` in an isolated temporary workspace):
+
+```sh
+swift package --disable-sandbox tmt analyze .
+```
+
+#### Build from source
+
+Build with a Swift 6 toolchain (macOS 13+ or Linux). The package resolves `swift-syntax` (`600.0.0..<603.0.0`):
 
 ```sh
 swift build -c release
@@ -384,6 +410,17 @@ tla2tools -config formal/ProcessCleanup.cfg formal/ProcessCleanup.tla
 
 - **Host SwiftSyntax fast build:** Setting `TMT_SWIFT_HOST_LIB` to a toolchain library directory providing compatible `SwiftSyntax` / `SwiftParser` / `SwiftOperators` modules builds without fetching `swift-syntax` from GitHub (see [Package.swift](Package.swift)).
 - **Benchmarks:** [benchmarks/compare.py](benchmarks/compare.py) benchmarks matched comparison edits and verdicts against MutantKit 1.3.2 (`--require-schemata`), and [benchmarks/performance.py](benchmarks/performance.py) compares build counts, shared replay, edit deduplication, and `--build-cache` hit/miss timings across revisions (recorded results in [benchmarks/results/](benchmarks/results/)).
+
+---
+
+## Other Language Implementations
+
+Targeted Mutation Testing shares a common vocabulary and workflow across languages:
+
+- **Rust (`cargo tmt`):** [https://github.com/t-k/targeted-mutation](https://github.com/t-k/targeted-mutation)
+- **TypeScript / JavaScript (`targeted-mutation`):** [https://github.com/t-k/targeted-mutation-ts](https://github.com/t-k/targeted-mutation-ts)
+- **Go:** [https://github.com/t-k/targeted-mutation-go](https://github.com/t-k/targeted-mutation-go)
+- **Python:** [https://github.com/t-k/targeted-mutation-python](https://github.com/t-k/targeted-mutation-python)
 
 ---
 
