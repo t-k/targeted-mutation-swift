@@ -119,6 +119,7 @@ struct SwiftTMT {
                 config.jobs = n
             case "--timeout": config.timeout = try interval()
             case "--build-timeout": config.buildTimeout = try interval()
+            case "--build-cache": config.buildCache = location(try value())
             case "--shard":
                 let parts = try value().split(separator: "/", omittingEmptySubsequences: false)
                 guard parts.count == 2, let i = Int(parts[0]), let n = Int(parts[1]), n > 0,
@@ -151,6 +152,7 @@ struct SwiftTMT {
         if config.resume, config.checkpoint == nil { throw TMTError("--resume requires --checkpoint") }
         if config.undoChanges, config.since == nil { throw TMTError("--undo-changes requires --since") }
         if config.audit, config.sourceOnly { throw TMTError("--audit requires the shared execution route") }
+        if config.buildCache != nil, config.xcode != nil || isList { throw TMTError("--build-cache requires SwiftPM analysis") }
         if let baseline { config.baselineIDs = try Reporting.baseline(from: baseline) }
         if let replayReport { config.replayIDs = try Reporting.replayIDs(Data(contentsOf: replayReport)) }
         let result: Data
@@ -201,6 +203,7 @@ struct SwiftTMT {
       --jobs N                         Total SwiftPM build concurrency
       --timeout SECONDS                Test timeout (default 120)
       --build-timeout SECONDS          Build timeout (default 600)
+      --build-cache PATH               Reuse isolated SwiftPM baseline build artifacts
 
     CI
       --since REV                      Analyze added and modified lines

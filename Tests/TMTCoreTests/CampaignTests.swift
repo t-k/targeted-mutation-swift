@@ -101,3 +101,41 @@ import Testing
         #expect(Observation.distinguishingBucket(for: right) == upper)
     }
 }
+
+@Test func identicalEditsReuseOneRunAndKeepBothIdentities() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("tmt-identical-\(UUID())", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let project = root.appendingPathComponent("Fixture")
+    let sources = project.appendingPathComponent("Sources/Fixture")
+    try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
+    let source = sources.appendingPathComponent("Value.swift")
+    try "public func value() -> Bool { return true }\n".write(to: source, atomically: true, encoding: .utf8)
+    let driver = root.appendingPathComponent("swift")
+    let script = """
+    #!/bin/sh
+    case "$1" in
+      package) printf '%s\\n' '{"targets":[{"path":"Sources/Fixture","sources":["Value.swift"],"type":"library"}]}' ;;
+      build) exit 0 ;;
+      test)
+        printf '%s\\n' 'Test Case '\\''-[FixtureTests testValue]'\\'' passed (0.001 seconds).' \\
+          "Test Suite 'All tests' passed at 2026-11-26." 'Executed 1 test, with 0 failures (0 unexpected) in 0.001 seconds' ;;
+    esac
+    """
+    try script.write(to: driver, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: driver.path)
+    var config = Configuration(project: project, swift: driver.path)
+    config.full = true
+    config.sourceOnly = true
+    config.jobs = 1
+    let candidates = try Campaign.preview(config)
+    #expect(Set(candidates.map(\.rule)) == ["boolean-literal", "return-value"])
+    config.baselineIDs = Set(candidates.filter { $0.rule == "boolean-literal" }.map(\.id))
+    let result = try Campaign.run(config)
+    #expect(result.stats.sourceRuns == 1)
+    #expect(result.stats.reusedEdits == 1)
+    #expect(result.findings.filter { $0.reusedFrom != nil }.count == 1)
+    #expect(Set(result.findings.map(\.candidate.id)) == Set(candidates.map(\.id)))
+    #expect(result.counts == ["source-survivor": 1, "suppressed": 1])
+    #expect(try String(contentsOf: source, encoding: .utf8).contains("return true"))
+}

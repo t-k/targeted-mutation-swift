@@ -59,11 +59,13 @@ enum Instrumentation {
                 let key = "\(index)_\(site.start)"
                 let first = counter
                 var cases = ""
+                let type = site.integerResult == true ? "Int" : "Bool"
+                let record = site.integerResult == true ? "recordInteger" : "record"
                 for option in options {
                     let new = try replacing(in: original, range: (option.start - site.start)..<(option.end - site.start),
                                             expected: option.before, with: option.after)
                     let variant = Variant(candidate: option, selector: counter, site: key)
-                    cases += "case \(counter): return \(prefix).record(\"\(key)\", (\(new))); "
+                    cases += "case \(counter): return \(prefix).\(record)(\"\(key)\", (\(new))); "
                     variants[option.id] = variant
                     counter += 1
                 }
@@ -71,8 +73,8 @@ enum Instrumentation {
                 if let lhs = site.integerParameter, let rhs = site.threshold {
                     observe = "if \(prefix).tracksOperands { \(prefix).observe(\"\(key)\", (\(lhs)), (\(rhs))) }; "
                 } else { observe = "" }
-                let start = "({ () -> Swift.Bool in switch \(prefix).pick(\"\(key)\", \(first), \(counter)) { "
-                let end = "default: \(observe)return \(prefix).record(\"\(key)\", (\(original))) } }())"
+                let start = "({ () -> Swift.\(type) in switch \(prefix).pick(\"\(key)\", \(first), \(counter)) { "
+                let end = "default: \(observe)return \(prefix).\(record)(\"\(key)\", (\(original))) } }())"
                 output += map.bytes[cursor..<site.start]
                 output += (start + cases + end).utf8
                 cursor = site.end
@@ -127,6 +129,11 @@ enum Instrumentation {
                 if active == 0 { state.emit("r-" + site, in: directory) }
                 state.emit("v-" + site + (value ? "-1" : "-0"), in: directory)
             }
+            return value
+        }
+
+        static func recordInteger(_ site: Swift.String, _ value: Swift.Int) -> Swift.Int {
+            if active == 0, let directory { state.emit("r-" + site, in: directory) }
             return value
         }
 

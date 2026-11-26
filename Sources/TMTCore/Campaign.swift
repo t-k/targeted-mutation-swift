@@ -26,6 +26,7 @@ public struct Configuration: Sendable {
     public var jobs = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount))
     public var timeout: Double = 120
     public var buildTimeout: Double = 600
+    public var buildCache: URL?
     public var baselineIDs: Set<String> = []
     public var checkpoint: URL?
     public var resume = false
@@ -122,6 +123,8 @@ public enum Campaign {
 
     private static func evaluate(_ config: Configuration, workspace: Workspace, started: ContinuousClock.Instant,
                                  telemetry: Telemetry) throws -> Report {
+        if config.buildCache != nil, config.xcode != nil { throw TMTError("--build-cache requires SwiftPM analysis") }
+        let cacheLocation = try config.buildCache.map { try BaselineBuildCache.location($0, outside: workspace.original) }
         let project = workspace.projectPath.isEmpty ? workspace.seed : workspace.seed.appendingPathComponent(workspace.projectPath)
         telemetry.phase("Discovering mutations")
         let selection = try telemetry.measure("discovery") { try plan(config, checkout: project) }
@@ -148,6 +151,18 @@ public enum Campaign {
         for item in selection.candidates {
             if let finding = byID[item.id] { telemetry.complete(applyBaseline(finding, config: config)) }
         }
+        let sharesBinary = config.xcode == nil && !config.sourceOnly
+        var owners: [ReplayEdit: String] = [:]
+        var aliases: [(candidate: Candidate, owner: String)] = []
+        pending = pending.filter { candidate in
+            let key = ReplayEdit(candidate, usesSchema: sharesBinary, observesIntegers: config.assumeStandardIntegerOperators)
+            if let owner = owners[key] {
+                aliases.append((candidate, owner))
+                return false
+            }
+            owners[key] = candidate.id
+            return true
+        }
         var sourceReasons: [String: String] = [:]
         for item in pending {
             sourceReasons[item.id] = config.xcode != nil ? "xcode-source-build" :
@@ -158,20 +173,81 @@ public enum Campaign {
                               testTimeout: config.timeout, buildJobs: max(1, min(config.jobs, 8)), swiftBuildSystem: config.swiftBuildSystem)
         var normalInventory: [String] = []
         var reusableLane: Lane?
+        var cache: BaselineBuildCache?
+        defer { withExtendedLifetime(cache) {} }
         if !pending.isEmpty {
-            let control = try workspace.makeLane("baseline")
+            var cachedLane: Lane?
+            var cacheKey: String?
+            if let cacheLocation {
+                do {
+                    cache = try BaselineBuildCache(location: cacheLocation, workspace: workspace)
+                    if let cache {
+                        let prepared = try telemetry.measure("baseline-cache-prepare") {
+                            let key = try BaselineBuildCache.key(workspace: workspace, config: config)
+                            cacheKey = key
+                            return try cache.prepare(workspace, key: key)
+                        }
+                        cachedLane = prepared.lane
+                        stats.buildCache = prepared.hit ? "hit" : "miss"
+                    } else { stats.buildCache = "busy" }
+                } catch {
+                    cache = nil
+                    stats.buildCache = "unavailable"
+                    telemetry.phase("Build cache unavailable: \(error)")
+                }
+            }
+            let control = try cachedLane ?? workspace.makeLane("baseline")
             reusableLane = control
-            if config.xcode == nil {
+            var staged = false
+            func buildBaseline() throws -> CommandResult {
                 telemetry.phase("Building baseline")
-                let build = try telemetry.measure("baseline-build") { try backend.build(control) }
                 stats.builds += 1
+                return try telemetry.measure("baseline-build") { try backend.build(control) }
+            }
+            func useColdArtifacts() throws {
+                cache?.discardImage()
+                let manager = FileManager.default
+                if manager.fileExists(atPath: control.build.path) { try manager.removeItem(at: control.build) }
+                stats.buildCache = "miss"
+            }
+            func stageBaseline() {
+                guard let cache, let cacheKey, stats.buildCache == "miss" else { return }
+                do {
+                    try telemetry.measure("baseline-cache-save") { try cache.stage(control, key: cacheKey) }
+                    staged = true
+                } catch { telemetry.phase("Could not stage baseline build artifacts: \(error)") }
+            }
+            func testBaseline() throws -> TestResult {
+                telemetry.phase(config.xcode == nil ? "Running baseline tests" : "Building and testing Xcode baseline")
+                return try telemetry.measure(config.xcode == nil ? "baseline-test" : "baseline-xcode") {
+                    try backend.test(control)
+                }
+            }
+            if config.xcode == nil {
+                var build = try buildBaseline()
+                if !build.success, !build.timedOut, !Interruptions.requested, stats.buildCache == "hit" {
+                    try useColdArtifacts()
+                    build = try buildBaseline()
+                }
                 guard build.success else { throw TMTError("Baseline build failed: \(build.brief)") }
+                stageBaseline()
             } else { stats.builds += 1 }
-            telemetry.phase(config.xcode == nil ? "Running baseline tests" : "Building and testing Xcode baseline")
-            let suite = try telemetry.measure(config.xcode == nil ? "baseline-test" : "baseline-xcode") {
-                try backend.test(control)
+            var suite = try testBaseline()
+            if suite.state != .passed, stats.buildCache == "hit" {
+                cache?.discardImage()
+                if suite.state == .unconfirmed, !Interruptions.requested {
+                    try useColdArtifacts()
+                    let build = try buildBaseline()
+                    guard build.success else { throw TMTError("Baseline build failed: \(build.brief)") }
+                    stageBaseline()
+                    suite = try testBaseline()
+                }
             }
             guard suite.state == .passed else { throw TMTError("Baseline tests did not pass or no tests executed: \(suite.detail)") }
+            if staged {
+                do { try cache?.publish() }
+                catch { telemetry.phase("Could not publish baseline build artifacts: \(error)") }
+            }
             normalInventory = suite.inventory
             if config.xcode != nil {
                 let compiled = backend.compiledXcodeFiles(control)
@@ -329,6 +405,16 @@ public enum Campaign {
             stats.sourceRoutes = routes.isEmpty ? nil : routes
             for finding in output.findings { byID[finding.candidate.id] = finding }
         }
+        var reusedEdits = 0
+        for (candidate, owner) in aliases {
+            guard let result = byID[owner] else { continue }
+            let replay = Finding(candidate, result.status, result.evidence, result.detail, failedTests: result.failedTests,
+                                 routeReason: result.routeReason, reusedFrom: owner)
+            byID[candidate.id] = replay
+            if !Interruptions.requested { try journal?.record(replay) }
+            reusedEdits += 1
+        }
+        if reusedEdits > 0 { stats.reusedEdits = reusedEdits }
         let findings = selection.candidates.map { item in
             let finding = applyBaseline(byID[item.id] ?? Finding(item, .error, "campaign", "Candidate was not evaluated"), config: config)
             telemetry.complete(finding)
@@ -350,7 +436,8 @@ public enum Campaign {
 
     private static func applyBaseline(_ finding: Finding, config: Configuration) -> Finding {
         guard config.baselineIDs.contains(finding.candidate.id), finding.status.gap else { return finding }
-        return Finding(finding.candidate, .suppressed, "baseline", finding.status.rawValue, routeReason: finding.routeReason)
+        return Finding(finding.candidate, .suppressed, "baseline", finding.status.rawValue,
+                       routeReason: finding.routeReason, reusedFrom: finding.reusedFrom)
     }
 
     private static func reconcile(_ source: Finding, shared: Finding?) -> Finding {
@@ -396,6 +483,24 @@ public enum Campaign {
         do { try source.text.write(to: file, atomically: true, encoding: .utf8) }
         catch { return Finding(item, .error, "restore-failed", String(describing: error)) }
         return result
+    }
+}
+
+private struct ReplayEdit: Hashable {
+    let file: String
+    let range: Range<Int>
+    let before: Data
+    let after: Data
+    let site: SchemaSite?
+    let distinguishingBucket: String?
+
+    init(_ candidate: Candidate, usesSchema: Bool, observesIntegers: Bool) {
+        file = candidate.file
+        range = candidate.start..<candidate.end
+        before = Data(candidate.before.utf8)
+        after = Data(candidate.after.utf8)
+        site = usesSchema ? candidate.schema : nil
+        distinguishingBucket = usesSchema && observesIntegers ? Observation.distinguishingBucket(for: candidate) : nil
     }
 }
 

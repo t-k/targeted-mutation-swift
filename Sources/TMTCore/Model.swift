@@ -88,6 +88,7 @@ struct SchemaSite: Codable, Hashable, Sendable {
     let comparisonOperator: String
     let integerParameter: String?
     let threshold: String?
+    var integerResult: Bool? = nil
 }
 
 func replacing(in source: String, range: Range<Int>, expected: String, with replacement: String) throws -> String {
@@ -140,15 +141,17 @@ public struct Finding: Codable, Sendable {
     public let detail: String?
     public let failedTests: [String]
     public let routeReason: String?
+    public let reusedFrom: String?
 
     init(_ candidate: Candidate, _ status: Verdict, _ evidence: String,
-         _ detail: String? = nil, failedTests: [String] = [], routeReason: String? = nil) {
+         _ detail: String? = nil, failedTests: [String] = [], routeReason: String? = nil, reusedFrom: String? = nil) {
         self.candidate = candidate
         self.status = status
         self.evidence = evidence
         self.detail = detail
         self.failedTests = failedTests
         self.routeReason = routeReason
+        self.reusedFrom = reusedFrom
     }
 }
 
@@ -160,6 +163,8 @@ public struct RunStats: Codable, Sendable {
     public internal(set) var resumed = 0
     public internal(set) var timing: [String: PhaseTiming]?
     public internal(set) var sourceRoutes: [String: Int]?
+    public internal(set) var reusedEdits: Int?
+    public internal(set) var buildCache: String?
 }
 
 public struct Report: Codable, Sendable {

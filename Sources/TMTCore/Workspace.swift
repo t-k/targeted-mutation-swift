@@ -49,9 +49,14 @@ struct Workspace {
     func cleanup() throws { try FileManager.default.removeItem(at: root) }
 
     func makeLane(_ name: String) throws -> Lane {
-        let subdir = root.appendingPathComponent(name, isDirectory: true)
-        let checkout = subdir.appendingPathComponent(original.lastPathComponent, isDirectory: true)
+        try makeLane(at: root.appendingPathComponent(name, isDirectory: true))
+    }
+
+    func makeLane(at subdir: URL) throws -> Lane {
         try FileManager.default.createDirectory(at: subdir, withIntermediateDirectories: false)
+        let sourceRoot = subdir.appendingPathComponent("source", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceRoot, withIntermediateDirectories: false)
+        let checkout = sourceRoot.appendingPathComponent(original.lastPathComponent, isDirectory: true)
         try Self.copy(from: seed, to: checkout, snapshotRoot: seed)
         let project = projectPath.isEmpty ? checkout : checkout.appendingPathComponent(projectPath, isDirectory: true)
         return Lane(root: subdir, checkout: checkout, project: project, build: subdir.appendingPathComponent("build"))

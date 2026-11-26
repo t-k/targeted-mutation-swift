@@ -26,6 +26,8 @@ public enum Reporting {
             let counts = report.counts.keys.sorted().map { "\($0)=\(report.counts[$0, default: 0])" }.joined(separator: " ")
             lines.append("\(report.candidates) candidates in \(String(format: "%.3f", report.elapsedSeconds))s  \(counts)")
             lines.append("Builds \(report.stats.builds), binary replays \(report.stats.mutationReplays), source runs \(report.stats.sourceRuns), resumed \(report.stats.resumed)")
+            if let reused = report.stats.reusedEdits { lines.append("Identical edits reused \(reused)") }
+            if let cache = report.stats.buildCache { lines.append("Baseline build cache \(cache)") }
             if let timing = report.stats.timing, !timing.isEmpty {
                 let phases = timing.sorted(by: { $0.key < $1.key }).map {
                     "\($0.key) \(String(format: "%.3f", $0.value.seconds))s (\($0.value.invocations))"

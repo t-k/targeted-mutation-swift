@@ -151,6 +151,7 @@ private final class Catalogue: SyntaxVisitor {
 
     override func visit(_ node: SequenceExprSyntax) -> SyntaxVisitorContinueKind {
         let elements = Array(node.elements)
+        let scalar = full ? scalarSchema(for: node, elements: elements) : nil
         for slot in elements.indices where slot > 0 && slot + 1 < elements.count {
             guard let op = elements[slot].as(BinaryOperatorExprSyntax.self) else { continue }
             let left = elements[slot - 1]
@@ -198,13 +199,15 @@ private final class Catalogue: SyntaxVisitor {
                     (elements.count == 3 || elements[3].is(UnresolvedTernaryExprSyntax.self))
                 let hint = family == "logical-operator" ? TestGuidance.logical(symbol,
                     left: recognizableOperands ? left : nil, right: recognizableOperands ? right : nil) : nil
-                append(op.operator, rule: family, after: other, suggestion: hint)
+                let dividesByZero = ["/", "%"].contains(other) && integer(right) == 0
+                append(op.operator, rule: family, after: other, schema: dividesByZero ? nil : scalar, suggestion: hint)
             }
             if elements.count == 3 {
                 if symbol == "&&" || symbol == "||" || symbol == "??" {
-                    append(node, rule: symbol == "??" ? "nil-coalescing" : "logical-operand", after: "(\(left.trimmedDescription))")
+                    append(node, rule: symbol == "??" ? "nil-coalescing" : "logical-operand", after: "(\(left.trimmedDescription))",
+                           schema: scalar)
                     append(node, rule: symbol == "??" ? "nil-coalescing-fallback" : "logical-operand",
-                           after: "(\(right.trimmedDescription))",
+                           after: "(\(right.trimmedDescription))", schema: scalar,
                            suggestion: symbol == "??" ? TestGuidance.nilFallback(left: left, right: right) : nil)
                 }
             }
@@ -268,6 +271,41 @@ private final class Catalogue: SyntaxVisitor {
                   item.id == sequence.id || item.as(ReturnStmtSyntax.self)?.expression?.id == sequence.id else { return nil }
         }
         return schema(for: sequence, left: left, right: right, symbol: symbol)
+    }
+
+    private func scalarSchema(for node: SequenceExprSyntax, elements: [ExprSyntax]) -> SchemaSite? {
+        guard elements.count == 3, let symbol = elements[1].as(BinaryOperatorExprSyntax.self)?.operator.text else { return nil }
+        let logical = symbol == "&&" || symbol == "||"
+        guard logical || Self.scalarIntegerOperators.contains(symbol), let function = enclosingFunction(node),
+              function.parent?.parent?.parent?.is(SourceFileSyntax.self) == true,
+              function.attributes.isEmpty, function.genericParameterClause == nil, function.signature.effectSpecifiers == nil,
+              let body = function.body, body.statements.count == 1, let item = body.statements.first?.item,
+              item.id == node.id || item.as(ReturnStmtSyntax.self)?.expression?.id == node.id,
+              let result = function.signature.returnClause?.type.trimmedDescription else { return nil }
+        let type = result.hasPrefix("Swift.") ? String(result.dropFirst("Swift.".count)) : result
+        guard type == (logical ? "Bool" : "Int") else { return nil }
+        let parameters = function.signature.parameterClause.parameters
+        func isParameter(_ operand: ExprSyntax) -> Bool {
+            guard let name = operand.as(DeclReferenceExprSyntax.self)?.baseName.text else { return false }
+            return parameters.contains {
+                let spelling = $0.type.trimmedDescription
+                return ($0.secondName ?? $0.firstName).text == name && (spelling == type || spelling == "Swift.\(type)")
+            }
+        }
+        let right = elements[2]
+        guard isParameter(elements[0]),
+              isParameter(right) || (logical ? right.is(BooleanLiteralExprSyntax.self) : integer(right) != nil) else { return nil }
+        let position = range(node)
+        return SchemaSite(start: position.lowerBound, end: position.upperBound, comparisonOperator: symbol,
+                          integerParameter: nil, threshold: nil, integerResult: logical ? nil : true)
+    }
+
+    private static let scalarIntegerOperators: Set<String> = ["+", "-", "*", "/", "%", "&+", "&-", "&*", "&", "|", "^", "<<", ">>"]
+
+    private func returnSchema(for expression: ExprSyntax) -> SchemaSite? {
+        if let comparison = comparisonSchema(for: expression, soleReturn: true) { return comparison }
+        guard let node = expression.as(SequenceExprSyntax.self) else { return nil }
+        return scalarSchema(for: node, elements: Array(node.elements))
     }
 
     private func safeOperand(_ node: ExprSyntax) -> Bool {
@@ -389,7 +427,7 @@ private final class Catalogue: SyntaxVisitor {
         if full {
             let edits = ParityEdits.statement(node, continuationSites: &continuationSites)
             let site = edits.contains { $0.rule == "return-value" } ? node.item.as(ExprSyntax.self).flatMap {
-                comparisonSchema(for: $0, soleReturn: true)
+                returnSchema(for: $0)
             } : nil
             queue(edits, in: node, returnSchema: site)
         }
@@ -441,7 +479,7 @@ private final class Catalogue: SyntaxVisitor {
             return .visitChildren
         }
         let replacements = ParityEdits.returnValues(type, expression: expression)
-        let site = replacements == ["true", "false"] ? comparisonSchema(for: expression, soleReturn: true) : nil
+        let site = replacements.isEmpty ? nil : returnSchema(for: expression)
         for replacement in replacements { append(expression, rule: "return-value", after: replacement, schema: site) }
         return .visitChildren
     }

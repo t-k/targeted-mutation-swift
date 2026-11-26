@@ -99,3 +99,26 @@ import Testing
     #expect(condition.schema != nil)
     #expect(candidates.filter { $0.rule == "condition-constant" || $0.line >= 5 }.allSatisfy { $0.schema == nil })
 }
+
+@Test func fullScalarSchemataRequireCompleteTypedReturns() throws {
+    let source = """
+    func add(_ a: Int, _ b: Swift.Int) -> Swift.Int { a + b }
+    func allowed(_ a: Bool, _ b: Swift.Bool) -> Swift.Bool { return a && b }
+    func divide(_ a: Int) -> Int { a - 0 }
+    func opaque(_ a: Int) -> OtherInt { a + 2 }
+    func effects(_ a: Int) -> Int { a + fetch() }
+    func labelled(_ a: Int) -> Int { let x = a; return x + 2 }
+    struct Inside { func add(_ a: Int) -> Int { a + 2 } }
+    """
+    let candidates = try Scanner.scan(file: "Rules.swift", source: source, full: true)
+    let arithmetic = candidates.filter { $0.line == 1 && ($0.rule == "arithmetic-operator" || $0.rule == "return-value") }
+    #expect(arithmetic.count == 5)
+    #expect(arithmetic.allSatisfy { $0.schema != nil })
+    let bool = candidates.filter { $0.line == 2 && ["logical-operator", "logical-operand", "return-value"].contains($0.rule) }
+    #expect(bool.count == 5)
+    #expect(bool.allSatisfy { $0.schema != nil })
+    let division = try #require(candidates.first { $0.line == 3 && $0.rule == "arithmetic-operator" && $0.after == "/" })
+    #expect(division.schema == nil)
+    #expect(candidates.filter { $0.line >= 4 }.allSatisfy { $0.schema == nil })
+    #expect(try Scanner.scan(file: "Rules.swift", source: source, full: false).isEmpty)
+}
