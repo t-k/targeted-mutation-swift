@@ -8,6 +8,7 @@ public enum Scanner {
         guard !tree.hasError else { throw TMTError("SwiftSyntax could not parse \(file)") }
         let visitor = Catalogue(tree: tree, file: file, source: source, full: full)
         visitor.walk(tree)
+        visitor.appendSupplementalEdits()
         return visitor.candidates.sorted {
             ($0.start, $0.end, $0.rule, $0.after) < ($1.start, $1.end, $1.rule, $1.after)
         }
@@ -40,6 +41,7 @@ private final class Catalogue: SyntaxVisitor {
     private let full: Bool
     private let directives: [Int: (reason: String, standalone: Bool)]
     private var occurrences: [String: Int] = [:]
+    private var supplemental: [(ParityEdit, Syntax)] = []
     private(set) var candidates: [Candidate] = []
 
     init(tree: SourceFileSyntax, file: String, source: String, full: Bool) {
@@ -100,6 +102,25 @@ private final class Catalogue: SyntaxVisitor {
             endLine: end.line, endUTF16Column: end.utf16, rule: rule, before: before, after: after,
             suggestion: suggestion, suppression: suppression, start: edit.lowerBound, end: edit.upperBound,
             schema: schema))
+    }
+
+    private func queue(_ edits: [ParityEdit], in context: some SyntaxProtocol) {
+        for edit in edits { supplemental.append((edit, Syntax(context))) }
+    }
+
+    func appendSupplementalEdits() {
+        guard !supplemental.isEmpty else { return }
+        var seen = Set(candidates.map { EditIdentity(bytes: $0.start..<$0.end, replacement: $0.after) })
+        for (edit, context) in supplemental {
+            let identity = EditIdentity(bytes: edit.bytes, replacement: edit.replacement)
+            guard seen.insert(identity).inserted else { continue }
+            add(edit.bytes, rule: edit.rule, after: edit.replacement, context: context)
+        }
+    }
+
+    private struct EditIdentity: Hashable {
+        let bytes: Range<Int>
+        let replacement: String
     }
 
     private func lexicalScope(_ context: Syntax) -> String {
@@ -180,6 +201,7 @@ private final class Catalogue: SyntaxVisitor {
                 }
             }
         }
+        if full { queue(ParityEdits.sequence(node, elements: elements), in: node) }
         return .visitChildren
     }
 
@@ -329,8 +351,19 @@ private final class Catalogue: SyntaxVisitor {
         return .visitChildren
     }
 
+    override func visit(_ node: CodeBlockItemSyntax) -> SyntaxVisitorContinueKind {
+        if full { queue(ParityEdits.statement(node), in: node) }
+        return .visitChildren
+    }
+
+    override func visit(_ node: PatternBindingSyntax) -> SyntaxVisitorContinueKind {
+        if full { queue(ParityEdits.binding(node), in: node) }
+        return .visitChildren
+    }
+
     override func visit(_ node: MemberAccessExprSyntax) -> SyntaxVisitorContinueKind {
         if full {
+            queue(ParityEdits.member(node), in: node)
             let name = node.declName.baseName
             for other in Self.methodAlternatives[name.text, default: []] { append(name, rule: "method-alternative", after: other) }
         }
@@ -338,9 +371,7 @@ private final class Catalogue: SyntaxVisitor {
     }
 
     override func visit(_ node: FunctionCallExprSyntax) -> SyntaxVisitorContinueKind {
-        if full, node.parent?.is(CodeBlockItemSyntax.self) == true, node.parent?.as(CodeBlockItemSyntax.self)?.semicolon == nil {
-            append(node, rule: "remove-call", after: "()")
-        }
+        if full { queue(ParityEdits.call(node), in: node) }
         return .visitChildren
     }
 
@@ -364,19 +395,10 @@ private final class Catalogue: SyntaxVisitor {
     }
 
     override func visit(_ node: ReturnStmtSyntax) -> SyntaxVisitorContinueKind {
-        guard full, let function = enclosingFunction(node), let expression = node.expression,
-              let type = function.signature.returnClause?.type else { return .visitChildren }
-        let label = type.trimmedDescription.replacingOccurrences(of: "Swift.", with: "")
-        let replacements: [String]
-        switch label {
-        case "Bool": replacements = ["true", "false"]
-        case "String": replacements = ["\"\""]
-        case "Int", "Int8", "Int16", "Int32", "Int64", "Double", "Float": replacements = ["0", "1", "-1"]
-        case "UInt", "UInt8", "UInt16", "UInt32", "UInt64": replacements = ["0", "1"]
-        default: replacements = type.is(OptionalTypeSyntax.self) ? ["nil"] : type.is(ArrayTypeSyntax.self) ? ["[]"] :
-            type.is(DictionaryTypeSyntax.self) ? ["[:]"] : []
+        guard full, let expression = node.expression, let type = ParityEdits.returnType(at: Syntax(node)) else {
+            return .visitChildren
         }
-        for replacement in replacements { append(expression, rule: "return-value", after: replacement) }
+        for replacement in ParityEdits.neutralValues(type) { append(expression, rule: "return-value", after: replacement) }
         return .visitChildren
     }
 

@@ -5,7 +5,8 @@ import PackageDescription
 let host = ProcessInfo.processInfo.environment["TMT_SWIFT_HOST_LIB"]
 let syntax: [Target.Dependency] = host == nil ? [
     .product(name: "SwiftSyntax", package: "swift-syntax"),
-    .product(name: "SwiftParser", package: "swift-syntax")
+    .product(name: "SwiftParser", package: "swift-syntax"),
+    .product(name: "SwiftOperators", package: "swift-syntax")
 ] : []
 let swiftFlags: [SwiftSetting]? = host.map { [.unsafeFlags(["-I", $0])] }
 let linkFlags: [LinkerSetting]? = host.map {
