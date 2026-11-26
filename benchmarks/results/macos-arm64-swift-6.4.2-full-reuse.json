@@ -1,0 +1,311 @@
+{
+  "platform": "macOS-27.2.1-arm64-arm-64bit",
+  "swift": "Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)\nTarget: arm64-apple-macosx27.2.0",
+  "beforeRevision": "bb075b1",
+  "implementationRevision": "39be7ff",
+  "tmtBuild": "Release with Xcode host SwiftSyntax",
+  "samplesPerScenario": 1,
+  "fixture": "benchmarks/performance.py",
+  "scope": "Identical selected arithmetic, Boolean, and duplicate edits; one worker; same named failures",
+  "workers": 1,
+  "matchedEdits": 12,
+  "matchingVerdicts": {
+    "killed": 12
+  },
+  "scenarios": {
+    "before": {
+      "seconds": 29.133881208,
+      "stats": {
+        "builds": 13,
+        "directReplays": 0,
+        "mutationReplays": 0,
+        "resumed": 0,
+        "sourceRoutes": {
+          "no-shared-schema": 12
+        },
+        "sourceRuns": 12,
+        "timing": {
+          "baseline-build": {
+            "invocations": 1,
+            "seconds": 8.068247291
+          },
+          "baseline-test": {
+            "invocations": 1,
+            "seconds": 0.785506125
+          },
+          "discovery": {
+            "invocations": 1,
+            "seconds": 0.373735334
+          },
+          "snapshot": {
+            "invocations": 1,
+            "seconds": 0.002350625
+          },
+          "source-build": {
+            "invocations": 12,
+            "seconds": 11.993419958
+          },
+          "source-test": {
+            "invocations": 12,
+            "seconds": 7.724258166
+          }
+        }
+      }
+    },
+    "after": {
+      "seconds": 16.176486917000002,
+      "stats": {
+        "builds": 3,
+        "directReplays": 10,
+        "mutationReplays": 10,
+        "resumed": 0,
+        "reusedEdits": 1,
+        "sourceRoutes": {
+          "no-shared-schema": 1
+        },
+        "sourceRuns": 1,
+        "timing": {
+          "baseline-build": {
+            "invocations": 1,
+            "seconds": 8.761223875
+          },
+          "baseline-test": {
+            "invocations": 1,
+            "seconds": 0.76410375
+          },
+          "direct-validation": {
+            "invocations": 1,
+            "seconds": 0.079937333
+          },
+          "discovery": {
+            "invocations": 1,
+            "seconds": 0.398231625
+          },
+          "shared-build": {
+            "invocations": 1,
+            "seconds": 1.620025125
+          },
+          "shared-control-test": {
+            "invocations": 1,
+            "seconds": 0.794464375
+          },
+          "shared-prepare": {
+            "invocations": 1,
+            "seconds": 0.000411375
+          },
+          "shared-replay": {
+            "invocations": 10,
+            "seconds": 1.289707249
+          },
+          "snapshot": {
+            "invocations": 1,
+            "seconds": 0.004793916
+          },
+          "source-build": {
+            "invocations": 1,
+            "seconds": 1.379452833
+          },
+          "source-test": {
+            "invocations": 1,
+            "seconds": 0.662544541
+          }
+        }
+      }
+    },
+    "cache-cold": {
+      "seconds": 15.696302833000004,
+      "stats": {
+        "buildCache": "miss",
+        "builds": 3,
+        "directReplays": 10,
+        "mutationReplays": 10,
+        "resumed": 0,
+        "reusedEdits": 1,
+        "sourceRoutes": {
+          "no-shared-schema": 1
+        },
+        "sourceRuns": 1,
+        "timing": {
+          "baseline-build": {
+            "invocations": 1,
+            "seconds": 8.34807375
+          },
+          "baseline-cache-prepare": {
+            "invocations": 1,
+            "seconds": 0.117593583
+          },
+          "baseline-cache-save": {
+            "invocations": 1,
+            "seconds": 0.02754525
+          },
+          "baseline-test": {
+            "invocations": 1,
+            "seconds": 0.759071584
+          },
+          "direct-validation": {
+            "invocations": 1,
+            "seconds": 0.069728333
+          },
+          "discovery": {
+            "invocations": 1,
+            "seconds": 0.422301125
+          },
+          "shared-build": {
+            "invocations": 1,
+            "seconds": 1.601602083
+          },
+          "shared-control-test": {
+            "invocations": 1,
+            "seconds": 0.775129833
+          },
+          "shared-prepare": {
+            "invocations": 1,
+            "seconds": 0.000341292
+          },
+          "shared-replay": {
+            "invocations": 10,
+            "seconds": 1.2828438340000001
+          },
+          "snapshot": {
+            "invocations": 1,
+            "seconds": 0.0024475
+          },
+          "source-build": {
+            "invocations": 1,
+            "seconds": 1.443108417
+          },
+          "source-test": {
+            "invocations": 1,
+            "seconds": 0.643398708
+          }
+        }
+      }
+    },
+    "cache-warm": {
+      "seconds": 7.737037500000007,
+      "stats": {
+        "buildCache": "hit",
+        "builds": 3,
+        "directReplays": 10,
+        "mutationReplays": 10,
+        "resumed": 0,
+        "reusedEdits": 1,
+        "sourceRoutes": {
+          "no-shared-schema": 1
+        },
+        "sourceRuns": 1,
+        "timing": {
+          "baseline-build": {
+            "invocations": 1,
+            "seconds": 0.724097666
+          },
+          "baseline-cache-prepare": {
+            "invocations": 1,
+            "seconds": 0.123797958
+          },
+          "baseline-test": {
+            "invocations": 1,
+            "seconds": 0.606848708
+          },
+          "direct-validation": {
+            "invocations": 1,
+            "seconds": 0.071695291
+          },
+          "discovery": {
+            "invocations": 1,
+            "seconds": 0.380257542
+          },
+          "shared-build": {
+            "invocations": 1,
+            "seconds": 1.712306042
+          },
+          "shared-control-test": {
+            "invocations": 1,
+            "seconds": 0.78009375
+          },
+          "shared-prepare": {
+            "invocations": 1,
+            "seconds": 0.000366833
+          },
+          "shared-replay": {
+            "invocations": 10,
+            "seconds": 1.255458583
+          },
+          "snapshot": {
+            "invocations": 1,
+            "seconds": 0.002662125
+          },
+          "source-build": {
+            "invocations": 1,
+            "seconds": 1.266121708
+          },
+          "source-test": {
+            "invocations": 1,
+            "seconds": 0.628210417
+          }
+        }
+      }
+    },
+    "audit": {
+      "seconds": 31.469791041999997,
+      "stats": {
+        "builds": 13,
+        "directReplays": 10,
+        "mutationReplays": 10,
+        "resumed": 0,
+        "reusedEdits": 1,
+        "sourceRoutes": {
+          "no-shared-schema": 1,
+          "source-audit": 10
+        },
+        "sourceRuns": 11,
+        "timing": {
+          "baseline-build": {
+            "invocations": 1,
+            "seconds": 8.103788959
+          },
+          "baseline-test": {
+            "invocations": 1,
+            "seconds": 0.77061375
+          },
+          "direct-validation": {
+            "invocations": 1,
+            "seconds": 0.068562625
+          },
+          "discovery": {
+            "invocations": 1,
+            "seconds": 0.389058917
+          },
+          "shared-build": {
+            "invocations": 1,
+            "seconds": 1.557772167
+          },
+          "shared-control-test": {
+            "invocations": 1,
+            "seconds": 0.951067041
+          },
+          "shared-prepare": {
+            "invocations": 1,
+            "seconds": 0.000378375
+          },
+          "shared-replay": {
+            "invocations": 10,
+            "seconds": 1.259001749
+          },
+          "snapshot": {
+            "invocations": 1,
+            "seconds": 0.002263458
+          },
+          "source-build": {
+            "invocations": 11,
+            "seconds": 11.285952085000002
+          },
+          "source-test": {
+            "invocations": 11,
+            "seconds": 6.895423998999999
+          }
+        }
+      }
+    }
+  }
+}

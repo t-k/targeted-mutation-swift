@@ -8,6 +8,7 @@ Build with a Swift 6 toolchain. The package resolves a pinned SwiftSyntax depend
 
 ```sh
 swift build -c release
+mkdir -p ~/.local/bin
 install -m 755 "$(swift build -c release --show-bin-path)/targeted-mutation-swift" ~/.local/bin/
 targeted-mutation-swift --version
 ```
@@ -21,6 +22,8 @@ targeted-mutation-swift analyze . --full --audit
 targeted-mutation-swift list . --full --include 'Sources/**/Pricing.swift'
 targeted-mutation-swift analyze . --candidate CANDIDATE_ID --full
 ```
+
+See the [migration guide](docs/migration.md) for matching an existing tool's test scope, comparing exact edits, and migrating CI gates.
 
 ### Focus and rerun
 
@@ -101,7 +104,9 @@ JSON and JSONL use schema version 1. SARIF uses UTF-16 source columns and partia
 
 ## How replay works
 
-The tool snapshots the workspace and runs the original suite. It then compiles eligible complete comparison expressions into the same test bundle. In full mode these sites can also replay replacements of right-hand integer literals, negations of complete conditions, and Boolean return replacements in single-expression functions. Every replay gets a distinct selector and can report that the requested alternative ran. Direct bundle execution is selected after reproducing the SwiftPM control inventory. Rejected instruments, missing activation, and unsupported expression contexts use a private source build. `--audit` checks the shared results against exact source mutants. Xcode uses source builds.
+The tool snapshots the workspace and runs the original suite. It then compiles eligible complete comparison expressions into the same test bundle. Full mode can also replay selected arithmetic and logical edits in single-return functions with explicit `Int` or `Bool` types. The runtime records which alternative ran. An identical byte edit with the same replay and observation conditions can share one execution across rule IDs. JSON keeps every candidate and identifies the owner of a reused result with `reusedFrom`. Baseline suppressions apply to each ID. Direct bundle execution is selected after reproducing the SwiftPM control inventory. Rejected instruments, missing activation, and unsupported expression contexts use a private source build. `--audit` checks the shared results against exact source mutants. Xcode uses source builds.
+
+For repeated SwiftPM runs, pass `--build-cache "$HOME/.cache/targeted-mutation-swift"`. Use a local, trusted location outside the workspace. The cache keeps one original build image per project and workspace pair. SwiftPM builds and runs the baseline tests on each invocation. A busy slot uses a fresh private workspace. A failed cached build or unconfirmed cached test launch can retry from clean artifacts. Scratch artifacts from mutation runs are discarded. Keep changing build inputs within `--workspace-root` for reliable reuse. The text and JSON reports show the cache outcome.
 
 `--deterministic` declares that the selected tests and their reachability are repeatable, and that every relevant subprocess receives the trace environment and shares the trace directory. Pair it with `--assume-standard-integer-operators` to prune proven integer boundary and threshold survivors. This assumes the comparison resolves to the standard Swift integer operation. The [Lean boundary model](formal/Boundary.lean) proves the distinguishing buckets under that assumption. The [coalescing model](formal/Coalescing.lean) proves the value semantics of the right-associated fallback edits for pure option values. Use `--audit` to compare against source execution on a new project.
 
@@ -115,8 +120,9 @@ python3 benchmarks/smoke.py "$(swift build --show-bin-path)/targeted-mutation-sw
 lean formal/Boundary.lean
 tla2tools -config formal/Campaign.cfg formal/Campaign.tla
 tla2tools -config formal/Progress.cfg formal/Progress.tla
+tla2tools -config formal/Performance.cfg formal/Performance.tla
 ```
 
-The [benchmark harness](benchmarks/compare.py) measures matching edits, validates the candidate identity and kill/survive verdicts, and records replay and build counts. The comparison includes MutantKit's optimized execution profile. The Swift compiler, SDK, project fixtures, and supported schemata determine the measured speed.
+The [peer benchmark](benchmarks/compare.py) compares matching edits with MutantKit's optimized execution profile. The [performance benchmark](benchmarks/performance.py) compares two TMT builds against identical arithmetic, Boolean, and duplicate edits. It checks candidate IDs, named failures, and the original source bytes before recording build and replay timings. The Swift compiler, SDK, project fixtures, and supported schemata determine the measured speed.
 
 Apache-2.0. See [LICENSE](LICENSE).
