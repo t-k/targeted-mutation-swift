@@ -60,12 +60,25 @@ struct TestResult: Sendable {
     static func parse(_ result: CommandResult) -> TestResult {
         var inventory: [String] = []
         var failures: [String] = []
-        var completedFramework = false
+        var swiftCount: Int?
+        var xctestCount: Int?
+        var xctestRootEnded = false
+        var swiftFailed = false
+        var xcFailed = false
         for line in result.output.split(whereSeparator: \.isNewline) {
-            if line.contains("Executed ") && line.contains(" test") && line.contains(" with ") && line.contains(" failure") {
-                completedFramework = true
+            let text = line.trimmingCharacters(in: .whitespaces)
+            if text.hasPrefix("Test Suite 'All tests' ") || text.hasPrefix("Test Suite 'Selected tests' ") {
+                xctestRootEnded = text.contains("' passed at ") || text.contains("' failed at ")
+                if xctestRootEnded { xcFailed = text.contains("' failed at ") }
             }
-            if line.contains(" Test run with ") { completedFramework = true }
+            if xctestRootEnded, text.hasPrefix("Executed "), let count = text.split(separator: " ").dropFirst().first {
+                xctestCount = Int(count)
+                xctestRootEnded = false
+            }
+            if text.hasPrefix("✔ Test run with ") || text.hasPrefix("✘ Test run with ") {
+                swiftCount = text.split(separator: " ").dropFirst(4).first.flatMap { Int($0) }
+                swiftFailed = text.hasPrefix("✘")
+            }
             if line.hasPrefix("Test Case '"), let closing = line.dropFirst(11).firstIndex(of: "'") {
                 let key = "xctest:" + line[line.index(line.startIndex, offsetBy: 11)..<closing]
                 let end = line[line.index(after: closing)...]
@@ -87,11 +100,18 @@ struct TestResult: Sendable {
                 }
             }
         }
+        let names = Dictionary(grouping: inventory) { $0.hasPrefix("xctest:") }
+        let xcNamed = names[true]?.count ?? 0
+        let swiftNamed = names[false]?.count ?? 0
+        let completed = (xctestCount != nil || swiftCount != nil) &&
+            xcNamed == (xctestCount ?? 0) && swiftNamed == (swiftCount ?? 0) &&
+            Set(inventory).count == inventory.count
         let state: TestState
         if result.timedOut { state = .timedOut }
-        else if !result.success, !failures.isEmpty, result.signal == 0 { state = .failed }
-        else if result.success, !inventory.isEmpty, inventory.contains(where: { !$0.hasSuffix(":skipped") }),
-                failures.isEmpty, completedFramework { state = .passed }
+        else if completed, !result.success, !failures.isEmpty, result.signal == 0,
+                failures.allSatisfy({ $0.hasPrefix("xctest:") ? xcFailed : swiftFailed }) { state = .failed }
+        else if completed, result.success, inventory.contains(where: { !$0.hasSuffix(":skipped") }),
+                failures.isEmpty, !xcFailed, !swiftFailed { state = .passed }
         else { state = .unconfirmed }
         return TestResult(state: state, inventory: inventory.sorted(), failedTests: failures.sorted(), detail: result.brief)
     }
@@ -130,11 +150,31 @@ struct Backend: Sendable {
     }
 
     func test(_ lane: Lane, environment: [String: String] = [:]) throws -> TestResult {
-        if let xcode { return try xcodeTest(xcode, lane: lane) }
-        var args = swiftArgs("test", lane: lane) + ["--skip-build"]
-        if let filter { args += ["--filter", filter] }
-        return TestResult.parse(try runner.run(swift, args, at: lane.project,
-            timeout: testTimeout, environment: environment))
+        try lane.withRestoredCheckout {
+            if let xcode { return try xcodeTest(xcode, lane: lane) }
+            var args = swiftArgs("test", lane: lane) + ["--skip-build"]
+            if let filter { args += ["--filter", filter] }
+            return TestResult.parse(try runner.run(swift, args, at: lane.project,
+                timeout: testTimeout, environment: environment))
+        }
+    }
+
+    func compiledXcodeFiles(_ lane: Lane) -> Set<String> {
+        let build = lane.build.appendingPathComponent("Build/Intermediates.noindex")
+        guard let entries = FileManager.default.enumerator(at: build, includingPropertiesForKeys: nil) else { return [] }
+        var paths: Set<String> = []
+        for case let file as URL in entries where file.pathExtension == "SwiftFileList" {
+            guard let contents = try? String(contentsOf: file, encoding: .utf8) else { continue }
+            for entry in contents.split(whereSeparator: \.isNewline) {
+                var filename = String(entry)
+                if filename.first == "\"", filename.last == "\"" { filename = String(filename.dropFirst().dropLast()) }
+                let decoded = filename.replacingOccurrences(of: "\\ ", with: " ")
+                if let relative = Workspace.relative(Workspace.canonical(URL(fileURLWithPath: decoded)), to: lane.project) {
+                    paths.insert(relative)
+                }
+            }
+        }
+        return paths
     }
 
     private func xcodeTest(_ config: XcodeConfiguration, lane: Lane) throws -> TestResult {

@@ -50,3 +50,22 @@ import Testing
     let item = try #require(items.first)
     #expect(throws: TMTError.self) { try item.applying(to: "func f(_ n: Int) -> Bool { n != 2 }") }
 }
+
+@Test func baselineIdentityCannotMoveToANewFunctionWithTheSameComparison() throws {
+    let original = """
+    func old(_ value: Int) -> Bool {
+        return value >= 18
+    }
+    """
+    let added = """
+    func new(_ value: Int) -> Bool {
+        return value >= 18
+    }
+
+    """
+    let before = try Scanner.scan(file: "A.swift", source: original, full: false).filter { $0.rule == "comparison-boundary" }
+    let after = try Scanner.scan(file: "A.swift", source: added + original, full: false).filter { $0.rule == "comparison-boundary" }
+    #expect(after.count == 2)
+    #expect(before.first?.id == after.last?.id)
+    #expect(before.first?.id != after.first?.id)
+}

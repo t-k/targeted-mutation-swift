@@ -56,6 +56,13 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
         posix_spawn_file_actions_destroy(&actions);
         return result;
     }
+    int log = open(output, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (log < 0) {
+        result.error = errno;
+        posix_spawnattr_destroy(&attrs);
+        posix_spawn_file_actions_destroy(&actions);
+        return result;
+    }
     sigset_t mask;
     sigemptyset(&mask);
     sigset_t defaults;
@@ -66,8 +73,7 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
 
     if (!(result.error = posix_spawn_file_actions_addchdir_np(&actions, directory)) &&
         !(result.error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)) &&
-        !(result.error = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, output,
-                                                         O_WRONLY | O_CREAT | O_EXCL, 0600)) &&
+        !(result.error = posix_spawn_file_actions_adddup2(&actions, log, STDOUT_FILENO)) &&
         !(result.error = posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO)) &&
         !(result.error = posix_spawnattr_setpgroup(&attrs, 0)) &&
         !(result.error = posix_spawnattr_setsigmask(&attrs, &mask)) &&
@@ -106,6 +112,7 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
             if (waited > 0 && WIFSIGNALED(status)) result.signal = WTERMSIG(status);
         }
     }
+    close(log);
     posix_spawnattr_destroy(&attrs);
     posix_spawn_file_actions_destroy(&actions);
     return result;

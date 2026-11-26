@@ -44,6 +44,10 @@ struct DirectSwiftTests {
     }
 
     func test(environment: [String: String]) throws -> TestResult {
+        try lane.withRestoredCheckout { try run(environment: environment) }
+    }
+
+    private func run(environment: [String: String]) throws -> TestResult {
         let clock = ContinuousClock.now
         var statuses: [TestResult] = []
         for command in invocations {

@@ -8,6 +8,16 @@ struct Lane: Sendable {
     let build: URL
 
     func source(_ path: String) -> URL { project.appendingPathComponent(path) }
+    func withRestoredCheckout<T>(_ operation: () throws -> T) throws -> T {
+        let saved = root.appendingPathComponent("checkout-backup-\(UUID().uuidString)", isDirectory: true)
+        let manager = FileManager.default
+        try Workspace.copy(from: checkout, to: saved, snapshotRoot: checkout)
+        let result = Result { try operation() }
+        try manager.removeItem(at: checkout)
+        try manager.moveItem(at: saved, to: checkout)
+        return try result.get()
+    }
+
 }
 
 struct Workspace {
@@ -62,7 +72,7 @@ struct Workspace {
         return URL(fileURLWithPath: String(cString: path))
     }
 
-    private static func copy(from source: URL, to destination: URL, snapshotRoot: URL, excluding: String? = nil) throws {
+    static func copy(from source: URL, to destination: URL, snapshotRoot: URL, excluding: String? = nil) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: destination, withIntermediateDirectories: false)
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]

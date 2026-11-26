@@ -29,4 +29,3 @@ let package = Package(
                     swiftSettings: swiftFlags, linkerSettings: linkFlags)
     ]
 )
-

@@ -1,21 +1,31 @@
 name: Rules
-targetTemplates:
-  Common:
-    platform: macOS
-    deploymentTarget: '14.0'
-    settings:
-      CODE_SIGNING_ALLOWED: 'NO'
-      GENERATE_INFOPLIST_FILE: 'YES'
-      SWIFT_VERSION: '6.0'
+settings:
+  base:
+    SDKROOT: macosx
+    SUPPORTED_PLATFORMS: macosx
+    ONLY_ACTIVE_ARCH: 'YES'
+    MACOSX_DEPLOYMENT_TARGET: '14.0'
+    CODE_SIGNING_ALLOWED: 'NO'
+    GENERATE_INFOPLIST_FILE: 'YES'
+    SWIFT_VERSION: '6.0'
 targets:
   Rules:
-    templates: [Common]
     type: library.static
+    platform: macOS
     sources: [Sources]
+    settings:
+      base:
+        PRODUCT_NAME: Rules
+        PRODUCT_MODULE_NAME: Rules
   RulesXcodeTests:
-    templates: [Common]
     type: bundle.unit-test
+    platform: macOS
     sources: [Tests]
+    settings:
+      base:
+        PRODUCT_NAME: RulesXcodeTests
+        PRODUCT_MODULE_NAME: RulesXcodeTests
+        PRODUCT_BUNDLE_IDENTIFIER: example.tmt.RulesXcodeTests
     dependencies:
       - target: Rules
 schemes:

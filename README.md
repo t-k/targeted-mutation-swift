@@ -84,7 +84,7 @@ The tool snapshots the workspace and runs the original suite. It then compiles e
 
 `--deterministic` declares that the selected tests and their reachability are repeatable, and that every relevant subprocess receives the trace environment and shares the trace directory. Pair it with `--assume-standard-integer-operators` to prune proven integer boundary and threshold survivors. This assumes the comparison resolves to the standard Swift integer operation. The [Lean model](formal/Boundary.lean) proves the distinguishing buckets under that assumption. Use `--audit` to compare against source execution on a new project.
 
-Projects should keep test-generated files and restoreable state in test-owned temporary directories. The workspace is a source snapshot, and external services and device state retain their normal behavior. Build plugins, workspace-local dependencies, and tests must support relocation. Use an appropriate `--build-timeout` for initial package resolution and SDK builds. The Xcode fixture covers a host XCTest scheme. Simulator, UI test, and physical-device qualification require representative application projects.
+The checkout is restored after each test invocation. Keep state outside that checkout, including external services and Simulator state, repeatable across runs. Build plugins, workspace-local dependencies, and tests must support relocation. Use an appropriate `--build-timeout` for initial package resolution and SDK builds. The Xcode fixture covers a host XCTest scheme. Simulator, UI test, and physical-device qualification require representative application projects.
 
 ## Development and benchmarks
 

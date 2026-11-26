@@ -111,7 +111,7 @@ def main():
                 else:
                     output = base / "mutantkit-result.json"
                     seconds, _ = run([tools[1], "run", *peer_flags, "--plan", str(plan), "--output", str(output),
-                                      "--no-resume", "--no-history"], env)
+                                      "--no-resume", "--no-history", "--require-schemata"], env)
                     report = json.loads(output.read_text())
                     found = peer_outcomes(report)
                     details[name] = {k: report[k] for k in ("statistics", "summary", "execution", "integrity") if k in report}

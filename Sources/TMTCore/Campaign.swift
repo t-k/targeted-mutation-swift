@@ -122,6 +122,15 @@ public enum Campaign {
             let suite = try backend.test(control)
             guard suite.state == .passed else { throw TMTError("Baseline tests did not pass or no tests executed: \(suite.detail)") }
             normalInventory = suite.inventory
+            if config.xcode != nil {
+                let compiled = backend.compiledXcodeFiles(control)
+                pending = pending.filter { candidate in
+                    if compiled.contains(candidate.file) { return true }
+                    byID[candidate.id] = Finding(candidate, .error, "xcode-build-inventory",
+                        "The selected scheme did not list this source file in its compiled inputs.")
+                    return false
+                }
+            }
 
             if config.xcode == nil, !config.sourceOnly, pending.contains(where: { $0.schema != nil }) {
                 let shared = control

@@ -78,18 +78,18 @@ private final class Catalogue: SyntaxVisitor {
 
     private func append(_ node: some SyntaxProtocol, rule: String, after: String,
                         schema: SchemaSite? = nil, suggestion: String? = nil) {
-        add(range(node), rule: rule, after: after, schema: schema, suggestion: suggestion)
+        add(range(node), rule: rule, after: after, schema: schema, suggestion: suggestion, context: Syntax(node))
     }
 
     private func add(_ edit: Range<Int>, rule: String, after: String,
-                     schema: SchemaSite? = nil, suggestion: String? = nil) {
+                     schema: SchemaSite? = nil, suggestion: String? = nil, context: Syntax) {
         guard !edit.isEmpty else { return }
         let before = map.text(edit)
         guard before != after else { return }
         let start = map.location(edit.lowerBound)
         let end = map.location(edit.upperBound)
         let anchor = map.line(start.line).trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = fingerprint([file, rule, before, after, anchor])
+        let key = fingerprint([file, lexicalScope(context), rule, before, after, anchor])
         let n = occurrences[key, default: 0]
         occurrences[key] = n + 1
         let refs = start.line...max(start.line, end.byte == 1 ? end.line - 1 : end.line)
@@ -100,6 +100,26 @@ private final class Catalogue: SyntaxVisitor {
             endLine: end.line, endUTF16Column: end.utf16, rule: rule, before: before, after: after,
             suggestion: suggestion, suppression: suppression, start: edit.lowerBound, end: edit.upperBound,
             schema: schema))
+    }
+
+    private func lexicalScope(_ context: Syntax) -> String {
+        var path: [String] = []
+        var cursor: Syntax? = context
+        while let node = cursor {
+            if let function = node.as(FunctionDeclSyntax.self) {
+                let parameters = function.signature.parameterClause.parameters.map {
+                    "\($0.firstName.text):\($0.type.trimmedDescription)"
+                }
+                path.append(function.name.text + "(" + parameters.joined(separator: ",") + ")")
+            } else if let type = node.as(StructDeclSyntax.self) { path.append("struct " + type.name.text) }
+            else if let type = node.as(ClassDeclSyntax.self) { path.append("class " + type.name.text) }
+            else if let type = node.as(EnumDeclSyntax.self) { path.append("enum " + type.name.text) }
+            else if let type = node.as(ActorDeclSyntax.self) { path.append("actor " + type.name.text) }
+            else if let type = node.as(ExtensionDeclSyntax.self) { path.append("extension " + type.extendedType.trimmedDescription) }
+            else if let binding = node.as(PatternBindingSyntax.self) { path.append(binding.pattern.trimmedDescription) }
+            cursor = node.parent
+        }
+        return path.reversed().joined(separator: "/")
     }
 
     override func visit(_ node: MacroExpansionExprSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
@@ -120,9 +140,9 @@ private final class Catalogue: SyntaxVisitor {
                                                   expected: symbol == ">=" || symbol == "<=")
                 if let boundary = Self.boundaries[symbol] {
                     add(originalOperator, rule: "comparison-boundary", after: boundary, schema: shape,
-                        suggestion: boundarySuggestion)
+                        suggestion: boundarySuggestion, context: Syntax(node))
                 }
-                add(originalOperator, rule: "comparison-negation", after: complement, schema: shape)
+                add(originalOperator, rule: "comparison-negation", after: complement, schema: shape, context: Syntax(node))
                 if elements.count == 3, let boundaryValue, Self.boundaries[symbol] != nil {
                     for step in [-1, 1] {
                         let (shifted, overflow) = boundaryValue.addingReportingOverflow(Int64(step))
@@ -131,13 +151,13 @@ private final class Catalogue: SyntaxVisitor {
                         add(range(right), rule: "integer-threshold", after: String(shifted), schema: shape,
                             suggestion: witness(for: node, left: left, value: input,
                                 expected: symbol == "<" ? input < boundaryValue : symbol == ">" ? input > boundaryValue :
-                                    symbol == "<=" ? input <= boundaryValue : input >= boundaryValue))
+                                    symbol == "<=" ? input <= boundaryValue : input >= boundaryValue), context: Syntax(node))
                     }
                 }
                 if full, Self.boundaries[symbol] != nil {
                     for other in ["<", "<=", ">", ">=", "==", "!="]
                     where other != symbol && other != complement && other != Self.boundaries[symbol] {
-                        add(originalOperator, rule: "comparison-operator", after: other, schema: shape)
+                        add(originalOperator, rule: "comparison-operator", after: other, schema: shape, context: Syntax(node))
                     }
                 }
             }
@@ -362,7 +382,7 @@ private final class Catalogue: SyntaxVisitor {
 
     override func visit(_ node: IfExprSyntax) -> SyntaxVisitorContinueKind {
         if full, let keyword = node.elseKeyword, let body = node.elseBody {
-            add(range(keyword).lowerBound..<range(body).upperBound, rule: "remove-else", after: "")
+            add(range(keyword).lowerBound..<range(body).upperBound, rule: "remove-else", after: "", context: Syntax(node))
         }
         return .visitChildren
     }

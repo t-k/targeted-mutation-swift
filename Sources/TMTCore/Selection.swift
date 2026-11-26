@@ -143,7 +143,9 @@ final class Journal: @unchecked Sendable {
         let environment = ProcessInfo.processInfo.environment.sorted(by: { $0.key < $1.key })
             .filter { !$0.key.hasPrefix("TMT_SWIFT_RUN_") && !["SHLVL", "_"].contains($0.key) }
             .map { "\($0.key)=\($0.value)" }
-        var hashes = [configuration.project.path, String(reflecting: configuration.xcode), configuration.swift,
+        let evaluator = URL(fileURLWithPath: CommandLine.arguments[0])
+        let executable = try Data(contentsOf: evaluator, options: [.mappedIfSafe])
+        var hashes = [dataFingerprint(executable), configuration.project.path, String(reflecting: configuration.xcode), configuration.swift,
                       configuration.filter ?? "", configuration.swiftBuildSystem ?? "", String(configuration.sourceOnly), String(configuration.audit),
                       String(configuration.deterministic), String(configuration.assumeStandardIntegerOperators),
                       String(configuration.timeout), String(configuration.buildTimeout)]
@@ -161,12 +163,16 @@ final class Journal: @unchecked Sendable {
             if symbolic { hashes.append(try fm.destinationOfSymbolicLink(atPath: url.path)) }
             else {
                 let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-                var value: UInt64 = 0xcbf29ce484222325
-                for byte in data { value = (value ^ UInt64(byte)) &* 0x100000001b3 }
-                hashes.append("\(data.count):\(value)")
+                hashes.append(dataFingerprint(data))
             }
         }
         hashes += candidates.map(\.id)
         return fingerprint(hashes + environment)
     }
+    private static func dataFingerprint(_ data: Data) -> String {
+        var value: UInt64 = 0xcbf29ce484222325
+        for byte in data { value = (value ^ UInt64(byte)) &* 0x100000001b3 }
+        return "\(data.count):\(value)"
+    }
+
 }
