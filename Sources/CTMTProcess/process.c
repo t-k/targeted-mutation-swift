@@ -4,10 +4,13 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdlib.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <limits.h>
+#include <libproc.h>
 #include <sys/clonefile.h>
 #endif
 
@@ -39,6 +42,49 @@ static uint64_t elapsed_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
 }
+
+#ifdef __APPLE__
+static int process_info(pid_t pid, struct proc_bsdinfo *info) {
+    return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, info, sizeof(*info)) == sizeof(*info);
+}
+
+static int process_is_current(pid_t pid, const struct proc_bsdinfo *expected) {
+    struct proc_bsdinfo actual;
+    return process_info(pid, &actual) && expected->pbi_start_tvsec == actual.pbi_start_tvsec &&
+        expected->pbi_start_tvusec == actual.pbi_start_tvusec;
+}
+
+static void kill_detached_descendants(pid_t parent, const struct proc_bsdinfo *parent_info, pid_t group) {
+    const int max_count = INT_MAX / (int)sizeof(pid_t);
+    int count = proc_listchildpids(parent, NULL, 0);
+    if (count <= 0 || count > max_count - 8) return;
+    int capacity = count + 8;
+    pid_t *children = malloc((size_t)capacity * sizeof(*children));
+    if (!children) return;
+    for (;;) {
+        count = proc_listchildpids(parent, children, capacity * (int)sizeof(*children));
+        if (count < capacity) break;
+        count = capacity;
+        if (capacity > max_count / 2) break;
+        int expanded = capacity * 2;
+        pid_t *larger = realloc(children, (size_t)expanded * sizeof(*children));
+        if (!larger) break;
+        children = larger;
+        capacity = expanded;
+    }
+    for (int index = 0; index < count; ++index) {
+        if (!process_is_current(parent, parent_info)) break;
+        pid_t pid = children[index];
+        struct proc_bsdinfo info;
+        if (pid <= 0 || !process_info(pid, &info) || info.pbi_ppid != (uint32_t)parent) continue;
+        int detached = info.pbi_pgid != (uint32_t)group;
+        if (detached) kill(pid, SIGSTOP);
+        kill_detached_descendants(pid, &info, group);
+        if (detached && process_is_current(pid, &info)) kill(pid, SIGKILL);
+    }
+    free(children);
+}
+#endif
 
 TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *const envp[],
                                  const char *directory, const char *output, uint64_t timeout_ms) {
@@ -96,9 +142,16 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
                 if (elapsed_ms() - start >= timeout_ms || interrupted) {
                     result.timed_out = !interrupted;
                     if (interrupted) result.error = EINTR;
+#ifdef __APPLE__
+                    // SwiftPM can launch its test helper in a different group. Find it while the parent is still attached.
+                    kill(-child, SIGSTOP);
+                    struct proc_bsdinfo leader;
+                    if (process_info(child, &leader)) kill_detached_descendants(child, &leader, child);
+#else
                     kill(-child, SIGTERM);
                     struct timespec grace = {.tv_nsec = 100000000};
                     nanosleep(&grace, NULL);
+#endif
                     break;
                 }
                 nanosleep(&short_wait, NULL);

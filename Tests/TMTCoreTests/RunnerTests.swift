@@ -53,3 +53,51 @@ import Testing
         #expect(BuildClassifier.verdict(result, file: "Sources/Edited.swift") == scenario.expected)
     }
 }
+
+#if os(macOS)
+import Darwin
+
+@Test func runnerKeepsACancelledTreeStoppedDuringCleanup() throws {
+    let script = #"""
+    $| = 1;
+    $SIG{TERM} = sub { print "termination handler ran\n"; exit 0; };
+    print "ready\n";
+    sleep 2;
+    """#
+    let result = try ProcessRunner().run("/usr/bin/perl", ["-e", script],
+                                        at: FileManager.default.temporaryDirectory, timeout: 0.4)
+    #expect(result.timedOut)
+    #expect(result.output == "ready\n")
+}
+
+@Test(arguments: [
+    ["timeout", "detached", "grandchild"],
+    ["timeout", "same", "child"],
+    ["normal", "detached", "child"],
+    ["normal", "same", "grandchild"]
+]) func runnerCleansUpTrackedDescendants(_ configuration: [String]) throws {
+    let script = #"""
+    use strict;
+    use POSIX qw(setsid);
+    $| = 1;
+    my ($completion, $group, $depth) = @ARGV;
+    if (my $pid = fork()) { waitpid($pid, 0); exit 0; }
+    if ($depth eq 'grandchild') {
+        if (my $pid = fork()) { waitpid($pid, 0); exit 0; }
+    }
+    if ($group eq 'detached') { setsid() != -1 or die 'setsid failed'; }
+    print "$$\n";
+    if ($completion eq 'timeout') { sleep 2; }
+    """#
+    let timesOut = configuration[0] == "timeout"
+    let result = try ProcessRunner().run("/usr/bin/perl", ["-e", script, "--"] + configuration,
+                                        at: FileManager.default.temporaryDirectory, timeout: timesOut ? 0.4 : 4)
+    #expect(result.timedOut == timesOut)
+    let pid = try #require(Int32(result.output.trimmingCharacters(in: .whitespacesAndNewlines)))
+    let deadline = ContinuousClock.now + .milliseconds(500)
+    while Darwin.kill(pid, 0) == 0, ContinuousClock.now < deadline {
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    #expect(Darwin.kill(pid, 0) == -1 && errno == ESRCH)
+}
+#endif
