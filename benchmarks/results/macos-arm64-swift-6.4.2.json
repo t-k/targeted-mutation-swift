@@ -1,0 +1,40 @@
+{
+  "machine": "Mac17,7 arm64",
+  "os": "macOS 27.2.1",
+  "swift": "Apple Swift 6.4.2",
+  "tmt_build": "release with Xcode 27.2 host SwiftSyntax",
+  "comparison_tool": "MutantKit 1.3.2",
+  "comparison_mode": "optimized schemata; 8 embedded, no fallback; precomputed plan",
+  "workers": 4,
+  "sites": 4,
+  "matched_edits": 8,
+  "matching_verdicts": {
+    "survived": 4,
+    "killed": 4
+  },
+  "sample_role": {
+    "0": "warmup",
+    "1": "complete measurement",
+    "2": "unpaired, excluded"
+  },
+  "seconds": {
+    "0": {
+      "tmt-replay": 53.223,
+      "mutantkit": 170.073
+    },
+    "1": {
+      "mutantkit": 117.729,
+      "tmt-replay": 101.664
+    },
+    "2": {
+      "tmt-replay": 128.294
+    }
+  },
+  "complete_measured_pairs": 1,
+  "requested_measured_pairs": 3,
+  "paired_time_ratio": 1.158,
+  "notes": [
+    "The run ended before all pairs completed. No multi-run median is reported.",
+    "Host load varied substantially; the measured pair compares only these SwiftPM comparison mutations."
+  ]
+}

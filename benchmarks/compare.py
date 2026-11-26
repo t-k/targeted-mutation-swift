@@ -114,7 +114,8 @@ def main():
                                       "--no-resume", "--no-history", "--require-schemata"], env)
                     report = json.loads(output.read_text())
                     found = peer_outcomes(report)
-                    details[name] = {k: report[k] for k in ("statistics", "summary", "execution", "integrity") if k in report}
+                    details[name] = {k: report[k] for k in ("score", "executionStrategy", "integrity") if k in report}
+                    assert all(item.get("origin", "fresh") == "fresh" for item in report["results"])
                 assert set(found) == set(expected.values()), (name, len(found))
                 for (_, _, _, _, after), identifier in expected.items():
                     assert found[identifier] == ("survived" if after == ">" else "killed"), (name, after, found[identifier])
@@ -148,11 +149,11 @@ def peer_outcomes(report):
         raise ValueError(f"Unexpected MutantKit report keys: {list(report)}")
     found = {}
     for item in results:
-        identifier = item.get("mutationID", item.get("id", item.get("mutation", {}).get("id")))
-        verdict = item.get("outcome", item.get("status"))
-        if not isinstance(identifier, str) or verdict not in {"survived", "killed"}:
+        identifier = item["point"]["id"]
+        verdict = item["outcome"]
+        if not isinstance(identifier, str) or verdict not in {"survived", "killedByAssertion"}:
             raise ValueError(f"Unexpected MutantKit result: {item}")
-        found[identifier] = verdict
+        found[identifier] = "killed" if verdict == "killedByAssertion" else "survived"
     return found
 
 
