@@ -396,6 +396,8 @@ enum ParityEdits {
                             if let parameter = parameters.parameters.first(where: { ($0.secondName ?? $0.firstName).text == target.name }) {
                                 return isContinuationType(parameter.type)
                             }
+                        @unknown default:
+                            return false
                         }
                     }
                     if closure.signature?.capture?.items.contains(where: { $0.name.text == target.name }) == true { return false }
