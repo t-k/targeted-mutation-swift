@@ -219,8 +219,12 @@ struct SwiftTMT {
         func resolvedPath(_ url: URL) -> String {
             let parent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
             let full = parent.appendingPathComponent(url.lastPathComponent).path
+            #if os(macOS)
             let caseSensitive = (try? parent.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames) ?? true
             return caseSensitive ? full : full.lowercased()
+            #else
+            return full
+            #endif
         }
         var claimedOutputs: [(label: String, path: String, inode: String?)] = []
         func fileInode(_ url: URL) -> String? {
