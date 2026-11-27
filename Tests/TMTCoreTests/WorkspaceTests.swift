@@ -166,6 +166,38 @@ import Testing
     #expect(id1 != id2)
 }
 
+@Test func currentExecutableAndPathResolutionFindCanonicalBinary() throws {
+    let exe = try Journal.currentExecutableURL()
+    #expect(FileManager.default.isReadableFile(atPath: exe.path))
+    #expect(exe.path.hasPrefix("/"))
+
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("tmt-exe-resolve-\(UUID())", isDirectory: true)
+    defer { try? fm.removeItem(at: root) }
+    let binDir = root.appendingPathComponent("bin", isDirectory: true)
+    let linkDir = root.appendingPathComponent("links", isDirectory: true)
+    try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: linkDir, withIntermediateDirectories: true)
+    let realBin = binDir.appendingPathComponent("targeted-mutation-swift")
+    try "#!/bin/sh\necho ok\n".write(to: realBin, atomically: true, encoding: .utf8)
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: realBin.path)
+    let symlink = linkDir.appendingPathComponent("tmt-link")
+    try fm.createSymbolicLink(at: symlink, withDestinationURL: realBin)
+
+    let canonicalReal = Workspace.canonical(realBin)
+    // A same-named directory earlier in PATH must be skipped in favor of the regular executable file.
+    let shadowDir = root.appendingPathComponent("shadow", isDirectory: true)
+    try fm.createDirectory(at: shadowDir.appendingPathComponent("targeted-mutation-swift"), withIntermediateDirectories: true)
+    #expect(try Journal.resolveExecutableFromArgv0("targeted-mutation-swift", pathEnv: "\(shadowDir.path):\(binDir.path)") == canonicalReal)
+    #expect(try Journal.resolveExecutableFromArgv0("targeted-mutation-swift", pathEnv: binDir.path) == canonicalReal)
+    #expect(try Journal.resolveExecutableFromArgv0("tmt-link", pathEnv: linkDir.path) == canonicalReal)
+    #expect(try Journal.resolveExecutableFromArgv0(realBin.path, pathEnv: nil) == canonicalReal)
+    #expect(try Journal.resolveExecutableFromArgv0(symlink.path, pathEnv: nil) == canonicalReal)
+    #expect(throws: TMTError.self) {
+        _ = try Journal.resolveExecutableFromArgv0("nonexistent-tmt-binary", pathEnv: binDir.path)
+    }
+}
+
 #if os(macOS)
 @Test func xcodeBaselineBuildCacheReusesArtifactsInvalidatesOnChangesAndGuidesFilter() throws {
     let manager = FileManager.default

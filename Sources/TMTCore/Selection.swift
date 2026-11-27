@@ -1,6 +1,7 @@
 import Foundation
 #if canImport(Darwin)
 import Darwin
+import MachO
 #else
 import Glibc
 #endif
@@ -205,9 +206,9 @@ final class Journal: @unchecked Sendable {
             }
         }
         let environment = ProcessInfo.processInfo.environment.sorted(by: { $0.key < $1.key })
-            .filter { !$0.key.hasPrefix("TMT_SWIFT_RUN_") && !["SHLVL", "_"].contains($0.key) }
+            .filter { !$0.key.hasPrefix("TMT_SWIFT_RUN_") && !["SHLVL", "_", "PWD", "OLDPWD"].contains($0.key) }
             .map { "\($0.key)=\($0.value)" }
-        let evaluator = URL(fileURLWithPath: CommandLine.arguments[0])
+        let evaluator = try currentExecutableURL()
         let executable = try Data(contentsOf: evaluator, options: [.mappedIfSafe])
         var hashes = [dataFingerprint(executable), configuration.project.path, String(reflecting: configuration.xcode), configuration.swift,
                       configuration.swiftBuildSystem ?? ""]
@@ -255,4 +256,64 @@ final class Journal: @unchecked Sendable {
         return "\(data.count):\(value)"
     }
 
+    static func currentExecutableURL() throws -> URL {
+        #if os(macOS)
+        var size: UInt32 = 0
+        _ = _NSGetExecutablePath(nil, &size)
+        if size > 0 {
+            var buffer = [CChar](repeating: 0, count: Int(size))
+            if _NSGetExecutablePath(&buffer, &size) == 0 {
+                let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+                let raw = String(decoding: bytes, as: UTF8.self)
+                if !raw.isEmpty {
+                    let resolved = Workspace.canonical(URL(fileURLWithPath: raw))
+                    if isRegularReadableFile(resolved) {
+                        return resolved
+                    }
+                }
+            }
+        }
+        #elseif os(Linux)
+        let procExe = URL(fileURLWithPath: "/proc/self/exe")
+        if isRegularReadableFile(procExe) {
+            return procExe
+        }
+        #endif
+        if let bundleExe = Bundle.main.executableURL {
+            let resolved = Workspace.canonical(bundleExe)
+            if isRegularReadableFile(resolved) {
+                return resolved
+            }
+        }
+        return try resolveExecutableFromArgv0(CommandLine.arguments.first ?? "",
+                                              pathEnv: ProcessInfo.processInfo.environment["PATH"])
+    }
+
+    static func resolveExecutableFromArgv0(_ argv0: String, pathEnv: String?) throws -> URL {
+        guard !argv0.isEmpty else {
+            throw TMTError("Could not resolve current executable path")
+        }
+        let fm = FileManager.default
+        if argv0.contains("/") {
+            let candidate = Workspace.canonical(URL(fileURLWithPath: argv0))
+            if isRegularReadableFile(candidate) { return candidate }
+            throw TMTError("Could not locate current executable at \(argv0)")
+        }
+        if let pathEnv {
+            for entry in pathEnv.split(separator: ":", omittingEmptySubsequences: false) {
+                let dir = entry.isEmpty ? "." : String(entry)
+                let candidate = URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent(argv0)
+                if fm.isExecutableFile(atPath: candidate.path), isRegularReadableFile(candidate) {
+                    return Workspace.canonical(candidate)
+                }
+            }
+        }
+        throw TMTError("Could not locate current executable '\(argv0)' in PATH")
+    }
+
+    private static func isRegularReadableFile(_ url: URL) -> Bool {
+        var info = stat()
+        guard stat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return false }
+        return FileManager.default.isReadableFile(atPath: url.path)
+    }
 }
