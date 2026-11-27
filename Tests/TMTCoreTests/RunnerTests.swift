@@ -139,3 +139,117 @@ import Darwin
     #expect(Darwin.kill(pid, 0) == -1 && errno == ESRCH)
 }
 #endif
+
+@Test func commandResultBriefPreservesFirstCompilerDiagnosticWhenOutputExceedsLimit() {
+    let diagnostic = "/tmp/Futaba/Sources/Client.swift:42:10: error: capture of 'URLProtocol' with non-Sendable type in a '@Sendable' closure"
+    let note = "/tmp/Futaba/Sources/Client.swift:42:10: note: consider marking type as Sendable"
+    let filler = String(repeating: "SwiftCompile normal arm64 /tmp/Futaba/Sources/Other.swift\n", count: 90)
+    let tailSummary = "** TEST BUILD FAILED **\nThe following build commands failed:\n\tSwiftCompile normal arm64 Client.swift\n"
+    let longOutput = "Build started\n" + diagnostic + "\n" + note + "\n" + filler + tailSummary
+    let result = CommandResult(code: 65, signal: 0, timedOut: false, output: longOutput)
+    let brief = result.brief
+    #expect(brief.count <= 4000)
+    #expect(brief.contains(diagnostic))
+    #expect(brief.contains("** TEST BUILD FAILED **"))
+    #expect(brief.contains("... (truncated) ..."))
+
+    // When the error is already within the last 4000 characters, do not duplicate it.
+    let nearEnd = filler + diagnostic + "\n" + tailSummary
+    let nearBrief = CommandResult(code: 65, signal: 0, timedOut: false, output: nearEnd).brief
+    #expect(nearBrief.contains(diagnostic))
+    #expect(!nearBrief.contains("... (truncated) ..."))
+
+    // Short output stays intact.
+    let short = CommandResult(code: 1, signal: 0, timedOut: false, output: "short error\n").brief
+    #expect(short == "short error")
+
+    // Long compiler command line immediately before the error must not push the error out of brief.
+    let longCmd = "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-frontend " +
+        String(repeating: "-I /some/very/long/include/path/Framework ", count: 80)
+    let afterLongCmd = longCmd + "\n" + diagnostic + "\n" + note + "\n" + filler + tailSummary
+    let briefAfterLongCmd = CommandResult(code: 65, signal: 0, timedOut: false, output: afterLongCmd).brief
+    #expect(briefAfterLongCmd.count <= 4000)
+    #expect(briefAfterLongCmd.contains(diagnostic))
+    #expect(briefAfterLongCmd.contains("** TEST BUILD FAILED **"))
+}
+
+@Test func buildLogWriterRejectsConcurrentOpenOnSameFile() throws {
+    let log = FileManager.default.temporaryDirectory.appendingPathComponent("tmt-buildlog-lock-\(UUID()).log")
+    defer { try? FileManager.default.removeItem(at: log) }
+    let first = try BuildLogWriter(url: log)
+    #expect(throws: TMTError.self) {
+        _ = try BuildLogWriter(url: log)
+    }
+    try first.append(phase: "test", result: CommandResult(code: 0, signal: 0, timedOut: false, output: "ok\n"))
+    let contents = try String(contentsOf: log, encoding: .utf8)
+    #expect(contents.contains("=== [test] exit=0"))
+}
+
+@Test func processRunnerHeartbeatEmitsElapsedAndLatestBuildActivity() throws {
+    final class Box: @unchecked Sendable {
+        let lock = NSLock()
+        var ticks: [(Double, String?)] = []
+        func add(_ elapsed: Double, _ activity: String?) {
+            lock.lock()
+            ticks.append((elapsed, activity))
+            lock.unlock()
+        }
+        func snapshot() -> [(Double, String?)] {
+            lock.lock()
+            defer { lock.unlock() }
+            return ticks
+        }
+    }
+    let box = Box()
+    let heartbeat = ProcessHeartbeat(interval: 0.08) { elapsed, activity in
+        box.add(elapsed, activity)
+    }
+    let result = try ProcessRunner().run(
+        "/bin/sh",
+        ["-c", "printf 'Resolve Package Graph\\n'; sleep 0.15; printf 'CompileSwift normal arm64 App.swift\\n'; sleep 0.25"],
+        at: FileManager.default.temporaryDirectory,
+        timeout: 5,
+        heartbeat: heartbeat
+    )
+    #expect(result.success)
+    let ticks = box.snapshot()
+    #expect(!ticks.isEmpty)
+    #expect(ticks.contains { ($0.1 ?? "").contains("Resolve Package Graph") || ($0.1 ?? "").contains("CompileSwift") })
+}
+
+@Test func xcodeFilterGuidanceExplainsSwiftTestingParenthesesAndRanksEnumeratedTests() {
+    let enumeratedJSON = """
+    Command line invocation:
+        xcodebuild test-without-building -enumerate-tests
+    {
+      "values": [
+        {
+          "testPlanConfigurations": [
+            {
+              "tests": [
+                {"identifier": "OtherTests/UnrelatedSuite/otherTest()"},
+                {"identifier": "FutabaTests/MediaAccessibilityDateFormatterTests/sixHundredDatesCreateOneFormatter()"},
+                {"identifier": "FutabaTests/MediaAccessibilityDateFormatterTests/formatsWithLocale(_:)"},
+                {"identifier": "FutabaTests/LegacyXCTestCase/testLegacy"}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+    """
+    let parsed = XcodeFilterGuidance.parseEnumeratedTests(enumeratedJSON)
+    #expect(parsed.count == 4)
+    let missingParens = "FutabaTests/MediaAccessibilityDateFormatterTests/sixHundredDatesCreateOneFormatter"
+    let msg = XcodeFilterGuidance.message(filter: missingParens, availableTests: parsed, limit: 2)
+    #expect(msg.contains("Filter '\(missingParens)' matched 0 tests."))
+    #expect(msg.contains("\(missingParens)()"))
+    #expect(msg.contains("\(missingParens)(_:)"))
+    #expect(msg.contains("Available test identifiers: FutabaTests/MediaAccessibilityDateFormatterTests/sixHundredDatesCreateOneFormatter()"))
+    #expect(msg.contains("(+2 more)"))
+
+    // Suite-level filter (2 segments) does not add the method parentheses hint.
+    let suiteMsg = XcodeFilterGuidance.message(filter: "FutabaTests/MissingSuite", availableTests: parsed)
+    #expect(suiteMsg.contains("matched 0 tests."))
+    #expect(!suiteMsg.contains("include parentheses"))
+}

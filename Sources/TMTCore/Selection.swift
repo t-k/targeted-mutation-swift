@@ -190,7 +190,8 @@ final class Journal: @unchecked Sendable {
         try handle.synchronize()
     }
 
-    static func identity(workspace: Workspace, configuration: Configuration, candidates: [Candidate]) throws -> String {
+    static func identity(workspace: Workspace, configuration: Configuration, candidates: [Candidate],
+                         includeTestFilter: Bool = true, includeXcodeSDKs: Bool = false) throws -> String {
         let fm = FileManager.default
         guard let files = fm.enumerator(at: workspace.seed, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else {
             throw TMTError("Could not fingerprint checkpoint inputs")
@@ -209,17 +210,31 @@ final class Journal: @unchecked Sendable {
         let evaluator = URL(fileURLWithPath: CommandLine.arguments[0])
         let executable = try Data(contentsOf: evaluator, options: [.mappedIfSafe])
         var hashes = [dataFingerprint(executable), configuration.project.path, String(reflecting: configuration.xcode), configuration.swift,
-                      configuration.filter ?? "", configuration.swiftBuildSystem ?? "", String(configuration.sourceOnly), String(configuration.audit),
-                      String(configuration.deterministic), String(configuration.assumeStandardIntegerOperators),
-                      configuration.timeout.map { "explicit:\($0)" } ?? "adaptive", String(configuration.buildTimeout)]
+                      configuration.swiftBuildSystem ?? ""]
+        if includeTestFilter {
+            hashes += [configuration.filter ?? "", String(configuration.sourceOnly), String(configuration.audit),
+                       String(configuration.deterministic), String(configuration.assumeStandardIntegerOperators),
+                       configuration.timeout.map { "explicit:\($0)" } ?? "adaptive", String(configuration.buildTimeout)]
+        }
         if configuration.xcode == nil {
             let version = try ProcessRunner().run(configuration.swift, ["--version"], at: configuration.project, timeout: 30)
             guard version.success else { throw TMTError("Could not fingerprint Swift toolchain: \(version.brief)") }
             hashes.append(version.output)
         } else {
-            let version = try ProcessRunner().run("/usr/bin/xcrun", ["xcodebuild", "-version"], at: configuration.project, timeout: 30)
+            let version = try ProcessRunner().run(configuration.xcrun, ["xcodebuild", "-version"], at: configuration.project, timeout: 30)
             guard version.success else { throw TMTError("Could not fingerprint Xcode: \(version.brief)") }
             hashes.append(version.output)
+            if includeXcodeSDKs {
+                let xcodebuildPath = try ProcessRunner().run(configuration.xcrun, ["--find", "xcodebuild"], at: configuration.project, timeout: 30)
+                let resolvedXcodebuild = xcodebuildPath.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard xcodebuildPath.success, !resolvedXcodebuild.isEmpty else {
+                    throw TMTError("Could not locate xcodebuild: \(xcodebuildPath.brief)")
+                }
+                hashes.append(resolvedXcodebuild)
+                let sdks = try ProcessRunner().run(configuration.xcrun, ["xcodebuild", "-showsdks"], at: configuration.project, timeout: 30)
+                guard sdks.success else { throw TMTError("Could not fingerprint Xcode SDKs: \(sdks.brief)") }
+                hashes.append(sdks.output)
+            }
         }
         for (path, url, symbolic) in inputs.sorted(by: { $0.0 < $1.0 }) {
             hashes.append(path)

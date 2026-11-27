@@ -1,4 +1,5 @@
 import CTMTProcess
+import Dispatch
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -17,12 +18,111 @@ struct CommandResult: Sendable {
     let timedOut: Bool
     let output: String
     var success: Bool { code == 0 && signal == 0 && !timedOut }
-    var brief: String { String(output.suffix(4000)).trimmingCharacters(in: .whitespacesAndNewlines) }
+    var brief: String { Self.summarize(output, limit: 4000) }
+
+    static func summarize(_ output: String, limit: Int = 4000) -> String {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > limit else { return trimmed }
+        let tail = String(trimmed.suffix(limit)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let lines = trimmed.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        guard let errorIndex = lines.firstIndex(where: { isDiagnosticErrorLine($0) }) else {
+            return tail
+        }
+        let errorLine = String(lines[errorIndex])
+        if tail.contains(errorLine) {
+            return tail
+        }
+        let separator = "\n... (truncated) ...\n"
+        let headBudget = max(256, min(1800, limit / 2 - separator.count))
+        var headLines: [String] = []
+        var used = 0
+        for idx in errorIndex..<lines.endIndex {
+            let line = String(lines[idx])
+            let add = (headLines.isEmpty ? 0 : 1) + line.count
+            if !headLines.isEmpty && used + add > headBudget { break }
+            if headLines.isEmpty && line.count > headBudget {
+                headLines.append(String(line.prefix(headBudget)))
+                used = headBudget
+                break
+            }
+            headLines.append(line)
+            used += add
+            if idx >= errorIndex + 6 { break }
+        }
+        let head = headLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let tailBudget = max(256, limit - head.count - separator.count)
+        let shortTail = String(trimmed.suffix(tailBudget)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return head + separator + shortTail
+    }
+
+    private static func isDiagnosticErrorLine(_ line: Substring) -> Bool {
+        if line.contains(": error:") || line.contains(": fatal error:") { return true }
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        return trimmed.hasPrefix("error:") || trimmed.hasPrefix("fatal error:")
+    }
+}
+
+struct ProcessHeartbeat: Sendable {
+    let interval: Double
+    let onTick: @Sendable (_ elapsed: Double, _ activity: String?) -> Void
+}
+
+final class BuildLogWriter: @unchecked Sendable {
+    private let url: URL
+    private let handle: FileHandle
+    private let lock = NSLock()
+
+    init(url: URL) throws {
+        self.url = url
+        let descriptor = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
+        guard descriptor >= 0 else { throw TMTError("Could not open build log: \(url.path)") }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid() else {
+            close(descriptor)
+            throw TMTError("Build log must be a regular file owned by the current user: \(url.path)")
+        }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            close(descriptor)
+            throw TMTError("Build log is already in use: \(url.path)")
+        }
+        guard ftruncate(descriptor, 0) == 0 else {
+            close(descriptor)
+            throw TMTError("Could not truncate build log: \(url.path)")
+        }
+        self.handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    }
+
+    deinit { try? handle.close() }
+
+    func append(phase: String, result: CommandResult) throws {
+        let header = "=== [\(phase)] exit=\(result.code) signal=\(result.signal) timedOut=\(result.timedOut) ===\n"
+        try appendRaw(header: header, body: result.output)
+    }
+
+    func appendFailure(phase: String, reason: String, partialOutput: String) throws {
+        let header = "=== [\(phase)] failed: \(reason) ===\n"
+        try appendRaw(header: header, body: partialOutput)
+    }
+
+    private func appendRaw(header: String, body: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let normalized = body.hasSuffix("\n") || body.isEmpty ? body : body + "\n"
+        let data = Data((header + normalized + "\n").utf8)
+        do {
+            _ = try handle.seekToEnd()
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+        } catch {
+            throw TMTError("Could not write build log \(url.path): \(error)")
+        }
+    }
 }
 
 struct ProcessRunner: Sendable {
     func run(_ executable: String, _ arguments: [String], at root: URL, timeout: Double,
-             environment extra: [String: String] = [:]) throws -> CommandResult {
+             environment extra: [String: String] = [:], heartbeat: ProcessHeartbeat? = nil,
+             onErrorLog: ((_ reason: String, _ partialOutput: String) throws -> Void)? = nil) throws -> CommandResult {
         var environment = ProcessInfo.processInfo.environment
         environment = environment.filter { !$0.key.hasPrefix("TMT_SWIFT_RUN_") && !$0.key.hasPrefix("TEST_RUNNER_TMT_SWIFT_RUN_") }
         for (key, value) in extra { environment[key] = value }
@@ -34,24 +134,104 @@ struct ProcessRunner: Sendable {
         guard !args.contains(nil), !vars.contains(nil) else { throw TMTError("Could not allocate process arguments") }
         let log = FileManager.default.temporaryDirectory.appendingPathComponent("tmt-log-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: log) }
+        let started = ContinuousClock.now
+        let timerState = HeartbeatGuard()
+        var timer: DispatchSourceTimer?
+        if let heartbeat, heartbeat.interval > 0 {
+            let source = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+            let ms = max(50, Int((heartbeat.interval * 1000).rounded()))
+            source.schedule(deadline: .now() + .milliseconds(ms), repeating: .milliseconds(ms))
+            source.setEventHandler {
+                timerState.runIfActive {
+                    let d = started.duration(to: .now).components
+                    let elapsed = Double(d.seconds) + Double(d.attoseconds) / 1e18
+                    let activity = Self.readLatestActivity(from: log)
+                    heartbeat.onTick(elapsed, activity)
+                }
+            }
+            source.resume()
+            timer = source
+        }
+        defer {
+            timerState.finish()
+            timer?.cancel()
+        }
         let result = tmt_run_process(executable, args + [nil], vars + [nil], root.path, log.path,
             UInt64((min(max(timeout, 0.001), 86_400) * 1000).rounded(.up)))
+        timerState.finish()
+        timer?.cancel()
         if result.output_exceeded != 0 {
+            let partial = Self.readBoundedTail(from: log, limit: 64 * 1024)
+            try onErrorLog?("Command produced more than 64 MiB of output", partial)
             throw TMTError("Command produced more than 64 MiB of output")
         }
         if result.error != 0 {
-            throw TMTError("Could not run \(executable): \(String(cString: strerror(result.error)))")
+            let reason = "Could not run \(executable): \(String(cString: strerror(result.error)))"
+            let partial = Self.readBoundedTail(from: log, limit: 64 * 1024)
+            try onErrorLog?(reason, partial)
+            throw TMTError(reason)
         }
         let handle = try FileHandle(forReadingFrom: log)
         defer { try? handle.close() }
         let length = try handle.seekToEnd()
         if length > 64 * 1024 * 1024 {
+            let partial = Self.readBoundedTail(from: log, limit: 64 * 1024)
+            try onErrorLog?("Command produced more than 64 MiB of output", partial)
             throw TMTError("Command produced more than 64 MiB of output")
         }
         try handle.seek(toOffset: 0)
         let bytes = try handle.readToEnd() ?? Data()
         return CommandResult(code: result.code, signal: result.signal, timedOut: result.timed_out != 0,
                              output: String(decoding: bytes, as: UTF8.self))
+    }
+
+    private static func readBoundedTail(from log: URL, limit: UInt64) -> String {
+        guard let handle = try? FileHandle(forReadingFrom: log) else { return "" }
+        defer { try? handle.close() }
+        guard let length = try? handle.seekToEnd(), length > 0 else { return "" }
+        let offset = length > limit ? length - limit : 0
+        try? handle.seek(toOffset: offset)
+        guard let data = try? handle.read(upToCount: Int(limit)), !data.isEmpty else { return "" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func extractActivity(from text: String) -> String? {
+        let lines = text.split(whereSeparator: \.isNewline)
+            .map { Reporting.safe(String($0)).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return nil }
+        let markers = [
+            "Resolve Package Graph", "Fetching from", "Updating from",
+            "CompileSwift", "SwiftCompile", "CompileC", "EmitSwiftModule",
+            "Linking", "Ld ", "CodeSign", "GenerateDSYMFile",
+            "Building for ", "Compiling ", "ProcessInfoPlistFile", "CopySwiftLibs",
+            "Build target ", "Analyze", "CreateBuildDirectory"
+        ]
+        if let matched = lines.last(where: { line in markers.contains(where: { line.contains($0) }) }) {
+            return String(matched.prefix(120))
+        }
+        return lines.last.map { String($0.prefix(120)) }
+    }
+
+    private static func readLatestActivity(from log: URL) -> String? {
+        let tail = readBoundedTail(from: log, limit: 8192)
+        return tail.isEmpty ? nil : extractActivity(from: tail)
+    }
+}
+
+private final class HeartbeatGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    func runIfActive(_ body: () -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished else { return }
+        body()
+    }
+    func finish() {
+        lock.lock()
+        finished = true
+        lock.unlock()
     }
 }
 
@@ -230,6 +410,9 @@ struct Backend: Sendable {
     let testTimeout: Double
     let buildJobs: Int
     let swiftBuildSystem: String?
+    var xcrun: String = "/usr/bin/xcrun"
+    var buildLog: BuildLogWriter? = nil
+    var heartbeatInterval: Double = 15.0
     let runner = ProcessRunner()
 
     private func swiftArgs(_ subcommand: String, lane: Lane) -> [String] {
@@ -238,16 +421,30 @@ struct Backend: Sendable {
         return arguments
     }
 
-    func build(_ lane: Lane) throws -> CommandResult {
+    func build(_ lane: Lane, phase: String = "Building", telemetry: Telemetry? = nil) throws -> CommandResult {
+        let timeout = buildTimeout
+        let heartbeat: ProcessHeartbeat? = (telemetry?.hasSink == true && heartbeatInterval > 0) ? ProcessHeartbeat(interval: heartbeatInterval) { elapsed, activity in
+            let suffix = activity.map { " — \($0)" } ?? ""
+            telemetry?.phase("\(phase) (\(Int(elapsed))s / \(Int(timeout))s)\(suffix)")
+        } : nil
+        let onErrorLog: ((String, String) throws -> Void)? = buildLog.map { writer in
+            { reason, partial in try writer.appendFailure(phase: phase, reason: reason, partialOutput: partial) }
+        }
+        let result: CommandResult
         if let xcode {
-            return try lane.withRestoredCheckout {
+            result = try lane.withRestoredCheckout {
                 let container = xcode.container.hasSuffix(".xcworkspace") ? "-workspace" : "-project"
                 let args = ["xcodebuild", "build-for-testing", container, xcode.container, "-scheme", xcode.scheme,
                             "-destination", xcode.destination, "-derivedDataPath", lane.build.path, "-jobs", String(buildJobs)]
-                return try runner.run("/usr/bin/xcrun", args, at: lane.project, timeout: buildTimeout)
+                let res = try runner.run(xcrun, args, at: lane.project, timeout: buildTimeout, heartbeat: heartbeat, onErrorLog: onErrorLog)
+                try buildLog?.append(phase: phase, result: res)
+                return res
             }
+        } else {
+            result = try runner.run(swift, swiftArgs("build", lane: lane) + ["--build-tests"], at: lane.project, timeout: buildTimeout, heartbeat: heartbeat, onErrorLog: onErrorLog)
+            try buildLog?.append(phase: phase, result: result)
         }
-        return try runner.run(swift, swiftArgs("build", lane: lane) + ["--build-tests"], at: lane.project, timeout: buildTimeout)
+        return result
     }
 
     func test(_ lane: Lane, environment: [String: String] = [:], editedFile: String? = nil) throws -> TestResult {
@@ -305,7 +502,7 @@ struct Backend: Sendable {
             forwarded[key] = value
             if key.hasPrefix("TMT_SWIFT_RUN_") { forwarded["TEST_RUNNER_\(key)"] = value }
         }
-        let results = try runner.run("/usr/bin/xcrun", args, at: lane.project, timeout: testTimeout, environment: forwarded)
+        let results = try runner.run(xcrun, args, at: lane.project, timeout: testTimeout, environment: forwarded)
         if results.timedOut { return TestResult(state: .timedOut, inventory: [], failedTests: [], detail: results.brief) }
         let trapSignals: Set<Int32> = [SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGSEGV]
         let traceWriteFailed = results.output.contains("Could not write targeted-mutation-swift trace")
@@ -316,24 +513,35 @@ struct Backend: Sendable {
             results.output.contains("Fatal error:") ||
             results.output.contains("Swift runtime failure:")
         )
-        func classifyUnconfirmed() -> TestResult {
+        func classifyUnconfirmed(zeroTests: Bool = false) -> TestResult {
             if let editedFile, BuildClassifier.verdict(results, file: editedFile, projectRoot: lane.project) == .nonViable {
                 return TestResult(state: .nonViable, inventory: [], failedTests: [], detail: results.brief)
             }
             if xcodeTrap {
                 return TestResult(state: .crashed, inventory: [], failedTests: ["runtime-trap"], detail: results.brief)
             }
-            return TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: results.brief)
+            var detail = results.brief
+            if zeroTests, let filter, editedFile == nil {
+                let enumerated = enumerateXcodeTests(config, lane: lane)
+                let guidance = XcodeFilterGuidance.message(filter: filter, availableTests: enumerated)
+                detail = detail.isEmpty ? guidance : guidance + "\n" + detail
+            }
+            return TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: detail)
         }
         guard results.signal == 0 else {
             return classifyUnconfirmed()
         }
-        let summary = try runner.run("/usr/bin/xcrun", ["xcresulttool", "get", "test-results", "summary", "--path", bundle.path],
+        let summary = try runner.run(xcrun, ["xcresulttool", "get", "test-results", "summary", "--path", bundle.path],
                                      at: lane.project, timeout: 30)
         guard summary.success, let metrics = try? JSONDecoder().decode(XcodeSummary.self, from: Data(summary.output.utf8)) else {
-            return classifyUnconfirmed()
+            return classifyUnconfirmed(zeroTests: false)
         }
-        let inventoryRun = try runner.run("/usr/bin/xcrun", ["xcresulttool", "get", "test-results", "tests", "--path", bundle.path],
+        let tested = metrics.passedTests + metrics.failedTests
+        let totalReported = tested + metrics.skippedTests
+        if tested == 0 && metrics.skippedTests == 0 {
+            return classifyUnconfirmed(zeroTests: true)
+        }
+        let inventoryRun = try runner.run(xcrun, ["xcresulttool", "get", "test-results", "tests", "--path", bundle.path],
                                           at: lane.project, timeout: 30)
         guard inventoryRun.success,
               let testTree = try? JSONDecoder().decode(XcodeTestTree.self, from: Data(inventoryRun.output.utf8))
@@ -344,8 +552,6 @@ struct Backend: Sendable {
             return "xcode:" + id + (node.result == "Skipped" ? ":skipped" : "")
         }.sorted()
         let failures = metrics.testFailures.map { "xcode:" + $0.testIdentifierString }
-        let tested = metrics.passedTests + metrics.failedTests
-        let totalReported = tested + metrics.skippedTests
         if tested == 0 || inventory.isEmpty || inventory.count != totalReported || Set(inventory).count != inventory.count {
             return classifyUnconfirmed()
         }
@@ -354,6 +560,77 @@ struct Backend: Sendable {
             xcodeTrap ? .crashed : .unconfirmed
         let outFailures = state == .crashed && failures.isEmpty ? ["runtime-trap"] : failures.sorted()
         return TestResult(state: state, inventory: inventory, failedTests: outFailures, detail: results.brief)
+    }
+
+    private func enumerateXcodeTests(_ config: XcodeConfiguration, lane: Lane) -> [String] {
+        let container = config.container.hasSuffix(".xcworkspace") ? "-workspace" : "-project"
+        let args = ["xcodebuild", "test-without-building", container, config.container, "-scheme", config.scheme,
+                    "-destination", config.destination, "-derivedDataPath", lane.build.path,
+                    "-enumerate-tests", "-test-enumeration-style", "flat", "-test-enumeration-format", "json"]
+        guard let result = try? runner.run(xcrun, args, at: lane.project, timeout: 30), result.success else {
+            return []
+        }
+        return XcodeFilterGuidance.parseEnumeratedTests(result.output)
+    }
+}
+
+enum XcodeFilterGuidance {
+    static func parseEnumeratedTests(_ output: String) -> [String] {
+        guard let start = output.firstIndex(of: "{"), let end = output.lastIndex(of: "}") else {
+            return []
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: Data(output[start...end].utf8)) else {
+            return []
+        }
+        var found: [String] = []
+        var seen: Set<String> = []
+        func walk(_ node: Any) {
+            if let dict = node as? [String: Any] {
+                if let id = dict["identifier"] as? String, id.contains("/"), seen.insert(id).inserted {
+                    found.append(id)
+                }
+                for key in ["values", "tests", "children", "testPlanConfigurations"] {
+                    if let child = dict[key] { walk(child) }
+                }
+            } else if let array = node as? [Any] {
+                for item in array { walk(item) }
+            }
+        }
+        walk(object)
+        return found.sorted()
+    }
+
+    static func message(filter: String, availableTests: [String], limit: Int = 10) -> String {
+        var lines = ["Filter '\(filter)' matched 0 tests."]
+        let segments = filter.split(separator: "/", omittingEmptySubsequences: false)
+        if segments.count >= 3, let last = segments.last, !last.isEmpty, !last.hasSuffix(")") {
+            lines.append("For Swift Testing methods in xcodebuild -only-testing, include parentheses such as '\(filter)()' or '\(filter)(_:)' (XCTest methods omit parentheses).")
+        }
+        if !availableTests.isEmpty {
+            let ranked = rankCandidates(filter: filter, available: availableTests)
+            let sample = ranked.prefix(limit)
+            let suffix = ranked.count > limit ? " (+\(ranked.count - limit) more)" : ""
+            lines.append("Available test identifiers: " + sample.joined(separator: ", ") + suffix)
+        }
+        return lines.joined(separator: " ")
+    }
+
+    private static func rankCandidates(filter: String, available: [String]) -> [String] {
+        let lowerFilter = filter.lowercased()
+        let prefix = filter.split(separator: "/").dropLast().joined(separator: "/")
+        let target = filter.split(separator: "/").first.map(String.init) ?? ""
+        func score(_ id: String) -> Int {
+            if id.hasPrefix(filter + "(") { return 0 }
+            if id.lowercased().hasPrefix(lowerFilter + "(") { return 1 }
+            if !prefix.isEmpty && id.hasPrefix(prefix + "/") { return 2 }
+            if !target.isEmpty && id.hasPrefix(target + "/") { return 3 }
+            if id.lowercased().contains(lowerFilter) { return 4 }
+            return 5
+        }
+        return available.sorted { a, b in
+            let sa = score(a), sb = score(b)
+            return sa != sb ? sa < sb : a < b
+        }
     }
 }
 

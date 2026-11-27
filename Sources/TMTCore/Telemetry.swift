@@ -15,6 +15,8 @@ final class Telemetry: @unchecked Sendable {
 
     init(_ sink: (@Sendable (String) -> Void)?) { self.sink = sink }
 
+    var hasSink: Bool { sink != nil }
+
     func phase(_ message: String) {
         guard let sink else { return }
         lock.lock()

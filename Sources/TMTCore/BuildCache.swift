@@ -29,7 +29,8 @@ final class BaselineBuildCache {
     }
 
     static func key(workspace: Workspace, config: Configuration) throws -> String {
-        let identity = try Journal.identity(workspace: workspace, configuration: config, candidates: [])
+        let identity = try Journal.identity(workspace: workspace, configuration: config, candidates: [],
+                                            includeTestFilter: false, includeXcodeSDKs: config.xcode != nil)
         let manager = FileManager.default
         guard let entries = manager.enumerator(at: workspace.seed, includingPropertiesForKeys: [.isSymbolicLinkKey]) else {
             throw TMTError("Could not fingerprint build cache input permissions")
@@ -46,9 +47,14 @@ final class BaselineBuildCache {
         return fingerprint([identity] + permissions.sorted())
     }
 
-    init?(location: URL, workspace: Workspace) throws {
+    init?(location: URL, workspace: Workspace, xcode: XcodeConfiguration? = nil) throws {
         let manager = FileManager.default
-        let name = "tmt-swift-v1-" + fingerprint([workspace.original.path, workspace.projectPath])
+        let name: String
+        if let xcode {
+            name = "tmt-xcode-v1-" + fingerprint([workspace.original.path, workspace.projectPath, xcode.container, xcode.scheme, xcode.destination])
+        } else {
+            name = "tmt-swift-v1-" + fingerprint([workspace.original.path, workspace.projectPath])
+        }
         let slot = location.appendingPathComponent(name, isDirectory: true)
         let marker = slot.appendingPathComponent("format")
         try manager.createDirectory(at: location, withIntermediateDirectories: true,

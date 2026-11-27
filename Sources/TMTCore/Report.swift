@@ -274,8 +274,8 @@ public enum Reporting {
             let status = f.status.rawValue
             let cls = f.status == .killed ? "killed" : f.status.gap ? "gap" : f.status.incomplete ? "incomplete" : "other"
             let note = [f.detail.map { String($0.prefix(300)) }, f.status.gap ? c.suggestion : nil].compactMap { $0 }.joined(separator: " — ")
-            rows += "<tr data-status=\"\(htmlEscape(status))\" class=\"\(cls)\">" +
-                "<td><code>\(htmlEscape(c.file)):\(c.line):\(c.column)</code></td>" +
+            rows += "<tr data-id=\"\(htmlEscape(c.id))\" data-status=\"\(htmlEscape(status))\" class=\"\(cls)\">" +
+                "<td><code>\(htmlEscape(c.file)):\(c.line):\(c.column)</code><div class=\"id\"><code>\(htmlEscape(c.id))</code></div></td>" +
                 "<td><span class=\"badge \(cls)\">\(htmlEscape(status))</span></td>" +
                 "<td><code>\(htmlEscape(c.rule))</code></td>" +
                 "<td><code>\(htmlEscape(c.before))</code> &rarr; <code>\(htmlEscape(c.after))</code></td>" +
@@ -298,6 +298,7 @@ public enum Reporting {
         .badge.gap{background:#fff8c5;color:#9a6700}
         .badge.incomplete{background:#ffebe9;color:#cf222e}
         .badge.other{background:#eaeef2;color:#57606a}
+        .id{margin-top:4px;font-size:11px;color:#57606a}
         </style></head><body>
         <h1>targeted-mutation-swift</h1>
         <div class="cards">

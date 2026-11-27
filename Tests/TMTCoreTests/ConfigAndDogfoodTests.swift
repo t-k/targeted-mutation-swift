@@ -218,6 +218,8 @@ import Testing
     #expect(html.contains("&lt;img onerror=alert(1)&gt;"))
     #expect(!html.contains("<script>"))
     #expect(!html.contains("<img onerror"))
+    #expect(html.contains(candidates[0].id))
+    #expect(html.contains(candidates[1].id))
 }
 
 @Test func memberComparisonsAndConditionBooleansReceiveSharedSchema() throws {

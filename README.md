@@ -332,7 +332,7 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 
 | Option | Description |
 | --- | --- |
-| `--filter <PATTERN>` (or `--test`) | Test filter: SwiftPM `--filter` regex or Xcode `-only-testing:` identifier |
+| `--filter <PATTERN>` (or `--test`) | Test filter: SwiftPM `--filter` regex or Xcode `-only-testing:` identifier (e.g. `Target/Suite/testMethod()` or `Target/Suite/testMethod(_:)` for Swift Testing, `Target/TestCase/testMethod` for XCTest) |
 | `--xcode <PATH>` | Analyze a project-relative `.xcodeproj` or `.xcworkspace` on macOS (requires `--scheme`) |
 | `--scheme <NAME>` | Shared Xcode scheme to build and test (requires `--xcode`) |
 | `--destination <DEST>` | Xcode destination specifier (default: `platform=macOS`; requires `--xcode`) |
@@ -341,7 +341,8 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | `-j, --jobs <N>` | Concurrency budget `1...64` for SwiftPM builds and isolated source workers (default: `min(4, cores)`) |
 | `--timeout <SECONDS>` | Per-test-run timeout in `(0, 86400]`s (default: adaptive `clamp(5s + 5×baseline, 10s...120s)`, `120s` for baseline) |
 | `--build-timeout <SECONDS>` | Per-build timeout in `(0, 86400]`s (default: `600`) |
-| `--build-cache <PATH>` | Trusted directory disjoint from `--workspace-root` for reusing validated SwiftPM baseline build artifacts |
+| `--build-cache <PATH>` | Trusted directory disjoint from `--workspace-root` for reusing validated SwiftPM or Xcode baseline build artifacts |
+| `--build-log <PATH>` | Save full build command outputs (with phase headers) to `<PATH>` |
 
 ### Baselines, Checkpoints & Output
 
@@ -351,10 +352,11 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | `--write-baseline <PATH>` | Atomically write current gap and baseline-suppressed candidate IDs to `<PATH>` |
 | `--checkpoint <PATH>` | Persist completed non-incomplete verdicts to a locked journal file (use one file per shard) |
 | `--resume` | Reuse verdicts from `--checkpoint <PATH>` when snapshot, candidates, options, env, and toolchain match |
-| `--format <text\|json\|jsonl\|sarif\|markdown\|html>` | Output format (default: `text`) |
+| `--format <text\|json\|jsonl\|sarif\|markdown\|html>` | Primary output format (default: `text`) |
 | `--min-score <PERCENT>` | Require `killed / (killed + unsuppressed gaps) * 100 >= PERCENT` (`0...100`) to exit `0` |
-| `--out <PATH>` | Write the formatted report atomically to `<PATH>` instead of stdout |
-| `--progress` | Print phase transitions and throttled candidate completion progress to stderr |
+| `--out <PATH>` | Write the primary formatted report atomically to `<PATH>` instead of stdout |
+| `--<format>-out <PATH>` | Also write `text`, `json`, `jsonl`, `sarif`, `markdown`, or `html` to `<PATH>` from the same run (e.g. `--json-out report.json --html-out report.html`) |
+| `--progress` | Print phase transitions, periodic long-build activity/elapsed/timeout heartbeats, and throttled candidate completion progress to stderr |
 | `-h, --help` / `--version` | Show CLI usage or print version |
 
 ---
@@ -369,7 +371,7 @@ See [docs/design/execution.md](docs/design/execution.md) for the execution archi
 2. **Shared test bundle & direct `.xctest` replay (SwiftPM):** Instruments non-overlapping eligible comparison sites—and in `--full` mode, eligible explicit `Int` arithmetic/bitwise and `Bool` logical single-return functions—into one shared build (automatically excluding any file whose instrumented build fails and retrying once so unaffected files still run on the shared route). After verifying that the unactivated control matches the baseline inventory and recording reachability, nearest observed integer values, and operand buckets, each variant is toggled via environment variables (`TMT_SWIFT_RUN_*`) and checked for direct original-vs-mutant divergence (`assertion-gap`) on pure local/parameter comparisons. When `--filter` is unset and direct `.xctest` bundle invocation reproduces the baseline inventory, replays invoke `xctest` (macOS) or the test bundle executable (Linux) directly to skip `swift test` driver overhead.
 3. **Byte-identical deduplication:** Candidates producing the exact same UTF-8 byte edit, schema site, and observation bucket share one evaluation (`reusedFrom` in JSON), while preserving distinct rule identities and per-ID baseline suppressions.
 4. **Isolated source fallback:** Candidates without a shared schema (such as statement/block deletions, Apple-specific edits, `#if` conditional code, closures, or attributed declarations), rejected shared builds, or unactivated shared runs fall back automatically to worker-isolated source builds (`sourceRoutes` records the exact reason).
-5. **Opt-in baseline build cache (`--build-cache`):** Maintains a `flock`-guarded (`0700`) pristine baseline build image per `(workspace, project)` in a directory disjoint from `--workspace-root`. Each run still executes the baseline build and test suite to validate reuse; busy cache slots fall back to a fresh private lane, and non-timeout cached build failures or unconfirmed cached test launches retry from clean artifacts (real test failures or timeouts discard the cached image and fail the baseline).
+5. **Opt-in baseline build cache (`--build-cache`):** Maintains a `flock`-guarded (`0700`) pristine baseline build image per `(workspace, project)` (and per `(container, scheme, destination)` for Xcode) in a directory disjoint from `--workspace-root`. Cache keys fingerprint sources, permissions, dependencies, environment, and toolchain/SDK versions (`xcodebuild -version` and `-showsdks` for Xcode) while remaining reusable across `--filter` changes. Each run still executes the baseline build and test suite to validate reuse; busy cache slots fall back to a fresh private lane, and non-timeout cached build failures or unconfirmed cached test launches retry from clean artifacts (real test failures or timeouts discard the cached image and fail the baseline).
 
 ### Determinism & machine-checked invariants
 

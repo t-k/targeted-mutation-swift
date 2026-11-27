@@ -1,5 +1,10 @@
 import Foundation
 import TMTCore
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 @main
 struct SwiftTMT {
@@ -40,6 +45,7 @@ struct SwiftTMT {
         var format: OutputFormat?
         var project: String?
         var output: URL?
+        var extraOutputs: [(format: OutputFormat, path: URL)] = []
         var baseline: URL?
         var writeBaseline: URL?
         var replayReport: URL?
@@ -120,6 +126,12 @@ struct SwiftTMT {
                 guard let selected = OutputFormat(rawValue: name) else { throw TMTError("Unknown output format: \(name)") }
                 format = selected
             case "--out": output = location(try value())
+            case "--text-out": extraOutputs.append((.text, location(try value())))
+            case "--json-out": extraOutputs.append((.json, location(try value())))
+            case "--jsonl-out": extraOutputs.append((.jsonl, location(try value())))
+            case "--sarif-out": extraOutputs.append((.sarif, location(try value())))
+            case "--markdown-out": extraOutputs.append((.markdown, location(try value())))
+            case "--html-out": extraOutputs.append((.html, location(try value())))
             case "--jobs", "-j":
                 guard let n = Int(try value()), (1...64).contains(n) else { throw TMTError("Set --jobs between 1 and 64") }
                 config.jobs = n; cliSet.insert("jobs")
@@ -132,6 +144,7 @@ struct SwiftTMT {
                 }
                 config.minScore = score; cliSet.insert("min_score")
             case "--build-cache": config.buildCache = location(try value()); cliSet.insert("build_cache")
+            case "--build-log": config.buildLog = location(try value())
             case "--shard":
                 let parts = try value().split(separator: "/", omittingEmptySubsequences: false)
                 guard parts.count == 2, let i = Int(parts[0]), let n = Int(parts[1]), n > 0,
@@ -202,31 +215,56 @@ struct SwiftTMT {
         if config.resume, config.checkpoint == nil { throw TMTError("--resume requires --checkpoint") }
         if config.undoChanges, config.since == nil { throw TMTError("--undo-changes requires --since") }
         if config.audit, config.sourceOnly { throw TMTError("--audit requires the shared execution route") }
-        if config.buildCache != nil, config.xcode != nil || isList { throw TMTError("--build-cache requires SwiftPM analysis") }
-        if let checkpoint = config.checkpoint {
-            func resolvedPath(_ url: URL) -> String {
-                let parent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
-                return parent.appendingPathComponent(url.lastPathComponent).path
-            }
-            let cpPath = resolvedPath(checkpoint)
-            if let output, resolvedPath(output) == cpPath {
-                throw TMTError("--out and --checkpoint must be different files")
-            }
-            if let writeBaseline, resolvedPath(writeBaseline) == cpPath {
-                throw TMTError("--write-baseline and --checkpoint must be different files")
-            }
+        if config.buildCache != nil, isList { throw TMTError("--build-cache is not supported with list") }
+        func resolvedPath(_ url: URL) -> String {
+            let parent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            let full = parent.appendingPathComponent(url.lastPathComponent).path
+            let caseSensitive = (try? parent.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames) ?? true
+            return caseSensitive ? full : full.lowercased()
         }
-        config.excludedOutputPaths = [output, writeBaseline].compactMap { $0 }
+        var claimedOutputs: [(label: String, path: String, inode: String?)] = []
+        func fileInode(_ url: URL) -> String? {
+            var info = stat()
+            guard stat(url.path, &info) == 0 else { return nil }
+            return "\(info.st_dev):\(info.st_ino)"
+        }
+        if let checkpoint = config.checkpoint { claimedOutputs.append(("--checkpoint", resolvedPath(checkpoint), fileInode(checkpoint))) }
+        if let output { claimedOutputs.append(("--out", resolvedPath(output), fileInode(output))) }
+        if let writeBaseline { claimedOutputs.append(("--write-baseline", resolvedPath(writeBaseline), fileInode(writeBaseline))) }
+        if let buildLog = config.buildLog { claimedOutputs.append(("--build-log", resolvedPath(buildLog), fileInode(buildLog))) }
+        for extra in extraOutputs {
+            claimedOutputs.append(("--\(extra.format.rawValue)-out", resolvedPath(extra.path), fileInode(extra.path)))
+        }
+        var seenPaths: [String: String] = [:]
+        var seenInodes: [String: String] = [:]
+        for claim in claimedOutputs {
+            if let existing = seenPaths[claim.path] {
+                throw TMTError("\(existing) and \(claim.label) must be different files")
+            }
+            if let inode = claim.inode, let existing = seenInodes[inode] {
+                throw TMTError("\(existing) and \(claim.label) must be different files")
+            }
+            seenPaths[claim.path] = claim.label
+            if let inode = claim.inode { seenInodes[inode] = claim.label }
+        }
+        config.excludedOutputPaths = ([output, writeBaseline, config.buildLog].compactMap { $0 }) + extraOutputs.map(\.path)
         if let baseline { config.baselineIDs = try Reporting.baseline(from: baseline) }
         if let replayReport { config.replayIDs = try Reporting.replayIDs(Data(contentsOf: replayReport)) }
         let result: Data
         let code: Int32
         if isList {
-            result = try Reporting.candidates(Campaign.preview(config), as: resolvedFormat)
+            let listed = try Campaign.preview(config)
+            result = try Reporting.candidates(listed, as: resolvedFormat)
+            for extra in extraOutputs {
+                try Reporting.candidates(listed, as: extra.format).write(to: extra.path, options: .atomic)
+            }
             code = 0
         } else {
             let report = try Campaign.run(config, progress: resolvedProgress ? writeProgress : nil)
             result = try Reporting.report(report, as: resolvedFormat)
+            for extra in extraOutputs {
+                try Reporting.report(report, as: extra.format).write(to: extra.path, options: .atomic)
+            }
             if let writeBaseline { try Reporting.baseline(report).write(to: writeBaseline, options: .atomic) }
             code = report.exitCode
         }
@@ -261,6 +299,9 @@ struct SwiftTMT {
                                       Enable fixed-width Int boundary suggestions from observations
       --audit                          Cross-check shared results with exact source mutants
       --filter PATTERN                 SwiftPM regex or Xcode test identifier
+                                       Xcode examples: Target/Suite/testMethod() (Swift Testing),
+                                       Target/Suite/testMethod(_:) (parameterized),
+                                       Target/TestCase/testMethod (XCTest)
       --include GLOB / --exclude GLOB  Select source paths relative to PROJECT
       --workspace-root PATH            Snapshot this root for workspace-local dependencies
       --xcode PATH --scheme NAME       Use a project-relative .xcodeproj or .xcworkspace
@@ -270,7 +311,8 @@ struct SwiftTMT {
       --jobs N                         Total SwiftPM build concurrency
       --timeout SECONDS                Test timeout (default 120)
       --build-timeout SECONDS          Build timeout (default 600)
-      --build-cache PATH               Reuse isolated SwiftPM baseline build artifacts
+      --build-cache PATH               Reuse isolated SwiftPM or Xcode baseline build artifacts
+      --build-log PATH                 Save build command output to PATH
 
     CI
       --since REV                      Analyze added and modified lines
@@ -280,9 +322,11 @@ struct SwiftTMT {
       --write-baseline PATH            Write observed survivor IDs
       --checkpoint PATH [--resume]     Persist completed verdicts for identical inputs
       --format text|json|jsonl|sarif|markdown|html
-                                       Select the report format
+                                       Select the primary report format
       --min-score PERCENT              Require killed / (killed + gaps) >= PERCENT (0..100)
-      --out PATH                       Write the report atomically
+      --out PATH                       Write the primary report atomically
+      --<format>-out PATH              Also write text|json|jsonl|sarif|markdown|html to PATH
+                                       (e.g. --json-out report.json --html-out report.html)
       --version                        Print the tool version
 
     EXIT  0 complete, 1 invalid invocation or baseline failure,

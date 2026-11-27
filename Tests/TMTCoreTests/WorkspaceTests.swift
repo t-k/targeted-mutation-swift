@@ -165,3 +165,220 @@ import Testing
     let id2 = try Journal.identity(workspace: ws2, configuration: config, candidates: [])
     #expect(id1 != id2)
 }
+
+#if os(macOS)
+@Test func xcodeBaselineBuildCacheReusesArtifactsInvalidatesOnChangesAndGuidesFilter() throws {
+    let manager = FileManager.default
+    let root = manager.temporaryDirectory.appendingPathComponent("tmt-xcode-cache-\(UUID())", isDirectory: true)
+    defer { try? manager.removeItem(at: root) }
+    let project = root.appendingPathComponent("App", isDirectory: true)
+    let sources = project.appendingPathComponent("Sources", isDirectory: true)
+    try manager.createDirectory(at: sources, withIntermediateDirectories: true)
+    try manager.createDirectory(at: project.appendingPathComponent("App.xcodeproj"), withIntermediateDirectories: true)
+    let source = sources.appendingPathComponent("Rules.swift")
+    try "public func isValid(_ n: Int) -> Bool { return n >= 10 }\n".write(to: source, atomically: true, encoding: .utf8)
+
+    let sdkState = root.appendingPathComponent("sdk.txt")
+    try "iOS 27.2 -sdk iphoneos27.2\n".write(to: sdkState, atomically: true, encoding: .utf8)
+    let toolchainState = root.appendingPathComponent("toolchain.txt")
+    try "/Applications/Xcode-27.2.app/Contents/Developer/usr/bin/xcodebuild\n".write(to: toolchainState, atomically: true, encoding: .utf8)
+    let buildCountFile = root.appendingPathComponent("build-count.txt")
+    try "0".write(to: buildCountFile, atomically: true, encoding: .utf8)
+
+    let mockXcrun = root.appendingPathComponent("xcrun")
+    let script = """
+    #!/bin/sh
+    if [ "$1" = "--find" ] && [ "$2" = "xcodebuild" ]; then
+      cat "\(toolchainState.path)"
+      exit 0
+    fi
+    tool="$1"
+    shift
+    if [ "$tool" = "xcresulttool" ]; then
+      sub="$3"
+      while [ "$#" -gt 0 ]; do
+        if [ "$1" = "--path" ]; then bundle="$2"; shift; fi
+        shift
+      done
+      if [ "$sub" = "summary" ]; then
+        cat "$bundle/summary.json"
+      else
+        cat "$bundle/tests.json"
+      fi
+      exit 0
+    fi
+    if [ "$1" = "-version" ]; then
+      echo "Xcode 27.2"
+      echo "Build version 27B52"
+      exit 0
+    fi
+    if [ "$1" = "-showsdks" ]; then
+      cat "\(sdkState.path)"
+      exit 0
+    fi
+    action="$1"
+    shift
+    derived=""
+    bundle=""
+    only=""
+    enumerate=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -derivedDataPath) derived="$2"; shift ;;
+        -resultBundlePath) bundle="$2"; shift ;;
+        -only-testing:*) only="${1#-only-testing:}" ;;
+        -enumerate-tests) enumerate=1 ;;
+      esac
+      shift
+    done
+    if [ "$action" = "build-for-testing" ]; then
+      count=$(cat "\(buildCountFile.path)")
+      echo $((count + 1)) > "\(buildCountFile.path)"
+      echo "CompileSwift normal arm64 Rules.swift"
+      mkdir -p "$derived/Build/Intermediates.noindex"
+      printf '%s\\n' "$PWD/Sources/Rules.swift" > "$derived/Build/Intermediates.noindex/App.SwiftFileList"
+      if [ -e "$derived/corrupt" ]; then
+        echo "corrupt derived data"
+        exit 65
+      fi
+      if grep -q 'n >= 10' "$PWD/Sources/Rules.swift"; then
+        echo "pass" > "$derived/state"
+      else
+        echo "fail" > "$derived/state"
+      fi
+      exit 0
+    fi
+    if [ "$action" = "test-without-building" ]; then
+      if [ "$enumerate" = "1" ]; then
+        printf '%s\\n' '{"values":[{"tests":[{"identifier":"AppTests/RulesTests/validBoundary()"},{"identifier":"AppTests/RulesTests/otherTest()"}]}]}'
+        exit 0
+      fi
+      mkdir -p "$bundle"
+      if [ "$only" = "AppTests/RulesTests/badDest" ]; then
+        rm -rf "$bundle"
+        echo "xcodebuild: error: Unable to find a destination matching the provided destination specifier"
+        exit 70
+      fi
+      if [ "$only" = "AppTests/RulesTests/validBoundary" ]; then
+        printf '%s\\n' '{"passedTests":0,"failedTests":0,"skippedTests":0,"testFailures":[]}' > "$bundle/summary.json"
+        printf '%s\\n' '{"testNodes":[]}' > "$bundle/tests.json"
+        exit 0
+      fi
+      if [ "$(cat "$derived/state")" = "pass" ]; then
+        printf '%s\\n' '{"passedTests":1,"failedTests":0,"skippedTests":0,"testFailures":[]}' > "$bundle/summary.json"
+        printf '%s\\n' '{"testNodes":[{"nodeType":"Test Case","nodeIdentifier":"AppTests/RulesTests/validBoundary()","result":"Passed"}]}' > "$bundle/tests.json"
+        exit 0
+      else
+        printf '%s\\n' '{"passedTests":0,"failedTests":1,"skippedTests":0,"testFailures":[{"testIdentifierString":"AppTests/RulesTests/validBoundary()"}]}' > "$bundle/summary.json"
+        printf '%s\\n' '{"testNodes":[{"nodeType":"Test Case","nodeIdentifier":"AppTests/RulesTests/validBoundary()","result":"Failed"}]}' > "$bundle/tests.json"
+        exit 1
+      fi
+    fi
+    exit 1
+    """
+    try script.write(to: mockXcrun, atomically: true, encoding: .utf8)
+    try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: mockXcrun.path)
+
+    let cacheDir = root.appendingPathComponent("Cache", isDirectory: true)
+    let buildLog = root.appendingPathComponent("build.log")
+
+    var config = Configuration(project: project, swift: "/unused")
+    config.xcode = XcodeConfiguration(container: "App.xcodeproj", scheme: "App", destination: "platform=iOS Simulator,name=iPhone 17 Pro")
+    config.sourceOnly = true
+    config.jobs = 1
+    config.rules = ["comparison-boundary"]
+    config.filter = "AppTests/RulesTests/validBoundary()"
+    config.buildCache = cacheDir
+    config.buildLog = buildLog
+    config.xcrun = mockXcrun.path
+
+    // 1. Cold run populates cache and writes build log.
+    let cold = try Campaign.run(config)
+    #expect(cold.stats.buildCache == "miss")
+    #expect(cold.counts == ["killed": 1])
+    let logContents = try String(contentsOf: buildLog, encoding: .utf8)
+    #expect(logContents.contains("=== [Building baseline]"))
+    #expect(logContents.contains("CompileSwift normal arm64 Rules.swift"))
+
+    // 2. Warm run hits cache and matches candidate ID, status, and failedTests.
+    let warm = try Campaign.run(config)
+    #expect(warm.stats.buildCache == "hit")
+    #expect(warm.findings.map(\.candidate.id) == cold.findings.map(\.candidate.id))
+    #expect(warm.findings.map(\.status) == cold.findings.map(\.status))
+    #expect(warm.findings.map(\.failedTests) == cold.findings.map(\.failedTests))
+
+    // 3. Changing --filter still reuses the baseline build cache (baseline tests still execute).
+    var otherFilter = config
+    otherFilter.filter = "AppTests/RulesTests"
+    let filterWarm = try Campaign.run(otherFilter)
+    #expect(filterWarm.stats.buildCache == "hit")
+
+    // 4. Corrupting cached DerivedData falls back cleanly to a cold rebuild.
+    let slot = try #require(try manager.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: nil).first)
+    #expect(slot.lastPathComponent.hasPrefix("tmt-xcode-v1-"))
+    try "bad".write(to: slot.appendingPathComponent("baseline/build/corrupt"), atomically: true, encoding: .utf8)
+    let recovered = try Campaign.run(config)
+    #expect(recovered.stats.buildCache == "miss")
+    #expect(recovered.findings.map(\.status) == cold.findings.map(\.status))
+
+    // 5. SDK change invalidates cache; toolchain path change also invalidates cache.
+    try "iOS 28.0 -sdk iphoneos28.0\n".write(to: sdkState, atomically: true, encoding: .utf8)
+    let afterSDKChange = try Campaign.run(config)
+    #expect(afterSDKChange.stats.buildCache == "miss")
+
+    try "/Applications/Xcode-27.2-alt.app/Contents/Developer/usr/bin/xcodebuild\n".write(to: toolchainState, atomically: true, encoding: .utf8)
+    let afterToolchainChange = try Campaign.run(config)
+    #expect(afterToolchainChange.stats.buildCache == "miss")
+
+    // 5b. Public API buildLog inside project directory is excluded from snapshot and keeps cache hit.
+    var inProjectLog = config
+    inProjectLog.buildLog = project.appendingPathComponent("inside-build.log")
+    let warmWithInProjectLog = try Campaign.run(inProjectLog)
+    #expect(warmWithInProjectLog.stats.buildCache == "hit")
+
+    // 6. Filter missing Swift Testing parentheses surfaces actionable guidance and enumerated tests.
+    var badFilter = config
+    badFilter.buildCache = nil
+    badFilter.filter = "AppTests/RulesTests/validBoundary"
+    do {
+        _ = try Campaign.run(badFilter)
+        Issue.record("Expected baseline test failure for 0-test filter")
+    } catch {
+        let desc = String(describing: error)
+        #expect(desc.contains("Filter 'AppTests/RulesTests/validBoundary' matched 0 tests."))
+        #expect(desc.contains("AppTests/RulesTests/validBoundary()"))
+        #expect(desc.contains("Available test identifiers:"))
+    }
+
+    // 7. Launch/destination error where xcresulttool fails does NOT misdiagnose as 0-test filter match.
+    var launchErr = config
+    launchErr.buildCache = nil
+    launchErr.filter = "AppTests/RulesTests/badDest"
+    do {
+        _ = try Campaign.run(launchErr)
+        Issue.record("Expected baseline test failure for launch error")
+    } catch {
+        let desc = String(describing: error)
+        #expect(!desc.contains("matched 0 tests."))
+        #expect(desc.contains("Unable to find a destination"))
+    }
+
+    // 8. Hard-linked checkpoint and buildLog conflict fails without truncating the checkpoint.
+    let cp = root.appendingPathComponent("checkpoint.jsonl")
+    let cpLink = root.appendingPathComponent("checkpoint-link.log")
+    try "existing-checkpoint-content\n".write(to: cp, atomically: true, encoding: .utf8)
+    try manager.linkItem(at: cp, to: cpLink)
+    var conflictCfg = config
+    conflictCfg.buildCache = nil
+    conflictCfg.checkpoint = cp
+    conflictCfg.buildLog = cpLink
+    #expect(throws: TMTError.self) { _ = try Campaign.run(conflictCfg) }
+    #expect(try String(contentsOf: cp, encoding: .utf8) == "existing-checkpoint-content\n")
+
+    // 9. Empty/failing --find xcodebuild falls back to unavailable cache instead of reusing stale artifacts.
+    try "".write(to: toolchainState, atomically: true, encoding: .utf8)
+    let fallbackRun = try Campaign.run(config)
+    #expect(fallbackRun.stats.buildCache == "unavailable")
+    #expect(fallbackRun.counts == ["killed": 1])
+}
+#endif

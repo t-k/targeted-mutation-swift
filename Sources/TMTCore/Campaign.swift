@@ -28,11 +28,14 @@ public struct Configuration: Sendable {
     public var timeout: Double? = nil
     public var buildTimeout: Double = 600
     public var buildCache: URL?
+    public var buildLog: URL? = nil
     public var baselineIDs: Set<String> = []
     public var checkpoint: URL?
     public var resume = false
     public var minScore: Double? = nil
     public var excludedOutputPaths: [URL] = []
+    var xcrun: String = "/usr/bin/xcrun"
+    var buildProgressInterval: Double = 15.0
 
     public init(project: URL, swift: String) {
         self.project = project
@@ -50,7 +53,7 @@ public enum Campaign {
         let telemetry = Telemetry(progress)
         telemetry.phase("Creating workspace snapshot")
         let workspace = try telemetry.measure("snapshot") {
-            let excluded = (config.checkpoint.map { [$0] } ?? []) + config.excludedOutputPaths
+            let excluded = (config.checkpoint.map { [$0] } ?? []) + (config.buildLog.map { [$0] } ?? []) + config.excludedOutputPaths
             return try Workspace(project: config.project, workspace: config.workspace ?? config.project, excludingPaths: excluded)
         }
         do {
@@ -128,7 +131,6 @@ public enum Campaign {
 
     private static func evaluate(_ config: Configuration, workspace: Workspace, started: ContinuousClock.Instant,
                                  telemetry: Telemetry) throws -> Report {
-        if config.buildCache != nil, config.xcode != nil { throw TMTError("--build-cache requires SwiftPM analysis") }
         let cacheLocation = try config.buildCache.map { try BaselineBuildCache.location($0, outside: workspace.original) }
         let project = workspace.projectPath.isEmpty ? workspace.seed : workspace.seed.appendingPathComponent(workspace.projectPath)
         telemetry.phase("Discovering mutations")
@@ -140,6 +142,7 @@ public enum Campaign {
             let key = try Journal.identity(workspace: workspace, configuration: config, candidates: selection.candidates)
             journal = try Journal(url: path, key: key, resume: config.resume)
         } else { journal = nil }
+        let buildLogWriter = try config.buildLog.map { try BuildLogWriter(url: $0) }
         var pending: [Candidate] = []
         for item in selection.candidates {
             if let reason = item.suppression {
@@ -176,7 +179,8 @@ public enum Campaign {
 
         let initialTimeout = config.timeout ?? 120
         var backend = Backend(swift: config.swift, xcode: config.xcode, filter: config.filter, buildTimeout: config.buildTimeout,
-                              testTimeout: initialTimeout, buildJobs: max(1, min(config.jobs, 8)), swiftBuildSystem: config.swiftBuildSystem)
+                              testTimeout: initialTimeout, buildJobs: max(1, min(config.jobs, 8)), swiftBuildSystem: config.swiftBuildSystem,
+                              xcrun: config.xcrun, buildLog: buildLogWriter, heartbeatInterval: config.buildProgressInterval)
         var normalInventory: [String] = []
         var reusableLane: Lane?
         var cache: BaselineBuildCache?
@@ -186,7 +190,7 @@ public enum Campaign {
             var cacheKey: String?
             if let cacheLocation {
                 do {
-                    cache = try BaselineBuildCache(location: cacheLocation, workspace: workspace)
+                    cache = try BaselineBuildCache(location: cacheLocation, workspace: workspace, xcode: config.xcode)
                     if let cache {
                         let prepared = try telemetry.measure("baseline-cache-prepare") {
                             let key = try BaselineBuildCache.key(workspace: workspace, config: config)
@@ -208,7 +212,7 @@ public enum Campaign {
             func buildBaseline() throws -> CommandResult {
                 telemetry.phase("Building baseline")
                 stats.builds += 1
-                return try telemetry.measure("baseline-build") { try backend.build(control) }
+                return try telemetry.measure("baseline-build") { try backend.build(control, phase: "Building baseline", telemetry: telemetry) }
             }
             func useColdArtifacts() throws {
                 cache?.discardImage()
@@ -225,7 +229,7 @@ public enum Campaign {
             }
             var lastBaselineTestSeconds: Double = 0
             func testBaseline() throws -> TestResult {
-                telemetry.phase(config.xcode == nil ? "Running baseline tests" : "Building and testing Xcode baseline")
+                telemetry.phase(config.xcode == nil ? "Running baseline tests" : "Running Xcode baseline tests")
                 let testStart = ContinuousClock.now
                 let res = try telemetry.measure(config.xcode == nil ? "baseline-test" : "baseline-xcode") {
                     try backend.test(control)
@@ -240,7 +244,7 @@ public enum Campaign {
                 build = try buildBaseline()
             }
             guard build.success else { throw TMTError("Baseline build failed: \(build.brief)") }
-            if config.xcode == nil { stageBaseline() }
+            stageBaseline()
             var suite = try testBaseline()
             if suite.state != .passed, stats.buildCache == "hit" {
                 cache?.discardImage()
@@ -257,7 +261,8 @@ public enum Campaign {
                 let adaptive = max(10.0, min(120.0, 5.0 + 5.0 * lastBaselineTestSeconds))
                 backend = Backend(swift: backend.swift, xcode: backend.xcode, filter: backend.filter,
                                   buildTimeout: backend.buildTimeout, testTimeout: adaptive,
-                                  buildJobs: backend.buildJobs, swiftBuildSystem: backend.swiftBuildSystem)
+                                  buildJobs: backend.buildJobs, swiftBuildSystem: backend.swiftBuildSystem,
+                                  xcrun: backend.xcrun, buildLog: backend.buildLog, heartbeatInterval: backend.heartbeatInterval)
             }
             if staged {
                 do { try cache?.publish() }
@@ -284,7 +289,7 @@ public enum Campaign {
                 }
                 if !variants.isEmpty {
                     telemetry.phase("Building shared test bundle")
-                    var build = try telemetry.measure("shared-build") { try backend.build(shared) }
+                    var build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Building shared test bundle", telemetry: telemetry) }
                     stats.builds += 1
                     var instrumentedFiles = Set(variants.values.map { $0.candidate.file })
                     if !build.success, !build.timedOut, !Interruptions.requested, instrumentedFiles.count > 1 {
@@ -304,7 +309,7 @@ public enum Campaign {
                             instrumentedFiles = Set(variants.values.map { $0.candidate.file })
                             if !variants.isEmpty {
                                 telemetry.phase("Retrying shared test bundle after excluding \(failing.count) file(s)")
-                                build = try telemetry.measure("shared-build") { try backend.build(shared) }
+                                build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Retrying shared test bundle", telemetry: telemetry) }
                                 stats.builds += 1
                             }
                         }
@@ -432,7 +437,8 @@ public enum Campaign {
             let reasons = sourceReasons
             let oracleBackend = Backend(swift: backend.swift, xcode: backend.xcode, filter: backend.filter,
                                         buildTimeout: backend.buildTimeout, testTimeout: backend.testTimeout,
-                                        buildJobs: max(1, config.jobs / workerCount), swiftBuildSystem: backend.swiftBuildSystem)
+                                        buildJobs: max(1, config.jobs / workerCount), swiftBuildSystem: backend.swiftBuildSystem,
+                                        xcrun: backend.xcrun, buildLog: backend.buildLog, heartbeatInterval: backend.heartbeatInterval)
             DispatchQueue.concurrentPerform(iterations: workers.count) { worker in
                 while let item = output.next() {
                     guard !Interruptions.requested, let source = selection.sources[item.file] else {
@@ -532,7 +538,7 @@ public enum Campaign {
             guard current == source.text else { throw TMTError("Source checkout changed between mutants") }
             let mutated = try item.applying(to: source.text)
             try mutated.write(to: file, atomically: true, encoding: .utf8)
-            let build = try telemetry.measure("source-build") { try backend.build(lane) }
+            let build = try telemetry.measure("source-build") { try backend.build(lane, phase: "Building source mutant \(item.file):\(item.line)", telemetry: telemetry) }
             if !build.success {
                 result = Finding(item, BuildClassifier.verdict(build, file: item.file, projectRoot: lane.project), "source-build", build.brief)
             } else {
