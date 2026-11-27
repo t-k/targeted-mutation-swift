@@ -24,37 +24,84 @@ struct Observations: Sendable {
     func integer(_ site: String) -> Set<String> {
         Set(["below", "left", "equal", "right", "above"].filter { events.contains("i-\(site)-\($0)") })
     }
+    func hasNonInt(_ site: String) -> Bool {
+        events.contains("i-\(site)-non-int")
+    }
+    func logical(_ site: String) -> Set<String> {
+        Set(["0", "10", "11", "1", "01", "00"].filter { events.contains("l-\(site)-\($0)") })
+    }
+    func integerResults(_ site: String) -> Set<String> {
+        Set(["0", "1", "m1", "other"].filter { events.contains("iv-\(site)-\($0)") })
+    }
     func marginOverflows(_ site: String, lowered: Bool) -> Bool {
         events.contains(lowered ? "i-\(site)-ovf-lo" : "i-\(site)-ovf-hi")
     }
-    func nearestSummary(_ site: String, relative: Bool) -> String? {
-        guard events.contains("m-\(site)"),
-              let raw = try? String(contentsOf: root.appendingPathComponent("m-\(site)"), encoding: .utf8) else {
-            return nil
+    func nearestBounds(_ site: String) -> (below: Int?, equal: Bool, above: Int?)? {
+        let exact = "m-\(site)"
+        let prefix = "m-\(site)-"
+        let files = events.filter { $0 == exact || $0.hasPrefix(prefix) }.sorted()
+        guard !files.isEmpty else { return nil }
+        var below: Int?
+        var equal = false
+        var above: Int?
+        var anyValid = false
+        for file in files {
+            guard let raw = try? String(contentsOf: root.appendingPathComponent(file), encoding: .utf8) else { return nil }
+            let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "|", omittingEmptySubsequences: false)
+            guard parts.count == 3 else { return nil }
+            let b = parts[0].isEmpty ? nil : Int(parts[0])
+            let a = parts[2].isEmpty ? nil : Int(parts[2])
+            if (!parts[0].isEmpty && b == nil) || (!parts[2].isEmpty && a == nil) { return nil }
+            anyValid = true
+            if let b, below.map({ b > $0 }) ?? true { below = b }
+            if parts[1] == "1" { equal = true }
+            if let a, above.map({ a < $0 }) ?? true { above = a }
         }
-        let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "|", omittingEmptySubsequences: false)
-        guard parts.count == 3 else { return nil }
+        return anyValid ? (below, equal, above) : nil
+    }
+    func nearestSummary(_ site: String, relative: Bool) -> String? {
+        guard let bounds = nearestBounds(site) else { return nil }
         var values: [String] = []
-        if !parts[0].isEmpty { values.append(String(parts[0])) }
-        if parts[1] == "1" { values.append(relative ? "0" : "equal") }
-        if !parts[2].isEmpty { values.append(String(parts[2])) }
+        if let below = bounds.below { values.append(String(below)) }
+        if bounds.equal { values.append(relative ? "0" : "equal") }
+        if let above = bounds.above { values.append(String(above)) }
         guard !values.isEmpty else { return nil }
         let label = relative ? "nearest observed lhs - rhs" : "nearest observed values"
         return "\(label): \(values.joined(separator: ", "))"
     }
 }
 
+enum ObservationDecision: Equatable, Sendable {
+    case inputGap(String)
+    case distinguished
+    case uncertified
+}
+
+struct CanonicalComparison: Hashable, Sendable {
+    let site: String
+    let op: String
+    let threshold: Int
+}
+
 enum Observation {
     static func distinguishingBucket(for candidate: Candidate) -> String? {
+        guard let buckets = distinguishingBuckets(for: candidate), buckets.count == 1 else { return nil }
+        return buckets.first
+    }
+
+    static func distinguishingBuckets(for candidate: Candidate) -> Set<String>? {
         guard let site = candidate.schema, site.threshold != nil || site.rightOperand != nil else { return nil }
-        if candidate.rule == "comparison-boundary" { return "equal" }
+        if candidate.rule == "comparison-boundary" { return ["equal"] }
+        if candidate.rule == "comparison-operator" {
+            return operatorDiffBuckets(from: site.comparisonOperator, to: candidate.after)
+        }
         if candidate.rule == "comparison-margin" {
             let lowered = candidate.after.hasSuffix(" - 1)")
             let raised = candidate.after.hasSuffix(" + 1)")
             guard lowered || raised else { return nil }
             switch site.comparisonOperator {
-            case "<", ">=": return lowered ? "left" : "equal"
-            case "<=", ">": return lowered ? "equal" : "right"
+            case "<", ">=": return [lowered ? "left" : "equal"]
+            case "<=", ">": return [lowered ? "equal" : "right"]
             default: return nil
             }
         }
@@ -63,9 +110,249 @@ enum Observation {
             return nil
         }
         switch site.comparisonOperator {
-        case "<", ">=": return alternative < value ? "left" : "equal"
-        case "<=", ">": return alternative < value ? "equal" : "right"
+        case "<", ">=": return [alternative < value ? "left" : "equal"]
+        case "<=", ">": return [alternative < value ? "equal" : "right"]
         default: return nil
+        }
+    }
+
+    static func operatorDiffBuckets(from original: String, to mutated: String) -> Set<String>? {
+        func truth(_ op: String) -> (Bool, Bool, Bool)? {
+            switch op {
+            case "<": (true, false, false)
+            case "<=": (true, true, false)
+            case ">": (false, false, true)
+            case ">=": (false, true, true)
+            case "==": (false, true, false)
+            case "!=": (true, false, true)
+            default: nil
+            }
+        }
+        guard let a = truth(original), let b = truth(mutated) else { return nil }
+        var buckets: Set<String> = []
+        if a.0 != b.0 { buckets.formUnion(["below", "left"]) }
+        if a.1 != b.1 { buckets.insert("equal") }
+        if a.2 != b.2 { buckets.formUnion(["right", "above"]) }
+        return buckets.isEmpty ? nil : buckets
+    }
+
+    static func canonicalComparison(for candidate: Candidate, siteKey: String) -> CanonicalComparison? {
+        guard let site = candidate.schema, site.resolvedKind == .comparison,
+              let rhsText = site.threshold,
+              let rhs = Int(rhsText.replacingOccurrences(of: "_", with: "")) else { return nil }
+        let op: String
+        let threshold: Int
+        switch candidate.rule {
+        case "comparison-boundary", "comparison-negation", "comparison-operator":
+            op = candidate.after
+            threshold = rhs
+        case "condition-negation":
+            let complements = ["<": ">=", "<=": ">", ">": "<=", ">=": "<", "==": "!=", "!=": "=="]
+            guard let comp = complements[site.comparisonOperator] else { return nil }
+            op = comp
+            threshold = rhs
+        case "integer-threshold", "integer-literal":
+            guard let alt = Int(candidate.after.replacingOccurrences(of: "_", with: "")) else { return nil }
+            op = site.comparisonOperator
+            threshold = alt
+        default:
+            return nil
+        }
+        switch op {
+        case ">":
+            let (next, overflow) = threshold.addingReportingOverflow(1)
+            return overflow ? CanonicalComparison(site: siteKey, op: ">", threshold: threshold)
+                            : CanonicalComparison(site: siteKey, op: ">=", threshold: next)
+        case "<=":
+            let (next, overflow) = threshold.addingReportingOverflow(1)
+            return overflow ? CanonicalComparison(site: siteKey, op: "<=", threshold: threshold)
+                            : CanonicalComparison(site: siteKey, op: "<", threshold: next)
+        case "<", ">=", "==", "!=":
+            return CanonicalComparison(site: siteKey, op: op, threshold: threshold)
+        default:
+            return nil
+        }
+    }
+
+    static func evaluate(candidate: Candidate, siteKey: String, observations: Observations,
+                         assumeStandardIntegerOperators: Bool, replayFallback: Bool = false) -> ObservationDecision {
+        guard let site = candidate.schema else { return .uncertified }
+        let kind = site.resolvedKind
+        let prefix = replayFallback ? "No baseline test" : "No test"
+
+        // 1. Integer comparison rules
+        if kind == .comparison, site.threshold != nil || site.rightOperand != nil {
+            let operands = observations.integer(siteKey)
+            let isPureInt = assumeStandardIntegerOperators && !operands.isEmpty && !observations.hasNonInt(siteKey)
+            if isPureInt {
+                if let buckets = distinguishingBuckets(for: candidate) {
+                    let marginOverflow = candidate.rule == "comparison-margin" &&
+                        observations.marginOverflows(siteKey, lowered: candidate.after.hasSuffix(" - 1)"))
+                    if !marginOverflow {
+                        if operands.isDisjoint(with: buckets) {
+                            let isRelative = site.rightOperand != nil
+                            let nearest = observations.nearestSummary(siteKey, relative: isRelative)
+                            let detail = nearest.map { "\(prefix) exercised the distinguishing integer input (\($0))." } ??
+                                "\(prefix) exercised the distinguishing integer input."
+                            return .inputGap(detail)
+                        }
+                        return .distinguished
+                    }
+                } else if candidate.rule == "integer-literal", let rhsText = site.threshold,
+                          let rhs = Int(rhsText.replacingOccurrences(of: "_", with: "")),
+                          let alt = Int(candidate.after.replacingOccurrences(of: "_", with: "")),
+                          alt != rhs,
+                          let bounds = observations.nearestBounds(siteKey) {
+                    let decision = evaluateIntegerLiteralInterval(op: site.comparisonOperator, rhs: rhs, alt: alt, bounds: bounds)
+                    if let distinguished = decision {
+                        if !distinguished {
+                            let nearest = observations.nearestSummary(siteKey, relative: false)
+                            let detail = nearest.map { "\(prefix) exercised an integer input between \(min(rhs, alt)) and \(max(rhs, alt)) (\($0))." } ??
+                                "\(prefix) exercised an integer input distinguishing \(rhs) from \(alt)."
+                            return .inputGap(detail)
+                        }
+                        return .distinguished
+                    }
+                }
+            }
+        }
+
+        // 2. Boolean constant replacements (condition-constant, comparison-constant, Bool return-value)
+        if ["condition-constant", "comparison-constant", "return-value"].contains(candidate.rule),
+           (candidate.after == "true" || candidate.after == "false"),
+           kind != .scalarInt, kind != .ternary, kind != .nilCoalescing {
+            let results = observations.results(siteKey)
+            guard !results.isEmpty else { return .uncertified }
+            let pure: Bool
+            switch kind {
+            case .comparison:
+                pure = assumeStandardIntegerOperators && !observations.integer(siteKey).isEmpty && !observations.hasNonInt(siteKey)
+            case .logical:
+                pure = site.pureLeft == true && site.pureRight == true
+            case .booleanCondition:
+                pure = site.pureLeft == true
+            default:
+                pure = false
+            }
+            if pure {
+                let needed = candidate.after == "false"
+                if !results.contains(needed) {
+                    return .inputGap("\(prefix) observed \(needed) for this pure boolean expression.")
+                }
+                return .distinguished
+            }
+        }
+
+        // 3. Logical operator and operand rules
+        if kind == .logical, candidate.rule == "logical-operator" || candidate.rule == "logical-operand" {
+            let observed = observations.logical(siteKey)
+            guard !observed.isEmpty else { return .uncertified }
+            let op = site.comparisonOperator
+            let check: (pure: Bool, buckets: Set<String>, label: String)?
+            if candidate.rule == "logical-operator" {
+                if op == "&&" {
+                    check = (site.pureRight == true, ["0", "10"], "false on either operand of &&")
+                } else if op == "||" {
+                    check = (site.pureRight == true, ["1", "01"], "true on either operand of ||")
+                } else { check = nil }
+            } else {
+                let keptLeft = site.leftText.map { candidate.after == "(\($0))" } ?? false
+                let keptRight = site.rightText.map { candidate.after == "(\($0))" } ?? false
+                if keptLeft && keptRight {
+                    // Identical operands: keeping either operand is equivalent to a && a or a || a when pure.
+                    check = (site.pureLeft == true && site.pureRight == true, [], "differing operands")
+                } else if keptLeft {
+                    check = op == "&&"
+                        ? (site.pureRight == true, ["10"], "true && false")
+                        : (site.pureRight == true, ["01"], "false || true")
+                } else if keptRight {
+                    check = op == "&&"
+                        ? (site.pureLeft == true, ["0"], "false on the left operand of &&")
+                        : (site.pureLeft == true, ["1"], "true on the left operand of ||")
+                } else { check = nil }
+            }
+            if let check, check.pure {
+                if observed.isDisjoint(with: check.buckets) {
+                    return .inputGap("\(prefix) observed \(check.label).")
+                }
+                return .distinguished
+            }
+        }
+
+        // 4. Ternary branch selection
+        if kind == .ternary, candidate.rule == "ternary-branch", site.pureLeft == true {
+            let results = observations.results(siteKey)
+            guard !results.isEmpty else { return .uncertified }
+            let alwaysThen = site.leftText.map { candidate.after == "(\($0))" } ?? false
+            let alwaysElse = site.rightText.map { candidate.after == "(\($0))" } ?? false
+            if alwaysThen && !alwaysElse {
+                if !results.contains(false) {
+                    return .inputGap("\(prefix) observed the ternary condition evaluating to false.")
+                }
+                return .distinguished
+            }
+            if alwaysElse && !alwaysThen {
+                if !results.contains(true) {
+                    return .inputGap("\(prefix) observed the ternary condition evaluating to true.")
+                }
+                return .distinguished
+            }
+        }
+
+        // 5. Nil-coalescing fallback
+        if kind == .nilCoalescing, candidate.rule == "nil-coalescing-fallback", site.pureLeft == true {
+            let results = observations.results(siteKey)
+            guard !results.isEmpty else { return .uncertified }
+            if !results.contains(true) {
+                return .inputGap("\(prefix) observed a non-nil left operand for ??.")
+            }
+            return .distinguished
+        }
+
+        // 6. Scalar Int return-value
+        if kind == .scalarInt, candidate.rule == "return-value", assumeStandardIntegerOperators {
+            let results = observations.integerResults(siteKey)
+            guard !results.isEmpty else { return .uncertified }
+            let tag: String? = switch candidate.after {
+            case "0": "0"
+            case "1": "1"
+            case "-1": "m1"
+            default: nil
+            }
+            if let tag {
+                if results == [tag] {
+                    return .inputGap("\(prefix) observed an integer return value different from \(candidate.after).")
+                }
+                return .distinguished
+            }
+        }
+
+        return .uncertified
+    }
+
+    private static func evaluateIntegerLiteralInterval(
+        op: String, rhs: Int, alt: Int, bounds: (below: Int?, equal: Bool, above: Int?)
+    ) -> Bool? {
+        if alt < rhs {
+            switch op {
+            case "<", ">=": return bounds.below.map { $0 >= alt } ?? false
+            case "<=", ">": return bounds.equal || (bounds.below.map { $0 > alt } ?? false)
+            case "==", "!=":
+                if bounds.equal || bounds.below == alt { return true }
+                if bounds.below == nil || bounds.below! < alt { return false }
+                return nil
+            default: return nil
+            }
+        } else {
+            switch op {
+            case "<", ">=": return bounds.equal || (bounds.above.map { $0 < alt } ?? false)
+            case "<=", ">": return bounds.above.map { $0 <= alt } ?? false
+            case "==", "!=":
+                if bounds.equal || bounds.above == alt { return true }
+                if bounds.above == nil || bounds.above! > alt { return false }
+                return nil
+            default: return nil
+            }
         }
     }
 }
@@ -89,34 +376,77 @@ enum Instrumentation {
                 guard !original.contains(where: \.isNewline), !original.contains("//"), !original.contains("/*") else { continue }
                 let key = "\(index)_\(site.start)"
                 let first = counter
-                var cases = ""
-                let type = site.integerResult == true ? "Int" : "Bool"
-                let record = site.integerResult == true ? "recordInteger" : "record"
-                let trackDivergence = site.integerResult != true &&
-                    site.integerParameter != nil &&
-                    !["&&", "||"].contains(site.comparisonOperator)
-                for option in options {
-                    let new = try replacing(in: original, range: (option.start - site.start)..<(option.end - site.start),
-                                            expected: option.before, with: option.after)
-                    let variant = Variant(candidate: option, selector: counter, site: key)
-                    if trackDivergence {
-                        cases += "case \(counter): return \(prefix).recordMutant(\"\(key)\", original: (\(original)), mutated: (\(new))); "
-                    } else {
-                        cases += "case \(counter): return \(prefix).\(record)(\"\(key)\", (\(new))); "
+                let kind = site.resolvedKind
+                let replacement: String
+                if kind == .ternary, let condText = site.conditionText, let thenText = site.leftText, let elseText = site.rightText {
+                    var thenV = -1
+                    var elseV = -1
+                    var swapV = -1
+                    for option in options {
+                        let variant = Variant(candidate: option, selector: counter, site: key)
+                        if option.rule == "ternary-branch", option.after == "(\(thenText))", thenV == -1 {
+                            thenV = counter
+                        } else if option.rule == "ternary-branch", option.after == "(\(elseText))", elseV == -1 {
+                            elseV = counter
+                        } else if option.rule == "ternary-swap", swapV == -1 {
+                            swapV = counter
+                        } else {
+                            continue
+                        }
+                        variants[option.id] = variant
+                        counter += 1
                     }
-                    variants[option.id] = variant
-                    counter += 1
+                    guard counter > first else { continue }
+                    replacement = "\(prefix).ternary(\"\(key)\", \(first), \(counter), thenVariant: \(thenV), elseVariant: \(elseV), swapVariant: \(swapV), condition: { (\(condText)) }, then: { (\(thenText)) }, otherwise: { (\(elseText)) })"
+                } else if kind == .nilCoalescing, let leftText = site.leftText, let rightText = site.rightText {
+                    var fallbackV = -1
+                    for option in options where option.rule == "nil-coalescing-fallback" && fallbackV == -1 {
+                        variants[option.id] = Variant(candidate: option, selector: counter, site: key)
+                        fallbackV = counter
+                        counter += 1
+                    }
+                    guard counter > first else { continue }
+                    replacement = "\(prefix).nilCoalescing(\"\(key)\", \(first), \(counter), fallbackVariant: \(fallbackV), left: { (\(leftText)) }, right: { (\(rightText)) })"
+                } else {
+                    var cases = ""
+                    let type = kind == .scalarInt ? "Int" : "Bool"
+                    let record = kind == .scalarInt ? "recordInteger" : "record"
+                    let trackBoolDivergence = kind != .scalarInt && (
+                        site.integerParameter != nil ||
+                        (kind == .booleanCondition && site.pureLeft == true) ||
+                        (kind == .logical && site.pureLeft == true && site.pureRight == true)
+                    )
+                    for option in options {
+                        let new = try replacing(in: original, range: (option.start - site.start)..<(option.end - site.start),
+                                                expected: option.before, with: option.after)
+                        let variant = Variant(candidate: option, selector: counter, site: key)
+                        if trackBoolDivergence {
+                            cases += "case \(counter): return \(prefix).recordMutant(\"\(key)\", original: (\(original)), mutated: (\(new))); "
+                        } else {
+                            cases += "case \(counter): return \(prefix).\(record)(\"\(key)\", (\(new))); "
+                        }
+                        variants[option.id] = variant
+                        counter += 1
+                    }
+                    let observe: String
+                    if let lhs = site.integerParameter, let rhs = site.threshold {
+                        observe = "if \(prefix).tracksOperands { \(prefix).observe(\"\(key)\", (\(lhs)), (\(rhs)), relative: false) }; "
+                    } else if let lhs = site.integerParameter, let rhs = site.rightOperand {
+                        observe = "if \(prefix).tracksOperands { \(prefix).observe(\"\(key)\", (\(lhs)), (\(rhs)), relative: true) }; "
+                    } else { observe = "" }
+                    let baselineReturn: String
+                    if kind == .logical, let leftText = site.leftText, let rightText = site.rightText {
+                        let helper = site.comparisonOperator == "&&" ? "recordLogicalAnd" : "recordLogicalOr"
+                        baselineReturn = "return \(prefix).\(helper)(\"\(key)\", (\(leftText)), (\(rightText)))"
+                    } else {
+                        baselineReturn = "\(observe)return \(prefix).\(record)(\"\(key)\", (\(original)))"
+                    }
+                    let start = "({ () -> Swift.\(type) in switch \(prefix).pick(\"\(key)\", \(first), \(counter)) { "
+                    let end = "default: \(baselineReturn) } }())"
+                    replacement = start + cases + end
                 }
-                let observe: String
-                if let lhs = site.integerParameter, let rhs = site.threshold {
-                    observe = "if \(prefix).tracksOperands { \(prefix).observe(\"\(key)\", (\(lhs)), (\(rhs)), relative: false) }; "
-                } else if let lhs = site.integerParameter, let rhs = site.rightOperand {
-                    observe = "if \(prefix).tracksOperands { \(prefix).observe(\"\(key)\", (\(lhs)), (\(rhs)), relative: true) }; "
-                } else { observe = "" }
-                let start = "({ () -> Swift.\(type) in switch \(prefix).pick(\"\(key)\", \(first), \(counter)) { "
-                let end = "default: \(observe)return \(prefix).\(record)(\"\(key)\", (\(original))) } }())"
                 output += map.bytes[cursor..<site.start]
-                output += (start + cases + end).utf8
+                output += replacement.utf8
                 cursor = site.end
             }
             if cursor > 0 {
@@ -170,7 +500,7 @@ enum Instrumentation {
                 let eq = entry.equal ? "1" : "0"
                 let hi = entry.above.map(Swift.String.init) ?? ""
                 let payload = (lo + "|" + eq + "|" + hi).data(using: .utf8)
-                let path = directory + "/m-" + site
+                let path = directory + "/m-" + site + "-" + Swift.String(Foundation.ProcessInfo.processInfo.processIdentifier)
                 if !Foundation.FileManager.default.createFile(atPath: path, contents: payload) {
                     Swift.fatalError("Could not write targeted-mutation-swift trace")
                 }
@@ -202,12 +532,98 @@ enum Instrumentation {
         }
 
         static func recordInteger(_ site: Swift.String, _ value: Swift.Int) -> Swift.Int {
-            if active == 0, let directory { state.emit("r-" + site, in: directory) }
+            if active == 0, let directory {
+                state.emit("r-" + site, in: directory)
+                let tag: Swift.String = value == 0 ? "0" : value == 1 ? "1" : value == -1 ? "m1" : "other"
+                state.emit("iv-" + site + "-" + tag, in: directory)
+            }
             return value
         }
 
+        static func recordLogicalAnd(_ site: Swift.String, _ left: Swift.Bool, _ right: @autoclosure () -> Swift.Bool) -> Swift.Bool {
+            if !left {
+                if let directory, active == 0 || watching == site {
+                    if active == 0 {
+                        state.emit("r-" + site, in: directory)
+                        state.emit("l-" + site + "-0", in: directory)
+                    }
+                    state.emit("v-" + site + "-0", in: directory)
+                }
+                return false
+            }
+            let rhs = right()
+            if let directory, active == 0 || watching == site {
+                if active == 0 {
+                    state.emit("r-" + site, in: directory)
+                    state.emit("l-" + site + (rhs ? "-11" : "-10"), in: directory)
+                }
+                state.emit("v-" + site + (rhs ? "-1" : "-0"), in: directory)
+            }
+            return rhs
+        }
+
+        static func recordLogicalOr(_ site: Swift.String, _ left: Swift.Bool, _ right: @autoclosure () -> Swift.Bool) -> Swift.Bool {
+            if left {
+                if let directory, active == 0 || watching == site {
+                    if active == 0 {
+                        state.emit("r-" + site, in: directory)
+                        state.emit("l-" + site + "-1", in: directory)
+                    }
+                    state.emit("v-" + site + "-1", in: directory)
+                }
+                return true
+            }
+            let rhs = right()
+            if let directory, active == 0 || watching == site {
+                if active == 0 {
+                    state.emit("r-" + site, in: directory)
+                    state.emit("l-" + site + (rhs ? "-01" : "-00"), in: directory)
+                }
+                state.emit("v-" + site + (rhs ? "-1" : "-0"), in: directory)
+            }
+            return rhs
+        }
+
+        static func ternary<T>(_ site: Swift.String, _ lower: Swift.Int, _ upper: Swift.Int,
+                               thenVariant: Swift.Int, elseVariant: Swift.Int, swapVariant: Swift.Int,
+                               condition: () -> Swift.Bool, then: () -> T, otherwise: () -> T) -> T {
+            let picked = pick(site, lower, upper)
+            if picked != 0 {
+                if picked == thenVariant { return then() }
+                if picked == elseVariant { return otherwise() }
+                let value = condition()
+                if picked == swapVariant { return value ? otherwise() : then() }
+                return value ? then() : otherwise()
+            }
+            let value = condition()
+            if active == 0, let directory {
+                state.emit("r-" + site, in: directory)
+                state.emit("v-" + site + (value ? "-1" : "-0"), in: directory)
+            }
+            return value ? then() : otherwise()
+        }
+
+        static func nilCoalescing<T>(_ site: Swift.String, _ lower: Swift.Int, _ upper: Swift.Int,
+                                     fallbackVariant: Swift.Int,
+                                     left: () -> T?, right: () -> T) -> T {
+            let picked = pick(site, lower, upper)
+            if picked != 0, picked == fallbackVariant { return right() }
+            let value = left()
+            if active == 0, let directory {
+                state.emit("r-" + site, in: directory)
+                state.emit("v-" + site + (value != nil ? "-1" : "-0"), in: directory)
+            }
+            if let value { return value }
+            return right()
+        }
+
         static func observe<T, U>(_ site: Swift.String, _ left: T, _ right: U, relative: Swift.Bool) {
-            guard let directory, let left = left as? Swift.Int, let right = right as? Swift.Int else { return }
+            guard let directory else { return }
+            guard T.self == Swift.Int.self, U.self == Swift.Int.self,
+                  let left = left as? Swift.Int, let right = right as? Swift.Int else {
+                state.emit("i-" + site + "-non-int", in: directory)
+                return
+            }
             let (lower, minOverflow) = right.subtractingReportingOverflow(1)
             let (upper, maxOverflow) = right.addingReportingOverflow(1)
             let bucket: Swift.String

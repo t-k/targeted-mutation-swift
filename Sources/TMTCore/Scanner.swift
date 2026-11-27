@@ -229,10 +229,11 @@ private final class Catalogue: SyntaxVisitor {
             if elements.count == 3 {
                 if symbol == "&&" || symbol == "||" || symbol == "??" {
                     let logicalSite = symbol == "??" ? nil : (scalar ?? condLogical)
+                    let fallbackSite = symbol == "??" ? nilCoalescingSchema(for: node, left: left, right: right) : logicalSite
                     append(node, rule: symbol == "??" ? "nil-coalescing" : "logical-operand", after: "(\(left.trimmedDescription))",
                            schema: logicalSite)
                     append(node, rule: symbol == "??" ? "nil-coalescing-fallback" : "logical-operand",
-                           after: "(\(right.trimmedDescription))", schema: logicalSite,
+                           after: "(\(right.trimmedDescription))", schema: fallbackSite,
                            suggestion: symbol == "??" ? TestGuidance.nilFallback(left: left, right: right) : nil)
                 }
             }
@@ -269,15 +270,20 @@ private final class Catalogue: SyntaxVisitor {
         guard !hasDisallowedAncestor(Syntax(node)) else { return nil }
         let position = range(node)
         let leftName = left.as(DeclReferenceExprSyntax.self)?.baseName.text
-        let pureLeft = leftName.map { isPureLocalOrParameter($0, in: function) } ?? false
+        let pureLeft = leftName.map { isPureLocalOrParameter($0, before: left.position, in: function) } ?? false
         let hasLiteralThreshold = integer(right) != nil
         let rightVarName = right.as(DeclReferenceExprSyntax.self)?.baseName.text
-        let pureRightVar = rightVarName.map { isPureLocalOrParameter($0, in: function) } ?? false
+        let pureRightVar = rightVarName.map { isPureLocalOrParameter($0, before: right.position, in: function) } ?? false
         let observeInteger = pureLeft && (hasLiteralThreshold || pureRightVar)
+        let staticInt = observeInteger && hasLiteralThreshold &&
+            function?.genericParameterClause == nil &&
+            leftName.map { isExplicitIntParameter($0, in: function) } == true
         return SchemaSite(start: position.lowerBound, end: position.upperBound,
                           comparisonOperator: symbol, integerParameter: observeInteger ? leftName : nil,
                           threshold: observeInteger && hasLiteralThreshold ? right.trimmedDescription : nil,
-                          rightOperand: observeInteger && !hasLiteralThreshold ? rightVarName : nil)
+                          rightOperand: observeInteger && !hasLiteralThreshold ? rightVarName : nil,
+                          kind: .comparison,
+                          staticIntComparison: staticInt ? true : nil)
     }
 
     private func conditionLogicalSchema(for node: SequenceExprSyntax, elements: [ExprSyntax]) -> SchemaSite? {
@@ -286,17 +292,130 @@ private final class Catalogue: SyntaxVisitor {
               symbol == "&&" || symbol == "||",
               safeOperand(elements[0]), safeOperand(elements[2]),
               !hasDisallowedAncestor(Syntax(node)) else { return nil }
+        let function = enclosingFunction(node)
         let position = range(node)
         return SchemaSite(start: position.lowerBound, end: position.upperBound,
-                          comparisonOperator: symbol, integerParameter: nil, threshold: nil)
+                          comparisonOperator: symbol, integerParameter: nil, threshold: nil,
+                          kind: .logical,
+                          pureLeft: isPureBoolOperand(elements[0], in: function),
+                          pureRight: isPureBoolOperand(elements[2], in: function),
+                          leftText: elements[0].trimmedDescription,
+                          rightText: elements[2].trimmedDescription)
     }
 
     private func conditionPrefixNotSchema(for node: PrefixOperatorExprSyntax) -> SchemaSite? {
         guard node.operator.text == "!", node.parent?.is(ConditionElementSyntax.self) == true,
               safeOperand(node.expression), !hasDisallowedAncestor(Syntax(node)) else { return nil }
+        let function = enclosingFunction(node)
         let position = range(node)
         return SchemaSite(start: position.lowerBound, end: position.upperBound,
-                          comparisonOperator: "!", integerParameter: nil, threshold: nil)
+                          comparisonOperator: "!", integerParameter: nil, threshold: nil,
+                          kind: .booleanCondition,
+                          pureLeft: isPureBoolOperand(node.expression, in: function))
+    }
+
+    private func conditionSchema(for expression: ExprSyntax) -> SchemaSite? {
+        if let comparison = comparisonSchema(for: expression) { return comparison }
+        if let sequence = expression.as(SequenceExprSyntax.self),
+           let logical = conditionLogicalSchema(for: sequence, elements: Array(sequence.elements)) {
+            return logical
+        }
+        if let prefix = expression.as(PrefixOperatorExprSyntax.self),
+           let negated = conditionPrefixNotSchema(for: prefix) {
+            return negated
+        }
+        guard expression.parent?.is(ConditionElementSyntax.self) == true,
+              safeOperand(expression), !hasDisallowedAncestor(Syntax(expression)) else { return nil }
+        let function = enclosingFunction(expression)
+        let position = range(expression)
+        return SchemaSite(start: position.lowerBound, end: position.upperBound,
+                          comparisonOperator: "bool", integerParameter: nil, threshold: nil,
+                          kind: .booleanCondition,
+                          pureLeft: isPureBoolOperand(expression, in: function))
+    }
+
+    private func isPureBoolOperand(_ node: ExprSyntax, in function: FunctionDeclSyntax?) -> Bool {
+        if node.is(BooleanLiteralExprSyntax.self) { return true }
+        if let ref = node.as(DeclReferenceExprSyntax.self) {
+            return isPureLocalOrParameter(ref.baseName.text, before: node.position, in: function)
+        }
+        return false
+    }
+
+    private func isPureBoolCondition(_ node: ExprSyntax, in function: FunctionDeclSyntax?) -> Bool {
+        if isPureBoolOperand(node, in: function) { return true }
+        if let prefix = node.as(PrefixOperatorExprSyntax.self), prefix.operator.text == "!" {
+            return isPureBoolOperand(prefix.expression, in: function)
+        }
+        return false
+    }
+
+    private func isClosureSafeExpr(_ node: ExprSyntax) -> Bool {
+        let text = node.trimmedDescription
+        guard !text.contains(where: \.isNewline), !text.contains("//"), !text.contains("/*") else { return false }
+        let checker = ClosureSafetyChecker(viewMode: .sourceAccurate)
+        checker.walk(node)
+        return checker.safe
+    }
+
+    private func explicitReturnType(for node: some SyntaxProtocol, in function: FunctionDeclSyntax?) -> TypeSyntax? {
+        guard let function,
+              function.signature.effectSpecifiers == nil,
+              let returnType = function.signature.returnClause?.type,
+              !returnType.is(SomeOrAnyTypeSyntax.self) else { return nil }
+        let isExplicitReturn = node.parent?.is(ReturnStmtSyntax.self) == true
+        let isImplicitReturn = node.parent?.is(CodeBlockItemSyntax.self) == true &&
+            function.body?.statements.count == 1 &&
+            function.body?.statements.first?.item.id == node.id
+        guard isExplicitReturn || isImplicitReturn else { return nil }
+        return returnType
+    }
+
+    private func isKnownNonOptionalReturnType(_ type: TypeSyntax) -> Bool {
+        if type.is(ArrayTypeSyntax.self) || type.is(DictionaryTypeSyntax.self) { return true }
+        let name = type.as(IdentifierTypeSyntax.self)?.name.text ??
+            type.as(MemberTypeSyntax.self).flatMap { $0.baseType.trimmedDescription == "Swift" ? $0.name.text : nil }
+        guard let name else { return false }
+        return [
+            "Bool", "String", "Substring", "Character",
+            "Int", "Int8", "Int16", "Int32", "Int64", "Int128",
+            "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "UInt128",
+            "Double", "Float", "Float16", "CGFloat", "Array", "Set", "Dictionary"
+        ].contains(name)
+    }
+
+    private func ternarySchema(for node: some SyntaxProtocol, condition: ExprSyntax,
+                               thenExpr: ExprSyntax, elseExpr: ExprSyntax) -> SchemaSite? {
+        guard !hasDisallowedAncestor(Syntax(node)),
+              let function = enclosingFunction(node),
+              explicitReturnType(for: node, in: function) != nil,
+              isClosureSafeExpr(condition), isClosureSafeExpr(thenExpr), isClosureSafeExpr(elseExpr) else { return nil }
+        let position = range(node)
+        return SchemaSite(start: position.lowerBound, end: position.upperBound,
+                          comparisonOperator: "?:", integerParameter: nil, threshold: nil,
+                          kind: .ternary,
+                          pureLeft: isPureBoolCondition(condition, in: function),
+                          conditionText: condition.trimmedDescription,
+                          leftText: thenExpr.trimmedDescription,
+                          rightText: elseExpr.trimmedDescription)
+    }
+
+    private func nilCoalescingSchema(for node: SequenceExprSyntax, left: ExprSyntax, right: ExprSyntax) -> SchemaSite? {
+        guard !hasDisallowedAncestor(Syntax(node)),
+              let function = enclosingFunction(node),
+              let returnType = explicitReturnType(for: node, in: function),
+              isKnownNonOptionalReturnType(returnType),
+              isClosureSafeExpr(left), isClosureSafeExpr(right) else { return nil }
+        let pureLeft = left.as(DeclReferenceExprSyntax.self).map {
+            isPureLocalOrParameter($0.baseName.text, before: left.position, in: function)
+        } ?? false
+        let position = range(node)
+        return SchemaSite(start: position.lowerBound, end: position.upperBound,
+                          comparisonOperator: "??", integerParameter: nil, threshold: nil,
+                          kind: .nilCoalescing,
+                          pureLeft: pureLeft,
+                          leftText: left.trimmedDescription,
+                          rightText: right.trimmedDescription)
     }
 
     private func hasDisallowedAncestor(_ node: Syntax) -> Bool {
@@ -316,18 +435,37 @@ private final class Catalogue: SyntaxVisitor {
         return false
     }
 
-    private func isPureLocalOrParameter(_ name: String, in function: FunctionDeclSyntax?) -> Bool {
+    private func isExplicitIntParameter(_ name: String, in function: FunctionDeclSyntax?) -> Bool {
         guard let function else { return false }
-        if function.signature.parameterClause.parameters.contains(where: { ($0.secondName ?? $0.firstName).text == name }) {
-            return true
+        return function.signature.parameterClause.parameters.contains {
+            let spelling = $0.type.trimmedDescription
+            return ($0.secondName ?? $0.firstName).text == name &&
+                !$0.type.is(AttributedTypeSyntax.self) &&
+                (spelling == "Int" || spelling == "Swift.Int")
         }
+    }
+
+    private func isPureLocalOrParameter(_ name: String, before position: AbsolutePosition, in function: FunctionDeclSyntax?) -> Bool {
+        guard let function else { return false }
         if let body = function.body {
-            for item in body.statements {
+            let shadowChecker = ImpureBindingChecker(name: name)
+            shadowChecker.walk(body)
+            if shadowChecker.foundImpure { return false }
+            for item in body.statements where item.position < position {
                 if let decl = item.item.as(VariableDeclSyntax.self), decl.bindingSpecifier.text == "let",
-                   decl.bindings.contains(where: { $0.pattern.as(IdentifierPatternSyntax.self)?.identifier.text == name }) {
+                   decl.bindings.contains(where: {
+                       $0.pattern.as(IdentifierPatternSyntax.self)?.identifier.text == name && $0.accessorBlock == nil
+                   }) {
                     return true
                 }
             }
+        }
+        if function.signature.parameterClause.parameters.contains(where: {
+            ($0.secondName ?? $0.firstName).text == name &&
+            !$0.type.is(AttributedTypeSyntax.self) &&
+            !$0.type.trimmedDescription.hasPrefix("inout ")
+        }) {
+            return true
         }
         return false
     }
@@ -361,15 +499,23 @@ private final class Catalogue: SyntaxVisitor {
             guard let name = operand.as(DeclReferenceExprSyntax.self)?.baseName.text else { return false }
             return parameters.contains {
                 let spelling = $0.type.trimmedDescription
-                return ($0.secondName ?? $0.firstName).text == name && (spelling == type || spelling == "Swift.\(type)")
+                return ($0.secondName ?? $0.firstName).text == name &&
+                    !$0.type.is(AttributedTypeSyntax.self) &&
+                    (spelling == type || spelling == "Swift.\(type)")
             }
         }
         let right = elements[2]
         guard isParameter(elements[0]),
               isParameter(right) || (logical ? right.is(BooleanLiteralExprSyntax.self) : integer(right) != nil) else { return nil }
         let position = range(node)
+        if logical {
+            return SchemaSite(start: position.lowerBound, end: position.upperBound, comparisonOperator: symbol,
+                              integerParameter: nil, threshold: nil, integerResult: nil,
+                              kind: .logical, pureLeft: true, pureRight: true,
+                              leftText: elements[0].trimmedDescription, rightText: right.trimmedDescription)
+        }
         return SchemaSite(start: position.lowerBound, end: position.upperBound, comparisonOperator: symbol,
-                          integerParameter: nil, threshold: nil, integerResult: logical ? nil : true)
+                          integerParameter: nil, threshold: nil, integerResult: true, kind: .scalarInt)
     }
 
     private static let scalarIntegerOperators: Set<String> = ["+", "-", "*", "/", "%", "&+", "&-", "&*", "&", "|", "^", "<<", ">>"]
@@ -453,23 +599,30 @@ private final class Catalogue: SyntaxVisitor {
 
     override func visit(_ node: ConditionElementSyntax) -> SyntaxVisitorContinueKind {
         if full, let expression = node.condition.as(ExprSyntax.self) {
+            let condSchema = conditionSchema(for: expression)
             for value in ["true", "false"] {
                 append(expression, rule: "condition-constant", after: value,
+                       schema: condSchema,
                        suggestion: TestGuidance.condition(expression.trimmedDescription, replacedWith: value))
             }
             append(expression, rule: "condition-negation", after: "!(\(expression.trimmedDescription))",
-                   schema: comparisonSchema(for: expression))
+                   schema: condSchema)
         }
         return .visitChildren
     }
 
     override func visit(_ node: TernaryExprSyntax) -> SyntaxVisitorContinueKind {
         if full {
+            let site = ternarySchema(for: node, condition: node.condition,
+                                     thenExpr: node.thenExpression, elseExpr: node.elseExpression)
             append(node, rule: "ternary-branch", after: "(\(node.thenExpression.trimmedDescription))",
+                   schema: site,
                    suggestion: TestGuidance.ternaryBranch(condition: node.condition, originalAlternative: node.elseExpression, alwaysThen: true))
             append(node, rule: "ternary-branch", after: "(\(node.elseExpression.trimmedDescription))",
+                   schema: site,
                    suggestion: TestGuidance.ternaryBranch(condition: node.condition, originalAlternative: node.thenExpression, alwaysThen: false))
             append(node, rule: "ternary-swap", after: "(\(node.condition.trimmedDescription) ? (\(node.elseExpression.trimmedDescription)) : (\(node.thenExpression.trimmedDescription)))",
+                   schema: site,
                    suggestion: TestGuidance.ternary(condition: node.condition, then: node.thenExpression, otherwise: node.elseExpression))
         }
         return .visitChildren
@@ -480,11 +633,16 @@ private final class Catalogue: SyntaxVisitor {
             if let seq = node.parent?.parent?.as(SequenceExprSyntax.self) {
                 let expressions = Array(seq.elements)
                 if expressions.count == 3, expressions[1].id == node.id {
+                    let site = ternarySchema(for: seq, condition: expressions[0],
+                                             thenExpr: node.thenExpression, elseExpr: expressions[2])
                     append(seq, rule: "ternary-branch", after: "(\(node.thenExpression.trimmedDescription))",
+                           schema: site,
                            suggestion: TestGuidance.ternaryBranch(condition: expressions[0], originalAlternative: expressions[2], alwaysThen: true))
                     append(seq, rule: "ternary-branch", after: "(\(expressions[2].trimmedDescription))",
+                           schema: site,
                            suggestion: TestGuidance.ternaryBranch(condition: expressions[0], originalAlternative: node.thenExpression, alwaysThen: false))
                     append(seq, rule: "ternary-swap", after: "(\(expressions[0].trimmedDescription) ? (\(expressions[2].trimmedDescription)) : (\(node.thenExpression.trimmedDescription)))",
+                           schema: site,
                            suggestion: TestGuidance.ternary(condition: expressions[0], then: node.thenExpression, otherwise: expressions[2]))
                 }
             }
@@ -589,4 +747,39 @@ private final class Catalogue: SyntaxVisitor {
         if full, node.label == nil { append(node.continueKeyword, rule: "loop-control", after: "break") }
         return .visitChildren
     }
+}
+
+private final class ClosureSafetyChecker: SyntaxVisitor {
+    var safe = true
+
+    override func visit(_ node: TryExprSyntax) -> SyntaxVisitorContinueKind { safe = false; return .skipChildren }
+    override func visit(_ node: AwaitExprSyntax) -> SyntaxVisitorContinueKind { safe = false; return .skipChildren }
+    override func visit(_ node: InOutExprSyntax) -> SyntaxVisitorContinueKind { safe = false; return .skipChildren }
+    override func visit(_ node: ClosureExprSyntax) -> SyntaxVisitorContinueKind { safe = false; return .skipChildren }
+    override func visit(_ node: SuperExprSyntax) -> SyntaxVisitorContinueKind { safe = false; return .skipChildren }
+    override func visit(_ node: MacroExpansionExprSyntax) -> SyntaxVisitorContinueKind { safe = false; return .skipChildren }
+}
+
+private final class ImpureBindingChecker: SyntaxVisitor {
+    let name: String
+    var foundImpure = false
+
+    init(name: String) {
+        self.name = name
+        super.init(viewMode: .sourceAccurate)
+    }
+
+    override func visit(_ node: VariableDeclSyntax) -> SyntaxVisitorContinueKind {
+        for binding in node.bindings {
+            if binding.pattern.as(IdentifierPatternSyntax.self)?.identifier.text == name,
+               node.bindingSpecifier.text != "let" || binding.accessorBlock != nil {
+                foundImpure = true
+                return .skipChildren
+            }
+        }
+        return .visitChildren
+    }
+
+    override func visit(_ node: FunctionDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+    override func visit(_ node: ClosureExprSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
 }

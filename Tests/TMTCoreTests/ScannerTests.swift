@@ -97,7 +97,90 @@ import Testing
     }
     let condition = try #require(candidates.first { $0.line == 3 && $0.rule == "condition-negation" })
     #expect(condition.schema != nil)
-    #expect(candidates.filter { $0.rule == "condition-constant" || $0.line >= 5 }.allSatisfy { $0.schema == nil })
+    let condConstants = candidates.filter { $0.line == 3 && $0.rule == "condition-constant" }
+    #expect(Set(condConstants.map(\.after)) == ["true", "false"])
+    #expect(condConstants.allSatisfy { $0.schema == condition.schema })
+    #expect(candidates.filter { $0.line >= 5 }.allSatisfy { $0.schema == nil })
+}
+
+@Test func fullTargetedSchemataCoverPureConditionsTernaryAndNilCoalescingSafely() throws {
+    let source = """
+    func pureBranch(_ flag: Bool, _ other: Bool) -> Int {
+        if flag { return 1 }
+        if !flag { return 2 }
+        if flag && other { return 3 }
+        return 0
+    }
+    func impureBranch(_ flag: inout Bool, _ obj: Box) -> Int {
+        if flag { return 1 }
+        if obj.enabled { return 2 }
+        return 0
+    }
+    func ternarySafe(_ flag: Bool) -> Int { return flag ? 10 : 20 }
+    func ternaryInferred(_ flag: Bool) -> Int? {
+        let v = flag ? 10 : nil
+        return v
+    }
+    func fallbackSafe(_ opt: Int?) -> Int { return opt ?? 42 }
+    func fallbackOptional(_ opt: Int?, _ alt: Int?) -> Int? { return opt ?? alt }
+    """
+    let items = try Scanner.scan(file: "Targeted.swift", source: source, full: true)
+
+    let pureFlag = items.filter { $0.line == 2 && $0.rule == "condition-constant" }
+    #expect(pureFlag.count == 2)
+    #expect(pureFlag.allSatisfy { $0.schema?.resolvedKind == .booleanCondition && $0.schema?.pureLeft == true })
+
+    let pureNot = items.filter { $0.line == 3 && $0.rule == "condition-constant" }
+    #expect(pureNot.count == 2)
+    #expect(pureNot.allSatisfy { $0.schema?.resolvedKind == .booleanCondition && $0.schema?.pureLeft == true })
+
+    let pureAnd = items.filter { $0.line == 4 && $0.rule == "logical-operator" }
+    #expect(pureAnd.count == 1)
+    #expect(pureAnd[0].schema?.resolvedKind == .logical)
+    #expect(pureAnd[0].schema?.pureLeft == true && pureAnd[0].schema?.pureRight == true)
+
+    let inoutCond = items.filter { $0.line == 8 && $0.rule == "condition-constant" }
+    #expect(inoutCond.allSatisfy { $0.schema?.pureLeft == false })
+
+    let memberCond = items.filter { $0.line == 9 && $0.rule == "condition-constant" }
+    #expect(memberCond.allSatisfy { $0.schema?.pureLeft == false })
+
+    let safeTernary = items.filter { $0.line == 12 && ($0.rule == "ternary-branch" || $0.rule == "ternary-swap") }
+    #expect(safeTernary.count == 3)
+    #expect(safeTernary.allSatisfy { $0.schema?.resolvedKind == .ternary && $0.schema?.pureLeft == true })
+
+    let inferredTernary = items.filter { $0.line == 14 && ($0.rule == "ternary-branch" || $0.rule == "ternary-swap") }
+    #expect(inferredTernary.allSatisfy { $0.schema == nil })
+
+    let safeFallback = try #require(items.first { $0.line == 17 && $0.rule == "nil-coalescing-fallback" })
+    #expect(safeFallback.schema?.resolvedKind == .nilCoalescing && safeFallback.schema?.pureLeft == true)
+    let keepLeft = try #require(items.first { $0.line == 17 && $0.rule == "nil-coalescing" })
+    #expect(keepLeft.schema == nil)
+
+    let optFallback = try #require(items.first { $0.line == 18 && $0.rule == "nil-coalescing-fallback" })
+    #expect(optFallback.schema == nil)
+
+    // Nested computed getter shadowing, #column in ternary, and unknown typealias in ?? must be excluded from unsafe shortcuts
+    let hazards = """
+    func shadowed(_ flag: Bool) -> Int {
+        do {
+            var flag: Bool { true }
+            if flag { return 1 }
+        }
+        return 0
+    }
+    func columnTernary(_ flag: Bool) -> Int { return flag ? #column : 0 }
+    func aliasedFallback(_ opt: Int?) -> CustomOpt { return opt ?? 1 }
+    """
+    let hazardItems = try Scanner.scan(file: "Hazards.swift", source: hazards, full: true)
+    let shadowedCond = hazardItems.filter { $0.line == 4 && $0.rule == "condition-constant" }
+    #expect(shadowedCond.count == 2)
+    #expect(shadowedCond.allSatisfy { $0.schema?.pureLeft == false })
+    let colTernary = hazardItems.filter { $0.line == 8 && ($0.rule == "ternary-branch" || $0.rule == "ternary-swap") }
+    #expect(colTernary.count == 3)
+    #expect(colTernary.allSatisfy { $0.schema == nil })
+    let aliased = try #require(hazardItems.first { $0.line == 9 && $0.rule == "nil-coalescing-fallback" })
+    #expect(aliased.schema == nil)
 }
 
 @Test func fullScalarSchemataRequireCompleteTypedReturns() throws {

@@ -330,25 +330,37 @@ public enum Campaign {
                             }) : nil
                             telemetry.phase("Evaluating shared candidates")
                             var fallback: [Candidate] = []
+                            var semanticCache: [CanonicalComparison: (ownerID: String, finding: Finding)] = [:]
+                            var semanticReused = 0
                             for item in pending {
                                 guard !Interruptions.requested, let variant = variants[item.id] else {
                                     fallback.append(item); continue
                                 }
                                 let candidateStarted = ContinuousClock.now
                                 let finding: Finding?
-                                let operands = observations.integer(variant.site)
-                                let bucket = Observation.distinguishingBucket(for: item)
-                                let marginOverflow = item.rule == "comparison-margin" &&
-                                    observations.marginOverflows(variant.site, lowered: item.after.hasSuffix(" - 1)"))
-                                let certified = config.assumeStandardIntegerOperators && !operands.isEmpty && bucket != nil && !marginOverflow
-                                if config.deterministic, certified, let bucket, !operands.contains(bucket) {
-                                    let isRelative = item.schema?.rightOperand != nil
-                                    let nearest = observations.nearestSummary(variant.site, relative: isRelative)
-                                    let detail = nearest.map { "No test exercised the distinguishing integer input (\($0))." } ??
-                                        "No test exercised the distinguishing integer input."
+                                let canonical: CanonicalComparison?
+                                if config.deterministic, !config.audit, config.assumeStandardIntegerOperators,
+                                   item.schema?.staticIntComparison == true,
+                                   !observations.integer(variant.site).isEmpty, !observations.hasNonInt(variant.site) {
+                                    canonical = Observation.canonicalComparison(for: item, siteKey: variant.site)
+                                } else {
+                                    canonical = nil
+                                }
+                                let decision = Observation.evaluate(
+                                    candidate: item, siteKey: variant.site, observations: observations,
+                                    assumeStandardIntegerOperators: config.assumeStandardIntegerOperators
+                                )
+                                if let canonical, let cached = semanticCache[canonical] {
+                                    finding = Finding(item, cached.finding.status, cached.finding.evidence, cached.finding.detail,
+                                                      failedTests: cached.finding.failedTests, routeReason: cached.finding.routeReason,
+                                                      reusedFrom: cached.ownerID)
+                                    semanticReused += 1
+                                } else if config.deterministic, case .inputGap(let detail) = decision {
                                     finding = Finding(item, .inputGap, "observed", detail)
                                 } else if config.deterministic, !observations.events.isEmpty, !observations.reached(variant.site) {
-                                    finding = Finding(item, .unreached, "observed", "No test reached this comparison.")
+                                    let isComparison = item.schema?.resolvedKind == .comparison
+                                    finding = Finding(item, .unreached, "observed",
+                                                      isComparison ? "No test reached this comparison." : "No test reached this expression.")
                                 } else {
                                     let active = try traceDirectory(in: shared)
                                     defer { try? FileManager.default.removeItem(at: active) }
@@ -369,9 +381,16 @@ public enum Campaign {
                                     if let verdict = Assessment.shared(result, baseline: normalInventory, activated: activated,
                                                                        reached: reached || !config.deterministic || observations.events.isEmpty) {
                                         var status = verdict
+                                        var replayGapDetail: String?
                                         if status == .survivor {
-                                            if certified, let bucket, !operands.contains(bucket) {
+                                            let replayDecision = Observation.evaluate(
+                                                candidate: item, siteKey: variant.site, observations: observations,
+                                                assumeStandardIntegerOperators: config.assumeStandardIntegerOperators,
+                                                replayFallback: true
+                                            )
+                                            if case .inputGap(let gapDetail) = replayDecision {
                                                 status = .inputGap
+                                                replayGapDetail = gapDetail
                                             } else if evidence.diverged(variant.site) ||
                                                       (!observations.results(variant.site).isEmpty && !evidence.results(variant.site).isEmpty &&
                                                        observations.results(variant.site) != evidence.results(variant.site)) {
@@ -385,10 +404,7 @@ public enum Campaign {
                                                                      diverged: evidence.diverged(variant.site),
                                                                      inventory: result.inventory)
                                         } else if status == .inputGap {
-                                            let isRelative = item.schema?.rightOperand != nil
-                                            let nearest = observations.nearestSummary(variant.site, relative: isRelative)
-                                            detail = nearest.map { "No baseline test exercised the distinguishing integer input (\($0))." } ??
-                                                "No baseline test exercised the distinguishing integer input."
+                                            detail = replayGapDetail ?? "No baseline test exercised the distinguishing input."
                                         } else if status.incomplete {
                                             detail = result.detail
                                         } else {
@@ -402,6 +418,9 @@ public enum Campaign {
                                     }
                                 }
                                 if let finding {
+                                    if let canonical, !finding.status.incomplete, semanticCache[canonical] == nil {
+                                        semanticCache[canonical] = (item.id, finding)
+                                    }
                                     byID[item.id] = finding
                                     if config.audit {
                                         sourceReasons[item.id] = "source-audit"
@@ -412,6 +431,7 @@ public enum Campaign {
                                     }
                                 } else { fallback.append(item) }
                             }
+                            if semanticReused > 0 { stats.reusedEdits = (stats.reusedEdits ?? 0) + semanticReused }
                             pending = fallback
                         }
                     }
@@ -478,7 +498,7 @@ public enum Campaign {
             if !Interruptions.requested { try journal?.record(replay) }
             reusedEdits += 1
         }
-        if reusedEdits > 0 { stats.reusedEdits = reusedEdits }
+        if reusedEdits > 0 { stats.reusedEdits = (stats.reusedEdits ?? 0) + reusedEdits }
         let findings = selection.candidates.map { item in
             let finding = applyBaseline(byID[item.id] ?? Finding(item, .error, "campaign", "Candidate was not evaluated"), config: config)
             telemetry.complete(finding)
@@ -564,7 +584,7 @@ private struct ReplayEdit: Hashable {
     let before: Data
     let after: Data
     let site: SchemaSite?
-    let distinguishingBucket: String?
+    let distinguishingBuckets: Set<String>?
 
     init(_ candidate: Candidate, usesSchema: Bool, observesIntegers: Bool) {
         file = candidate.file
@@ -572,7 +592,7 @@ private struct ReplayEdit: Hashable {
         before = Data(candidate.before.utf8)
         after = Data(candidate.after.utf8)
         site = usesSchema ? candidate.schema : nil
-        distinguishingBucket = usesSchema && observesIntegers ? Observation.distinguishingBucket(for: candidate) : nil
+        distinguishingBuckets = usesSchema && observesIntegers ? Observation.distinguishingBuckets(for: candidate) : nil
     }
 }
 

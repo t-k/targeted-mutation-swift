@@ -82,6 +82,15 @@ public struct Candidate: Codable, Hashable, Sendable {
     }
 }
 
+enum SiteKind: String, Codable, Hashable, Sendable {
+    case comparison
+    case logical
+    case booleanCondition
+    case scalarInt
+    case ternary
+    case nilCoalescing
+}
+
 struct SchemaSite: Codable, Hashable, Sendable {
     let start: Int
     let end: Int
@@ -90,6 +99,21 @@ struct SchemaSite: Codable, Hashable, Sendable {
     let threshold: String?
     var rightOperand: String? = nil
     var integerResult: Bool? = nil
+    var kind: SiteKind? = nil
+    var pureLeft: Bool? = nil
+    var pureRight: Bool? = nil
+    var conditionText: String? = nil
+    var leftText: String? = nil
+    var rightText: String? = nil
+    var staticIntComparison: Bool? = nil
+
+    var resolvedKind: SiteKind {
+        if let kind { return kind }
+        if integerResult == true { return .scalarInt }
+        if comparisonOperator == "&&" || comparisonOperator == "||" { return .logical }
+        if comparisonOperator == "!" || comparisonOperator == "bool" { return .booleanCondition }
+        return .comparison
+    }
 }
 
 func replacing(in source: String, range: Range<Int>, expected: String, with replacement: String) throws -> String {
