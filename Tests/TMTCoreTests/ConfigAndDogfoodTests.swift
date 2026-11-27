@@ -245,3 +245,153 @@ import Testing
     let condNot = try #require(items.first { $0.line == 8 && $0.rule == "remove-not" })
     #expect(condNot.schema != nil)
 }
+
+@Test func projectSupportDiagnosesUnsupportedNestedAndXcodeDirectories() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("tmt-proj-diag-\(UUID())", isDirectory: true)
+    defer { try? fm.removeItem(at: root) }
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+    // 1. Missing path and regular file path.
+    let missing = root.appendingPathComponent("does-not-exist", isDirectory: true)
+    do {
+        try ProjectSupport.requireSwiftPackageManifest(at: missing)
+        Issue.record("Expected TMTError for missing directory")
+    } catch let error as TMTError {
+        #expect(error.description.contains("does not exist"))
+        #expect(error.description.contains("SwiftPM packages and Xcode projects or workspaces"))
+        #expect(!error.description.contains("--xcode"))
+    }
+
+    let plainFile = root.appendingPathComponent("shader.metal")
+    try "kernel void f() {}\n".write(to: plainFile, atomically: true, encoding: .utf8)
+    do {
+        try ProjectSupport.requireSwiftPackageManifest(at: plainFile)
+        Issue.record("Expected TMTError for regular file")
+    } catch let error as TMTError {
+        #expect(error.description.contains("not a directory"))
+        #expect(!error.description.contains("--xcode"))
+    }
+
+    // 2. Directory with no Swift project at all (e.g. Python/Rust/Metal repo).
+    let nonSwift = root.appendingPathComponent("non-swift", isDirectory: true)
+    try fm.createDirectory(at: nonSwift, withIntermediateDirectories: true)
+    try "fn main() {}\n".write(to: nonSwift.appendingPathComponent("main.rs"), atomically: true, encoding: .utf8)
+    try "print('hi')\n".write(to: nonSwift.appendingPathComponent("app.py"), atomically: true, encoding: .utf8)
+    // A regular file or empty bundle without pbxproj/xcworkspacedata must not trigger the --xcode hint.
+    try "not a bundle".write(to: nonSwift.appendingPathComponent("Fake.xcodeproj"), atomically: true, encoding: .utf8)
+    try fm.createDirectory(at: nonSwift.appendingPathComponent("Empty.xcodeproj"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: nonSwift.appendingPathComponent("Empty.xcworkspace"), withIntermediateDirectories: true)
+    do {
+        try ProjectSupport.requireSwiftPackageManifest(at: nonSwift, supportsXcode: true)
+        Issue.record("Expected TMTError for non-Swift directory")
+    } catch let error as TMTError {
+        #expect(error.description.contains("No Package.swift at \(nonSwift.path)"))
+        #expect(error.description.contains("SwiftPM packages and Xcode projects or workspaces"))
+        #expect(error.description.contains("monorepo"))
+        #expect(error.description.contains("Swift package subdirectory"))
+        #expect(!error.description.contains("--xcode"))
+        #expect(!error.description.contains("found nearby:"))
+    }
+
+    // 3. Monorepo with a single nested SwiftPM package, plus excluded/hidden/symlink packages below display cap.
+    let monoOne = root.appendingPathComponent("mono-one", isDirectory: true)
+    let nestedPkg = monoOne.appendingPathComponent("packages/Core", isDirectory: true)
+    try fm.createDirectory(at: nestedPkg, withIntermediateDirectories: true)
+    try "// swift-tools-version: 6.0\n".write(
+        to: nestedPkg.appendingPathComponent("Package.swift"),
+        atomically: true,
+        encoding: .utf8
+    )
+    for ignored in ["node_modules/ignored", ".hidden/ignored"] {
+        let dir = monoOne.appendingPathComponent(ignored, isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try "// swift-tools-version: 6.0\n".write(
+            to: dir.appendingPathComponent("Package.swift"),
+            atomically: true,
+            encoding: .utf8
+        )
+    }
+    try fm.createSymbolicLink(
+        at: monoOne.appendingPathComponent("a-linked-pkg"),
+        withDestinationURL: nestedPkg
+    )
+    #expect(ProjectSupport.findNestedSwiftPackages(in: monoOne) == ["packages/Core"])
+    do {
+        try ProjectSupport.requireSwiftPackageManifest(at: monoOne, supportsXcode: true)
+        Issue.record("Expected TMTError for monorepo root without top-level Package.swift")
+    } catch let error as TMTError {
+        #expect(error.description.contains("SwiftPM packages and Xcode projects or workspaces"))
+        #expect(error.description.contains("found nearby: packages/Core"))
+        #expect(!error.description.contains("--xcode"))
+    }
+    // Pointing directly at the nested SwiftPM package succeeds.
+    try ProjectSupport.requireSwiftPackageManifest(at: nestedPkg)
+
+    // 4. Monorepo with >3 nested packages truncates preview with ellipsis.
+    let monoMany = root.appendingPathComponent("mono-many", isDirectory: true)
+    for name in ["alpha", "beta", "gamma", "delta"] {
+        let dir = monoMany.appendingPathComponent(name, isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try "// swift-tools-version: 6.0\n".write(
+            to: dir.appendingPathComponent("Package.swift"),
+            atomically: true,
+            encoding: .utf8
+        )
+    }
+    let manyMessage = ProjectSupport.missingManifestDiagnostic(at: monoMany, supportsXcode: true)
+    #expect(manyMessage.contains("found nearby: alpha, beta, delta, ..."))
+    #expect(!manyMessage.contains("--xcode"))
+
+    // 5. Directory with a single valid .xcodeproj containing shell metacharacters is single-quoted safely.
+    let xcodeSingle = root.appendingPathComponent("xcode-single", isDirectory: true)
+    let trickyName = "My App's $(id);`uname`.xcodeproj"
+    let trickyDir = xcodeSingle.appendingPathComponent(trickyName, isDirectory: true)
+    try fm.createDirectory(at: trickyDir, withIntermediateDirectories: true)
+    try "// pbxproj\n".write(to: trickyDir.appendingPathComponent("project.pbxproj"), atomically: true, encoding: .utf8)
+    let singleMessage = ProjectSupport.missingManifestDiagnostic(at: xcodeSingle, supportsXcode: true)
+    #expect(singleMessage.contains("pass --xcode 'My App'\\''s $(id);`uname`.xcodeproj' --scheme <SCHEME>."))
+
+    // 6. On non-macOS (supportsXcode: false), Xcode container is noted without suggesting --xcode, and nested SwiftPM is still shown.
+    let linuxNested = xcodeSingle.appendingPathComponent("swift-lib", isDirectory: true)
+    try fm.createDirectory(at: linuxNested, withIntermediateDirectories: true)
+    try "// swift-tools-version: 6.0\n".write(
+        to: linuxNested.appendingPathComponent("Package.swift"),
+        atomically: true,
+        encoding: .utf8
+    )
+    let linuxMessage = ProjectSupport.missingManifestDiagnostic(at: xcodeSingle, supportsXcode: false)
+    #expect(linuxMessage.contains("Xcode analysis requires macOS"))
+    #expect(!linuxMessage.contains("--xcode"))
+    #expect(linuxMessage.contains("found nearby: swift-lib"))
+
+    // 7. Directory with both valid .xcodeproj and .xcworkspace prioritizes .xcworkspace.
+    let xcodeBoth = root.appendingPathComponent("xcode-both", isDirectory: true)
+    let zebraProj = xcodeBoth.appendingPathComponent("Zebra.xcodeproj", isDirectory: true)
+    let appWs = xcodeBoth.appendingPathComponent("App.xcworkspace", isDirectory: true)
+    try fm.createDirectory(at: zebraProj, withIntermediateDirectories: true)
+    try fm.createDirectory(at: appWs, withIntermediateDirectories: true)
+    try "// pbxproj\n".write(to: zebraProj.appendingPathComponent("project.pbxproj"), atomically: true, encoding: .utf8)
+    try "<Workspace/>\n".write(to: appWs.appendingPathComponent("contents.xcworkspacedata"), atomically: true, encoding: .utf8)
+    let bothMessage = ProjectSupport.missingManifestDiagnostic(at: xcodeBoth, supportsXcode: true)
+    #expect(bothMessage.contains("Found Xcode projects/workspaces (App.xcworkspace, Zebra.xcodeproj); pass --xcode <PATH> --scheme <SCHEME>."))
+    let bothLinuxMessage = ProjectSupport.missingManifestDiagnostic(at: xcodeBoth, supportsXcode: false)
+    #expect(bothLinuxMessage.contains("Found Xcode projects/workspaces (App.xcworkspace, Zebra.xcodeproj), but Xcode analysis requires macOS."))
+    #expect(!bothLinuxMessage.contains("--xcode"))
+
+    // 8. Nested SwiftPM package inside another depth-1 SwiftPM package (e.g. SDK/Package.swift and SDK/Examples/Package.swift).
+    let nestedInPkg = root.appendingPathComponent("sdk-repo", isDirectory: true)
+    let sdkDir = nestedInPkg.appendingPathComponent("SDK", isDirectory: true)
+    let examplesDir = sdkDir.appendingPathComponent("Examples", isDirectory: true)
+    try fm.createDirectory(at: examplesDir, withIntermediateDirectories: true)
+    try "// swift-tools-version: 6.0\n".write(to: sdkDir.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
+    try "// swift-tools-version: 6.0\n".write(to: examplesDir.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
+    #expect(ProjectSupport.findNestedSwiftPackages(in: nestedInPkg) == ["SDK", "SDK/Examples"])
+
+    // 9. Directory where Package.swift is itself a directory is still rejected.
+    let dirManifest = root.appendingPathComponent("dir-manifest", isDirectory: true)
+    try fm.createDirectory(at: dirManifest.appendingPathComponent("Package.swift"), withIntermediateDirectories: true)
+    #expect(throws: TMTError.self) {
+        try ProjectSupport.requireSwiftPackageManifest(at: dirManifest)
+    }
+}

@@ -209,8 +209,8 @@ struct SwiftTMT {
             config.xcode = XcodeConfiguration(container: xcode, scheme: scheme, destination: resolvedDestination)
         } else if scheme != nil || resolvedDestination != "platform=macOS" {
             throw TMTError("--scheme and --destination require --xcode")
-        } else if !FileManager.default.fileExists(atPath: config.project.appendingPathComponent("Package.swift").path) {
-            throw TMTError("No Package.swift at \(config.project.path). Use --xcode for an Xcode project.")
+        } else {
+            try ProjectSupport.requireSwiftPackageManifest(at: config.project)
         }
         if config.resume, config.checkpoint == nil { throw TMTError("--resume requires --checkpoint") }
         if config.undoChanges, config.since == nil { throw TMTError("--undo-changes requires --since") }
