@@ -138,9 +138,9 @@ struct ProcessRunner: Sendable {
         let timerState = HeartbeatGuard()
         var timer: DispatchSourceTimer?
         if let heartbeat, heartbeat.interval > 0 {
-            let source = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+            let source = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
             let ms = max(50, Int((heartbeat.interval * 1000).rounded()))
-            source.schedule(deadline: .now() + .milliseconds(ms), repeating: .milliseconds(ms))
+            source.schedule(deadline: .now() + .milliseconds(ms), repeating: .milliseconds(ms), leeway: .milliseconds(min(50, ms / 2)))
             source.setEventHandler {
                 timerState.runIfActive {
                     let d = started.duration(to: .now).components

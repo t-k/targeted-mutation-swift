@@ -201,12 +201,12 @@ import Darwin
         }
     }
     let box = Box()
-    let heartbeat = ProcessHeartbeat(interval: 0.08) { elapsed, activity in
+    let heartbeat = ProcessHeartbeat(interval: 0.05) { elapsed, activity in
         box.add(elapsed, activity)
     }
     let result = try ProcessRunner().run(
         "/bin/sh",
-        ["-c", "printf 'Resolve Package Graph\\n'; sleep 0.15; printf 'CompileSwift normal arm64 App.swift\\n'; sleep 0.25"],
+        ["-c", "printf 'Resolve Package Graph\\n'; sleep 0.35; printf 'CompileSwift normal arm64 App.swift\\n'; sleep 0.35"],
         at: FileManager.default.temporaryDirectory,
         timeout: 5,
         heartbeat: heartbeat

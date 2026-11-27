@@ -192,7 +192,12 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
         !(result.error = posix_spawnattr_setsigdefault(&attrs, &defaults)) &&
         !(result.error = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF))) {
         pid_t child;
-        result.error = posix_spawnp(&child, command, &actions, &attrs, argv, envp);
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            result.error = posix_spawnp(&child, command, &actions, &attrs, argv, envp);
+            if (result.error != ETXTBSY) break;
+            struct timespec retry_wait = {.tv_nsec = 10000000};
+            nanosleep(&retry_wait, NULL);
+        }
         if (!result.error) {
             const uint64_t max_output_bytes = 64ULL * 1024 * 1024;
             uint64_t start = elapsed_ms();
