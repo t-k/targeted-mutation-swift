@@ -9,6 +9,8 @@ struct TMTPlugin: CommandPlugin {
         process.executableURL = tool.url
         process.currentDirectoryURL = context.package.directoryURL
         process.arguments = arguments.isEmpty ? ["analyze", context.package.directoryURL.path] : arguments
+        process.standardOutput = FileHandle.standardOutput
+        process.standardError = FileHandle.standardError
         try process.run()
         process.waitUntilExit()
         if process.terminationStatus != 0 {
@@ -19,5 +21,11 @@ struct TMTPlugin: CommandPlugin {
 
 private struct PluginExitError: Error, CustomStringConvertible {
     let code: Int32
-    var description: String { "targeted-mutation-swift exited with status \(code)" }
+    var description: String {
+        switch code {
+        case 2: "targeted-mutation-swift exited with status 2 (test gaps found)"
+        case 3: "targeted-mutation-swift exited with status 3 (incomplete campaign)"
+        default: "targeted-mutation-swift exited with status \(code)"
+        }
+    }
 }

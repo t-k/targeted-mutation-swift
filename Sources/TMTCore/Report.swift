@@ -33,10 +33,19 @@ public enum Reporting {
                 summaryLine += String(format: "  score %.1f%%%@", score, minText)
             }
             lines.append(summaryLine)
+            if report.candidates == 0, let reason = report.stats.emptyScopeReason {
+                lines.append("No candidates selected: \(safe(reason))")
+            }
+            if let stale = report.stats.staleReplayIDs, !stale.isEmpty {
+                lines.append("Skipped stale replay candidates \(stale.count)")
+            }
             lines.append("Builds \(report.stats.builds), binary replays \(report.stats.mutationReplays), source runs \(report.stats.sourceRuns), resumed \(report.stats.resumed)")
             if let narrowed = report.stats.narrowedReplays, narrowed > 0 { lines.append("Narrowed test replays \(narrowed)") }
             if let reused = report.stats.reusedEdits { lines.append("Identical edits reused \(reused)") }
-            if let cache = report.stats.buildCache { lines.append("Baseline build cache \(cache)") }
+            if let cache = report.stats.buildCache {
+                let suffix = report.stats.buildCacheDetail.map { " (\(safe($0)))" } ?? ""
+                lines.append("Baseline build cache \(cache)\(suffix)")
+            }
             if let timing = report.stats.timing, !timing.isEmpty {
                 let phases = timing.sorted(by: { $0.key < $1.key }).map {
                     "\($0.key) \(String(format: "%.3f", $0.value.seconds))s (\($0.value.invocations))"
@@ -66,6 +75,10 @@ public enum Reporting {
     }
 
     public static func replayIDs(_ data: Data) throws -> Set<String> {
+        Set(try replayCandidates(data).map(\.id))
+    }
+
+    public static func replayCandidates(_ data: Data) throws -> [ReplayCandidateSummary] {
         let decoder = JSONDecoder()
         let entries: [ReplayEntry]
         if let report = try? decoder.decode(ReplayReport.self, from: data) {
@@ -85,12 +98,16 @@ public enum Reporting {
             catch { throw TMTError("Invalid finding in previous mutation report") }
         }
         var ids: Set<String> = []
-        var gaps: Set<String> = []
+        var gaps: [ReplayCandidateSummary] = []
         for entry in entries {
             guard !entry.candidate.id.isEmpty, ids.insert(entry.candidate.id).inserted else {
                 throw TMTError("Previous mutation report contains empty or duplicate IDs")
             }
-            if entry.status.gap { gaps.insert(entry.candidate.id) }
+            if entry.status.gap {
+                let c = entry.candidate
+                gaps.append(ReplayCandidateSummary(id: c.id, file: c.file, line: c.line,
+                                                   rule: c.rule, before: c.before, after: c.after))
+            }
         }
         return gaps
     }
@@ -129,7 +146,14 @@ public enum Reporting {
     }
 
     private struct ReplayEntry: Decodable {
-        struct Identity: Decodable { let id: String }
+        struct Identity: Decodable {
+            let id: String
+            let file: String?
+            let line: Int?
+            let rule: String?
+            let before: String?
+            let after: String?
+        }
         let candidate: Identity
         let status: Verdict
     }
@@ -194,6 +218,108 @@ public enum Reporting {
     private struct BaselineEntryInput: Decodable {
         let id: String
         let reason: String?
+    }
+
+    public struct BaselineWriteResult: Sendable {
+        public let data: Data
+        public let total: Int
+        public let preservedOutOfScope: Int
+        public let added: Int
+        public let removed: Int
+    }
+
+    public static func baselineEntries(from url: URL) throws -> [BaselineEntry] {
+        let content = try Data(contentsOf: url)
+        let decoder = JSONDecoder()
+        if let list = try? decoder.decode([String].self, from: content) {
+            var seen: Set<String> = []
+            var entries: [BaselineEntry] = []
+            for id in list {
+                guard !id.isEmpty else { throw TMTError("Baseline contains an empty candidate ID") }
+                if seen.insert(id).inserted {
+                    entries.append(BaselineEntry(id: id, file: "", line: 0, rule: "", before: "", after: "", reason: ""))
+                }
+            }
+            return entries
+        }
+        if let doc = try? decoder.decode(BaselineDocumentInput.self, from: content) {
+            guard doc.schema == 1 else { throw TMTError("Unsupported baseline schema: \(doc.schema)") }
+            var byID: [String: BaselineEntry] = [:]
+            for entry in doc.entries {
+                guard !entry.id.isEmpty else { throw TMTError("Baseline contains an empty candidate ID") }
+                let reason = (entry.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if byID[entry.id] == nil || (byID[entry.id]?.reason.isEmpty == true && !reason.isEmpty) {
+                    byID[entry.id] = BaselineEntry(id: entry.id, file: entry.file, line: entry.line,
+                                                   rule: entry.rule, before: entry.before, after: entry.after, reason: reason)
+                }
+            }
+            return byID.values.sorted { ($0.file, $0.line, $0.rule, $0.id) < ($1.file, $1.line, $1.rule, $1.id) }
+        }
+        if let entries = try? decoder.decode([BaselineEntryInput].self, from: content) {
+            var byID: [String: BaselineEntry] = [:]
+            for entry in entries {
+                guard !entry.id.isEmpty else { throw TMTError("Baseline contains an empty candidate ID") }
+                let reason = (entry.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if byID[entry.id] == nil || (byID[entry.id]?.reason.isEmpty == true && !reason.isEmpty) {
+                    byID[entry.id] = BaselineEntry(id: entry.id, file: "", line: 0, rule: "", before: "", after: "", reason: reason)
+                }
+            }
+            return byID.values.sorted { $0.id < $1.id }
+        }
+        let decoded = try decoder.decode(Report.self, from: content)
+        var byID: [String: BaselineEntry] = [:]
+        for finding in decoded.findings where finding.status.gap || finding.evidence == "baseline" {
+            let c = finding.candidate
+            byID[c.id] = BaselineEntry(id: c.id, file: c.file, line: c.line, rule: c.rule,
+                                       before: c.before, after: c.after, reason: "")
+        }
+        return byID.values.sorted { ($0.file, $0.line, $0.rule, $0.id) < ($1.file, $1.line, $1.rule, $1.id) }
+    }
+
+    public static func mergedBaseline(_ report: Report,
+                                      existingEntries: [BaselineEntry],
+                                      preservingReasons existingReasons: [String: String] = [:],
+                                      isScoped: Bool,
+                                      defaultProfileOnly: Bool = false,
+                                      replace: Bool = false) throws -> BaselineWriteResult {
+        if !replace && !isScoped && report.candidates == 0 && !existingEntries.isEmpty {
+            throw TMTError("Refusing to clear \(existingEntries.count) existing baseline entries from a 0-candidate run. Pass --replace-baseline to replace the baseline.")
+        }
+        var reasons = existingReasons
+        for entry in existingEntries where !entry.reason.isEmpty {
+            reasons[entry.id] = entry.reason
+        }
+        let completedIDs = Set(report.findings.filter { !$0.status.incomplete }.map(\.candidate.id))
+        let incompleteIDs = Set(report.findings.filter { $0.status.incomplete }.map(\.candidate.id))
+        let existingIDs = Set(existingEntries.map(\.id))
+        var byID: [String: BaselineEntry] = [:]
+        var preservedOutOfScope = 0
+        if !replace {
+            for entry in existingEntries {
+                let keepIncomplete = incompleteIDs.contains(entry.id)
+                let keepScoped = isScoped && !completedIDs.contains(entry.id)
+                let keepOtherProfile = defaultProfileOnly && (entry.rule.isEmpty || !Scanner.defaultRules.contains(entry.rule)) && !completedIDs.contains(entry.id)
+                if keepIncomplete || keepScoped || keepOtherProfile {
+                    let reason = reasons[entry.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? entry.reason
+                    byID[entry.id] = BaselineEntry(id: entry.id, file: entry.file, line: entry.line,
+                                                   rule: entry.rule, before: entry.before, after: entry.after, reason: reason)
+                    preservedOutOfScope += 1
+                }
+            }
+        }
+        for finding in report.findings where finding.status.gap || finding.evidence == "baseline" {
+            let c = finding.candidate
+            let reason = reasons[c.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            byID[c.id] = BaselineEntry(id: c.id, file: c.file, line: c.line, rule: c.rule,
+                                       before: c.before, after: c.after, reason: reason)
+        }
+        let sorted = byID.values.sorted { ($0.file, $0.line, $0.rule, $0.id) < ($1.file, $1.line, $1.rule, $1.id) }
+        let finalIDs = Set(sorted.map(\.id))
+        let added = finalIDs.subtracting(existingIDs).count
+        let removed = existingIDs.subtracting(finalIDs).count
+        let data = try json(BaselineDocument(schema: 1, entries: sorted), pretty: true)
+        return BaselineWriteResult(data: data, total: sorted.count,
+                                   preservedOutOfScope: preservedOutOfScope, added: added, removed: removed)
     }
 
     public static func baseline(_ report: Report, preservingReasons existing: [String: String] = [:]) throws -> Data {
@@ -337,10 +463,18 @@ public enum Reporting {
         let scoreText = report.mutationScore.map { String(format: "%.1f%%", $0) } ?? "N/A"
         let gateText = report.minScore.map { String(format: " / min %.1f%%", $0) } ?? ""
         var rows = ""
+        var gapCount = 0
+        var incompleteCount = 0
+        var killedCount = 0
+        var otherCount = 0
         for f in report.findings {
             let c = f.candidate
             let status = f.status.rawValue
-            let cls = f.status == .killed ? "killed" : f.status.gap ? "gap" : f.status.incomplete ? "incomplete" : "other"
+            let cls: String
+            if f.status == .killed { cls = "killed"; killedCount += 1 }
+            else if f.status.gap { cls = "gap"; gapCount += 1 }
+            else if f.status.incomplete { cls = "incomplete"; incompleteCount += 1 }
+            else { cls = "other"; otherCount += 1 }
             let note = [f.detail.map { String($0.prefix(300)) }, f.status.gap ? c.suggestion : nil].compactMap { $0 }.joined(separator: " — ")
             rows += "<tr data-id=\"\(htmlEscape(c.id))\" data-status=\"\(htmlEscape(status))\" class=\"\(cls)\">" +
                 "<td><code>\(htmlEscape(c.file)):\(c.line):\(c.column)</code><div class=\"id\"><code>\(htmlEscape(c.id))</code></div></td>" +
@@ -349,6 +483,8 @@ public enum Reporting {
                 "<td><code>\(htmlEscape(c.before))</code> &rarr; <code>\(htmlEscape(c.after))</code></td>" +
                 "<td>\(htmlEscape(note))</td></tr>\n"
         }
+        let emptyDisplay = report.findings.isEmpty ? "" : " style=\"display:none\""
+        let otherOption = otherCount > 0 ? "\n        <option value=\"other\">Suppressed / Other (\(otherCount))</option>" : ""
         let doc = """
         <!DOCTYPE html>
         <html lang="en"><head><meta charset="utf-8"><title>targeted-mutation-swift report</title>
@@ -367,6 +503,7 @@ public enum Reporting {
         .badge.incomplete{background:#ffebe9;color:#cf222e}
         .badge.other{background:#eaeef2;color:#57606a}
         .id{margin-top:4px;font-size:11px;color:#57606a}
+        .empty{text-align:center;color:#57606a;padding:24px 8px}
         </style></head><body>
         <h1>targeted-mutation-swift</h1>
         <div class="cards">
@@ -375,15 +512,16 @@ public enum Reporting {
         <div class="card"><h3>Elapsed</h3><p>\(String(format: "%.3f", report.elapsedSeconds))s</p></div>
         <div class="card"><h3>Builds / Replays / Source</h3><p>\(report.stats.builds) / \(report.stats.mutationReplays) / \(report.stats.sourceRuns)</p></div>
         </div>
-        <label>Filter: <select onchange="for(const r of document.querySelectorAll('tbody tr')){r.style.display=!this.value||r.className===this.value?'':'none'}">
+        <label>Filter: <select onchange="let n=0;for(const r of document.querySelectorAll('tbody tr[data-id]')){const v=!this.value||r.className===this.value;r.style.display=v?'':'none';if(v)n++}document.getElementById('tmt-empty-row').style.display=n?'none':''">
         <option value="">All (\(report.findings.count))</option>
-        <option value="gap">Gaps only</option>
-        <option value="incomplete">Incomplete only</option>
-        <option value="killed">Killed only</option>
+        <option value="gap">Gaps only (\(gapCount))</option>
+        <option value="incomplete">Incomplete only (\(incompleteCount))</option>
+        <option value="killed">Killed only (\(killedCount))</option>\(otherOption)
         </select></label>
         <table><thead><tr><th>Location</th><th>Status</th><th>Rule</th><th>Edit</th><th>Detail / Guidance</th></tr></thead>
         <tbody>
-        \(rows)</tbody></table></body></html>
+        \(rows)<tr id="tmt-empty-row"\(emptyDisplay)><td colspan="5" class="empty">No candidates match the selected filter.</td></tr>
+        </tbody></table></body></html>
         """
         return Data((doc + "\n").utf8)
     }

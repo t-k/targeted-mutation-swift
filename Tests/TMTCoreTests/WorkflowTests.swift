@@ -127,7 +127,7 @@ import Testing
         }
         config.replayIDs = previous
         config.lines = values[1] == "whole" ? [] : [try SourceLines("F.swift:\(values[1] == "select" ? 2 : 5)")]
-        config.rules = values[2] == "all" ? [] : [values[2] == "match" ? "comparison-boundary" : "absent-rule"]
+        config.rules = values[2] == "all" ? [] : [values[2] == "match" ? "comparison-boundary" : "empty-array"]
         let choices = try Campaign.preview(config)
         let expected = all.filter {
             (previous?.contains($0.id) ?? true) &&

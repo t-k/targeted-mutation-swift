@@ -160,6 +160,8 @@ final class Journal: @unchecked Sendable {
             throw TMTError("Checkpoint is already in use: \(url.path)")
         }
         self.handle = handle
+        var initialized = false
+        defer { if !initialized { try? handle.close() } }
         let bytes = try handle.readToEnd() ?? Data()
         let header = Data(("tmt-swift-v1 " + key + "\n").utf8)
         if resume, !bytes.isEmpty {
@@ -187,7 +189,7 @@ final class Journal: @unchecked Sendable {
                 try handle.write(contentsOf: header)
                 try handle.synchronize()
             } else {
-                throw TMTError("Checkpoint does not match the workspace, toolchain, or options")
+                throw TMTError("Checkpoint does not match the workspace, toolchain, or options (pass --checkpoint-reset-on-mismatch to start fresh)")
             }
         } else {
             guard bytes.isEmpty else { throw TMTError("Checkpoint exists. Pass --resume or use a new file.") }
@@ -196,6 +198,7 @@ final class Journal: @unchecked Sendable {
             try handle.write(contentsOf: header)
             try handle.synchronize()
         }
+        initialized = true
     }
 
     private static func hasValidCheckpointHeader(_ bytes: Data) -> Bool {
@@ -223,6 +226,12 @@ final class Journal: @unchecked Sendable {
 
     static func identity(workspace: Workspace, configuration: Configuration, candidates: [Candidate],
                          includeTestFilter: Bool = true, includeXcodeSDKs: Bool = false) throws -> String {
+        try identityWithMetadata(workspace: workspace, configuration: configuration, candidates: candidates,
+                                 includeTestFilter: includeTestFilter, includeXcodeSDKs: includeXcodeSDKs).key
+    }
+
+    static func identityWithMetadata(workspace: Workspace, configuration: Configuration, candidates: [Candidate],
+                                     includeTestFilter: Bool = true, includeXcodeSDKs: Bool = false) throws -> (key: String, metadata: [String: String]) {
         let fm = FileManager.default
         guard let files = fm.enumerator(at: workspace.seed, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else {
             throw TMTError("Could not fingerprint checkpoint inputs")
@@ -240,22 +249,27 @@ final class Journal: @unchecked Sendable {
             .map { "\($0.key)=\($0.value)" }
         let evaluator = try currentExecutableURL()
         let executable = try Data(contentsOf: evaluator, options: [.mappedIfSafe])
-        var hashes = [dataFingerprint(executable), configuration.project.path, String(reflecting: configuration.xcode), configuration.swift,
-                      configuration.swiftBuildSystem ?? ""]
+        let executableHash = dataFingerprint(executable)
+        var optionHashes = [configuration.project.path, String(reflecting: configuration.xcode), configuration.swift,
+                            configuration.swiftBuildSystem ?? ""]
         if includeTestFilter {
-            hashes += [configuration.filter ?? "", String(configuration.sourceOnly), String(configuration.audit),
-                       String(configuration.deterministic), String(configuration.perTestReachability),
-                       String(configuration.assumeStandardIntegerOperators),
-                       configuration.timeout.map { "explicit:\($0)" } ?? "adaptive", String(configuration.buildTimeout)]
+            optionHashes += [configuration.filter ?? "", String(configuration.sourceOnly), String(configuration.audit),
+                             String(configuration.deterministic), String(configuration.perTestReachability),
+                             String(configuration.assumeStandardIntegerOperators),
+                             configuration.timeout.map { "explicit:\($0)" } ?? "adaptive", String(configuration.buildTimeout)]
         }
+        var hashes = [executableHash] + optionHashes
+        var toolchainHashes: [String] = []
         if configuration.xcode == nil {
             let version = try ProcessRunner().run(configuration.swift, ["--version"], at: configuration.project, timeout: 30)
             guard version.success else { throw TMTError("Could not fingerprint Swift toolchain: \(version.brief)") }
             hashes.append(version.output)
+            toolchainHashes.append(version.output)
         } else {
             let version = try ProcessRunner().run(configuration.xcrun, ["xcodebuild", "-version"], at: configuration.project, timeout: 30)
             guard version.success else { throw TMTError("Could not fingerprint Xcode: \(version.brief)") }
             hashes.append(version.output)
+            toolchainHashes.append(version.output)
             if includeXcodeSDKs {
                 let xcodebuildPath = try ProcessRunner().run(configuration.xcrun, ["--find", "xcodebuild"], at: configuration.project, timeout: 30)
                 let resolvedXcodebuild = xcodebuildPath.output.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -263,23 +277,39 @@ final class Journal: @unchecked Sendable {
                     throw TMTError("Could not locate xcodebuild: \(xcodebuildPath.brief)")
                 }
                 hashes.append(resolvedXcodebuild)
+                toolchainHashes.append(resolvedXcodebuild)
                 let sdks = try ProcessRunner().run(configuration.xcrun, ["xcodebuild", "-showsdks"], at: configuration.project, timeout: 30)
                 guard sdks.success else { throw TMTError("Could not fingerprint Xcode SDKs: \(sdks.brief)") }
                 hashes.append(sdks.output)
+                toolchainHashes.append(sdks.output)
             }
         }
+        var contentHashes: [String] = []
         for (path, url, symbolic) in inputs.sorted(by: { $0.0 < $1.0 }) {
             hashes.append(path)
-            if symbolic { hashes.append(try fm.destinationOfSymbolicLink(atPath: url.path)) }
-            else {
+            contentHashes.append(path)
+            if symbolic {
+                let dest = try fm.destinationOfSymbolicLink(atPath: url.path)
+                hashes.append(dest)
+                contentHashes.append(dest)
+            } else {
                 let mode = (try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0
                 hashes.append("mode:\(mode)")
                 let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-                hashes.append(dataFingerprint(data))
+                let fp = dataFingerprint(data)
+                hashes.append(fp)
+                contentHashes.append(fp)
             }
         }
         hashes += candidates.map(\.id)
-        return fingerprint(hashes + environment)
+        let metadata: [String: String] = [
+            "executable": executableHash,
+            "options": fingerprint(optionHashes),
+            "toolchain": fingerprint(toolchainHashes),
+            "sources": fingerprint(contentHashes),
+            "environment": fingerprint(environment)
+        ]
+        return (fingerprint(hashes + environment), metadata)
     }
     private static func dataFingerprint(_ data: Data) -> String {
         var value: UInt64 = 0xcbf29ce484222325

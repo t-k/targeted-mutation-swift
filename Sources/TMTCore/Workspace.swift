@@ -159,8 +159,14 @@ struct SwiftPMInventory: Decodable {
     let targets: [Target]
 
     static func load(driver: String, project: URL) throws -> SwiftPMInventory {
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tmt-swiftpm-describe-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: scratch) }
         let result = try ProcessRunner().run(driver,
-            ["package", "--package-path", project.path, "describe", "--type", "json"], at: project, timeout: 60)
+            ["package", "--package-path", project.path, "--scratch-path", scratch.path, "describe", "--type", "json"],
+            at: project, timeout: 60)
         guard result.success else { throw TMTError("SwiftPM target discovery failed: \(result.brief)") }
         // SwiftPM can emit a warning around the JSON for an empty or unusual target.
         guard let start = result.output.firstIndex(of: "{"), let end = result.output.lastIndex(of: "}") else {

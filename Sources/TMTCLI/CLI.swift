@@ -8,7 +8,7 @@ import Glibc
 
 @main
 struct SwiftTMT {
-    static let version = "0.4.0"
+    static let version = "0.5.0"
 
     static func main() {
         Interruptions.install()
@@ -48,6 +48,7 @@ struct SwiftTMT {
         var extraOutputs: [(format: OutputFormat, path: URL)] = []
         var baseline: URL?
         var writeBaseline: URL?
+        var replaceBaseline = false
         var replayReport: URL?
         var configPath: URL?
         var noConfig = false
@@ -110,6 +111,8 @@ struct SwiftTMT {
             case "--replay-survivors":
                 guard replayReport == nil else { throw TMTError("--replay-survivors accepts one report") }
                 replayReport = location(try value())
+            case "--allow-stale-survivors": try flag(); config.allowStaleSurvivors = true
+            case "--fail-on-empty": try flag(); config.failOnEmpty = true; cliSet.insert("fail_on_empty")
             case "--progress": try flag(); showProgress = true
             case "--filter", "--test": config.filter = try value(); cliSet.insert("filter")
             case "--swift": config.swift = try value(); cliSet.insert("swift")
@@ -123,6 +126,7 @@ struct SwiftTMT {
             case "--checkpoint": config.checkpoint = location(try value())
             case "--baseline": baseline = location(try value()); cliSet.insert("baseline")
             case "--write-baseline": writeBaseline = location(try value())
+            case "--replace-baseline": try flag(); replaceBaseline = true
             case "--format":
                 let name = try value()
                 guard let selected = OutputFormat(rawValue: name) else { throw TMTError("Unknown output format: \(name)") }
@@ -195,6 +199,7 @@ struct SwiftTMT {
             if format == nil, let v = fc.format, let parsed = OutputFormat(rawValue: v) { format = parsed }
             if showProgress == nil, let v = fc.progress { showProgress = v }
             if !cliSet.contains("min_score"), let v = fc.minScore { config.minScore = v }
+            if !cliSet.contains("fail_on_empty"), let v = fc.failOnEmpty { config.failOnEmpty = v }
             if cliSet.contains("source_only"), config.sourceOnly, !cliSet.contains("audit") { config.audit = false }
         }
         let resolvedFormat = format ?? .text
@@ -223,6 +228,8 @@ struct SwiftTMT {
         if config.undoChanges, config.since == nil { throw TMTError("--undo-changes requires --since") }
         if config.audit, config.sourceOnly { throw TMTError("--audit requires the shared execution route") }
         if config.buildCache != nil, isList { throw TMTError("--build-cache is not supported with list") }
+        if replaceBaseline, writeBaseline == nil { throw TMTError("--replace-baseline requires --write-baseline") }
+        if config.allowStaleSurvivors, replayReport == nil { throw TMTError("--allow-stale-survivors requires --replay-survivors") }
         func resolvedPath(_ url: URL) -> String {
             let parent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
             let full = parent.appendingPathComponent(url.lastPathComponent).path
@@ -264,11 +271,15 @@ struct SwiftTMT {
             config.baselineReasons = reasons
             config.baselineIDs = Set(reasons.keys)
         }
-        var existingWriteBaselineReasons: [String: String] = [:]
         if !isList, let writeBaseline, FileManager.default.fileExists(atPath: writeBaseline.path) {
-            existingWriteBaselineReasons = try Reporting.baselineReasons(from: writeBaseline)
+            // Validate existing destination upfront before running builds.
+            _ = try Reporting.baselineEntries(from: writeBaseline)
         }
-        if let replayReport { config.replayIDs = try Reporting.replayIDs(Data(contentsOf: replayReport)) }
+        if let replayReport {
+            let summaries = try Reporting.replayCandidates(Data(contentsOf: replayReport))
+            config.replayIDs = Set(summaries.map(\.id))
+            config.replaySummaries = Dictionary(uniqueKeysWithValues: summaries.map { ($0.id, $0) })
+        }
         let result: Data
         let code: Int32
         if isList {
@@ -284,12 +295,18 @@ struct SwiftTMT {
             for extra in extraOutputs {
                 try Reporting.report(report, as: extra.format).write(to: extra.path, options: .atomic)
             }
-            if let writeBaseline {
-                var preserved = config.baselineReasons
-                for (id, reason) in existingWriteBaselineReasons where !reason.isEmpty {
-                    if preserved[id]?.isEmpty ?? true { preserved[id] = reason }
+            if let writeBaseline, !Interruptions.requested {
+                if let written = try writeBaselineWithLock(
+                    to: writeBaseline,
+                    report: report,
+                    preservingReasons: config.baselineReasons,
+                    isScoped: config.isScoped,
+                    defaultProfileOnly: !config.full && !config.sourceOnly,
+                    replace: replaceBaseline
+                ) {
+                    let summary = "Updated baseline \(writeBaseline.path): \(written.total) entries (\(written.preservedOutOfScope) out-of-scope preserved, \(written.added) added, \(written.removed) removed)"
+                    writeProgress(summary)
                 }
-                try Reporting.baseline(report, preservingReasons: preserved).write(to: writeBaseline, options: .atomic)
             }
             code = report.exitCode
         }
@@ -300,6 +317,41 @@ struct SwiftTMT {
 
     private static func writeProgress(_ message: String) {
         FileHandle.standardError.write(Data(("targeted-mutation-swift: " + Reporting.safe(message) + "\n").utf8))
+    }
+
+    private static func writeBaselineWithLock(to destination: URL,
+                                              report: Report,
+                                              preservingReasons: [String: String],
+                                              isScoped: Bool,
+                                              defaultProfileOnly: Bool,
+                                              replace: Bool) throws -> Reporting.BaselineWriteResult? {
+        let parent = destination.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let dirFD = open(parent.path, O_RDONLY | O_CLOEXEC)
+        guard dirFD >= 0 else { throw TMTError("Could not open baseline directory for locking: \(parent.path)") }
+        defer { close(dirFD) }
+        guard flock(dirFD, LOCK_EX) == 0 else {
+            throw TMTError("Could not lock baseline directory: \(parent.path)")
+        }
+        defer { _ = flock(dirFD, LOCK_UN) }
+        guard !Interruptions.requested else { return nil }
+        let latestExisting: [BaselineEntry]
+        if FileManager.default.fileExists(atPath: destination.path) {
+            latestExisting = try Reporting.baselineEntries(from: destination)
+        } else {
+            latestExisting = []
+        }
+        let written = try Reporting.mergedBaseline(
+            report,
+            existingEntries: latestExisting,
+            preservingReasons: preservingReasons,
+            isScoped: isScoped,
+            defaultProfileOnly: defaultProfileOnly,
+            replace: replace
+        )
+        guard !Interruptions.requested else { return nil }
+        try written.data.write(to: destination, options: .atomic)
+        return written
     }
 
     static let help = """
@@ -316,6 +368,8 @@ struct SwiftTMT {
       --candidate ID                   Replay a candidate from list or a report (repeatable)
       --lines FILE[:LINE[-LINE]]       Restrict edits to project-relative lines (repeatable)
       --replay-survivors PATH          Reevaluate survivors from a JSON or JSONL report
+      --allow-stale-survivors          Skip stale replay IDs and evaluate remaining valid candidates
+      --fail-on-empty                  Exit 1 when no mutation candidates are selected
       --config PATH                    Load defaults from a .toml or .json file
       --no-config                      Disable automatic tmt.toml / tmt.json discovery
       --progress                       Print campaign progress to stderr
@@ -345,7 +399,8 @@ struct SwiftTMT {
       --undo-changes                   Add inverse edits for changed Git hunks
       --shard INDEX/TOTAL              Take one deterministic zero-based shard
       --baseline PATH                  Suppress findings from a prior JSON baseline
-      --write-baseline PATH            Write observed survivors with context and preserved reasons
+      --write-baseline PATH            Write observed survivors (merges out-of-scope entries when scoped)
+      --replace-baseline               Replace an existing --write-baseline file instead of merging
       --checkpoint PATH [--resume]     Persist completed verdicts for identical inputs
       --checkpoint-reset-on-mismatch   Reset checkpoint and start fresh when fingerprint mismatches
       --format text|json|jsonl|sarif|markdown|html

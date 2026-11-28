@@ -225,6 +225,34 @@ public struct RunStats: Codable, Sendable {
     public internal(set) var sourceRoutes: [String: Int]?
     public internal(set) var reusedEdits: Int?
     public internal(set) var buildCache: String?
+    public internal(set) var buildCacheDetail: String?
+    public internal(set) var staleReplayIDs: [String]?
+    public internal(set) var emptyScopeReason: String?
+}
+
+public struct ReplayCandidateSummary: Equatable, Sendable {
+    public let id: String
+    public let file: String?
+    public let line: Int?
+    public let rule: String?
+    public let before: String?
+    public let after: String?
+
+    public init(id: String, file: String? = nil, line: Int? = nil, rule: String? = nil, before: String? = nil, after: String? = nil) {
+        self.id = id
+        self.file = file
+        self.line = line
+        self.rule = rule
+        self.before = before
+        self.after = after
+    }
+
+    public var briefDescription: String {
+        if let file, let line, let rule, let before, let after {
+            return "\(file):\(line) \(rule) \(before) → \(after) [\(id)]"
+        }
+        return id
+    }
 }
 
 public struct Report: Codable, Sendable {

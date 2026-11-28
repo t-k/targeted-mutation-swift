@@ -32,6 +32,7 @@ public struct ProjectConfig: Sendable, Equatable {
     public var format: String?
     public var progress: Bool?
     public var minScore: Double?
+    public var failOnEmpty: Bool?
     public var baseDirectory: URL
 
     public init(baseDirectory: URL) {
@@ -163,8 +164,14 @@ public struct ProjectConfig: Sendable, Equatable {
             case "audit": config.audit = try bool(value, key)
             case "include": config.includes = try stringArray(value, key)
             case "exclude": config.excludes = try stringArray(value, key)
-            case "rule": config.rules = try stringArray(value, key)
-            case "exclude_rule": config.excludedRules = try stringArray(value, key)
+            case "rule":
+                let rules = try stringArray(value, key)
+                try Scanner.validateRules(rules, allowExcludeOnly: false)
+                config.rules = rules
+            case "exclude_rule":
+                let excluded = try stringArray(value, key)
+                try Scanner.validateRules(excluded, allowExcludeOnly: true)
+                config.excludedRules = excluded
             case "filter": config.filter = try string(value, key)
             case "swift": config.swift = try string(value, key)
             case "swift_build_system":
@@ -201,6 +208,7 @@ public struct ProjectConfig: Sendable, Equatable {
                 let s = try doubleVal(value, key)
                 guard s.isFinite, s >= 0, s <= 100 else { throw TMTError("Config key 'min_score' expects a number in [0, 100]") }
                 config.minScore = s
+            case "fail_on_empty": config.failOnEmpty = try bool(value, key)
             default:
                 throw TMTError("Unknown configuration key: '\(key)'")
             }

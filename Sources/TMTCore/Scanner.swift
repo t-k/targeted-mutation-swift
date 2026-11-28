@@ -1,4 +1,5 @@
 import Foundation
+internal import SwiftOperators
 internal import SwiftParser
 internal import SwiftSyntax
 
@@ -14,6 +15,87 @@ struct IgnoreDirective {
 }
 
 public enum Scanner {
+    public static let defaultRules: Set<String> = [
+        "comparison-boundary", "comparison-negation", "integer-threshold", "comparison-margin"
+    ]
+
+    public static let knownRules: Set<String> = [
+        // Default profile
+        "comparison-boundary", "comparison-negation", "integer-threshold", "comparison-margin",
+        // Full profile: comparisons & conditions
+        "comparison-operator", "comparison-constant", "condition-constant", "condition-negation",
+        // Full profile: arithmetic, bitwise & assignment
+        "arithmetic-operator", "compound-assignment", "unary-sign", "remove-bitwise-not",
+        // Full profile: booleans & logic
+        "logical-operator", "logical-operand", "boolean-literal", "boolean-value", "remove-not",
+        // Full profile: optionals & ternaries
+        "nil-coalescing", "nil-coalescing-fallback", "optional-force", "remove-force-unwrap",
+        "ternary-branch", "ternary-swap",
+        // Full profile: literals, collections & returns
+        "integer-literal", "float-literal", "string-empty", "empty-array", "remove-array-element",
+        "empty-dictionary", "return-value", "range-boundary",
+        // Full profile: methods & control flow
+        "method-alternative", "remove-call", "empty-block", "remove-else", "loop-control",
+        // Apple-specific rules
+        "apple-continuation-resume-removal", "apple-post-await-cancellation-guard-removal",
+        "apple-required-decode-introduction", "apple-foreground-event-replacement",
+        "apple-task-id-removal", "apple-accessibility-label-removal", "apple-hit-area-shape-removal",
+        // Diff / git hunk reversion
+        "pr-revert"
+    ]
+
+    public static let excludeOnlyRules: Set<String> = [
+        "string-empty:messages"
+    ]
+
+    public static func validateRules(_ rules: [String], allowExcludeOnly: Bool) throws {
+        let allowed = allowExcludeOnly ? knownRules.union(excludeOnlyRules) : knownRules
+        for rule in rules {
+            if !allowExcludeOnly && excludeOnlyRules.contains(rule) {
+                throw TMTError("Rule '\(rule)' is only supported with --exclude-rule.")
+            }
+            guard allowed.contains(rule) else {
+                if let suggestion = closestRule(to: rule, in: allowed) {
+                    throw TMTError("Unknown rule '\(rule)'. Did you mean '\(suggestion)'?")
+                }
+                throw TMTError("Unknown rule '\(rule)'.")
+            }
+        }
+    }
+
+    private static func closestRule(to target: String, in candidates: Set<String>) -> String? {
+        guard !target.isEmpty else { return nil }
+        let limit = max(2, target.count / 3)
+        var best: (name: String, distance: Int)?
+        for candidate in candidates.sorted() {
+            let dist = levenshtein(target, candidate)
+            if dist <= limit {
+                if best == nil || dist < best!.distance {
+                    best = (candidate, dist)
+                }
+            }
+        }
+        return best?.name
+    }
+
+    private static func levenshtein(_ lhs: String, _ rhs: String) -> Int {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        if a.isEmpty { return b.count }
+        if b.isEmpty { return a.count }
+        var prev = Array(0...b.count)
+        var curr = Array(repeating: 0, count: b.count + 1)
+        for i in 1...a.count {
+            curr[0] = i
+            for j in 1...b.count {
+                let cost = a[i - 1] == b[j - 1] ? 0 : 1
+                curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            }
+            swap(&prev, &curr)
+        }
+        return prev[b.count]
+    }
+
     public static func scan(file: String, source: String, full: Bool, excludeMessageStrings: Bool = false) throws -> [Candidate] {
         let tree = Parser.parse(source: source)
         guard !tree.hasError else { throw TMTError("SwiftSyntax could not parse \(file)") }
@@ -240,6 +322,14 @@ private final class Catalogue: SyntaxVisitor {
                                 expected: symbol == "<" ? input < boundaryValue : symbol == ">" ? input > boundaryValue :
                                     symbol == "<=" ? input <= boundaryValue : input >= boundaryValue), context: Syntax(node))
                     }
+                } else if elements.count > 3, let boundaryValue, Self.boundaries[symbol] != nil,
+                          foldedRightOperandMatches(node: node, operatorRange: originalOperator, rightRange: range(right)) {
+                    for step in [-1, 1] {
+                        let (shifted, overflow) = boundaryValue.addingReportingOverflow(Int64(step))
+                        guard !overflow else { continue }
+                        add(range(right), rule: "integer-threshold", after: String(shifted), schema: nil,
+                            suggestion: nil, context: Syntax(node))
+                    }
                 } else if elements.count == 3, boundaryValue == nil, Self.boundaries[symbol] != nil,
                           shape?.rightOperand != nil {
                     let rhsText = right.trimmedDescription
@@ -290,6 +380,15 @@ private final class Catalogue: SyntaxVisitor {
         let spelling = node.trimmedDescription
         guard spelling.utf8.allSatisfy({ $0 == 45 || $0 == 95 || (48...57).contains($0) }) else { return nil }
         return Int64(spelling.replacingOccurrences(of: "_", with: ""))
+    }
+
+    private func foldedRightOperandMatches(node: SequenceExprSyntax, operatorRange: Range<Int>, rightRange: Range<Int>) -> Bool {
+        guard let folded = try? OperatorTable.standardOperators.foldSingle(node),
+              folded.description == node.description else { return false }
+        let offset = node.position.utf8Offset - folded.position.utf8Offset
+        let matcher = FoldedComparisonMatcher(offset: offset, operatorRange: operatorRange, rightRange: rightRange)
+        matcher.walk(folded)
+        return matcher.matched
     }
 
     private func enclosingFunction(_ node: some SyntaxProtocol) -> FunctionDeclSyntax? {
@@ -890,4 +989,35 @@ private final class ImpureBindingChecker: SyntaxVisitor {
 
     override func visit(_ node: FunctionDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
     override func visit(_ node: ClosureExprSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+}
+
+private final class FoldedComparisonMatcher: SyntaxVisitor {
+    let offset: Int
+    let operatorRange: Range<Int>
+    let rightRange: Range<Int>
+    var matched = false
+
+    init(offset: Int, operatorRange: Range<Int>, rightRange: Range<Int>) {
+        self.offset = offset
+        self.operatorRange = operatorRange
+        self.rightRange = rightRange
+        super.init(viewMode: .sourceAccurate)
+    }
+
+    override func visit(_ node: InfixOperatorExprSyntax) -> SyntaxVisitorContinueKind {
+        guard !matched else { return .skipChildren }
+        if let op = node.operator.as(BinaryOperatorExprSyntax.self) {
+            let opStart = op.operator.positionAfterSkippingLeadingTrivia.utf8Offset + offset
+            let opEnd = op.operator.endPositionBeforeTrailingTrivia.utf8Offset + offset
+            if opStart..<opEnd == operatorRange {
+                let rhsStart = node.rightOperand.positionAfterSkippingLeadingTrivia.utf8Offset + offset
+                let rhsEnd = node.rightOperand.endPositionBeforeTrailingTrivia.utf8Offset + offset
+                if rhsStart..<rhsEnd == rightRange {
+                    matched = true
+                    return .skipChildren
+                }
+            }
+        }
+        return .visitChildren
+    }
 }

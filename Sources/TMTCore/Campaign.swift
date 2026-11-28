@@ -1,5 +1,10 @@
 import Dispatch
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 public struct Configuration: Sendable {
     public var project: URL
@@ -19,6 +24,9 @@ public struct Configuration: Sendable {
     public var excludedRules: [String] = []
     public var selectedIDs: Set<String> = []
     public var replayIDs: Set<String>?
+    public var replaySummaries: [String: ReplayCandidateSummary] = [:]
+    public var allowStaleSurvivors = false
+    public var failOnEmpty = false
     public var lines: [SourceLines] = []
     public var filter: String?
     public var since: String?
@@ -43,6 +51,11 @@ public struct Configuration: Sendable {
     public init(project: URL, swift: String) {
         self.project = project
         self.swift = swift
+    }
+
+    public var isScoped: Bool {
+        !lines.isEmpty || !includes.isEmpty || !excludes.isEmpty || !rules.isEmpty || !excludedRules.isEmpty ||
+            since != nil || !selectedIDs.isEmpty || replayIDs != nil || shardCount > 1
     }
 }
 
@@ -72,19 +85,79 @@ public enum Campaign {
     private struct Plan {
         let sources: [String: SourceFile]
         let candidates: [Candidate]
+        let staleReplayIDs: [String]
+        let emptyScopeReason: String?
     }
 
     private static func plan(_ config: Configuration, checkout: URL) throws -> Plan {
         guard config.shardCount > 0, (0..<config.shardCount).contains(config.shardIndex) else { throw TMTError("Invalid shard") }
-        for path in Set(config.lines.map(\.file)).sorted() {
-            var directory: ObjCBool = false
+        try Scanner.validateRules(config.rules, allowExcludeOnly: false)
+        try Scanner.validateRules(config.excludedRules, allowExcludeOnly: true)
+        var lineCountsByFile: [String: Int] = [:]
+        let canonicalCheckout = Workspace.canonical(checkout)
+        for lineSpec in config.lines {
+            let path = lineSpec.file
             let file = checkout.appendingPathComponent(path)
-            guard file.pathExtension == "swift",
-                  FileManager.default.fileExists(atPath: file.path, isDirectory: &directory),
-                  !directory.boolValue else { throw TMTError("Unknown Swift source in --lines: \(path)") }
+            if lineCountsByFile[path] == nil {
+                guard file.pathExtension == "swift" else {
+                    throw TMTError("Unknown Swift source in --lines: \(path)")
+                }
+                var linkInfo = stat()
+                guard lstat(file.path, &linkInfo) == 0, (linkInfo.st_mode & S_IFMT) == S_IFREG else {
+                    throw TMTError("Unknown Swift source in --lines: \(path)")
+                }
+                guard Workspace.relative(Workspace.canonical(file), to: canonicalCheckout) != nil else {
+                    throw TMTError("Unknown Swift source in --lines: \(path)")
+                }
+                if lineSpec.lines != nil {
+                    let fd = open(file.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+                    guard fd >= 0 else { throw TMTError("Unknown Swift source in --lines: \(path)") }
+                    defer { close(fd) }
+                    var fdInfo = stat()
+                    guard fstat(fd, &fdInfo) == 0, (fdInfo.st_mode & S_IFMT) == S_IFREG else {
+                        throw TMTError("Unknown Swift source in --lines: \(path)")
+                    }
+                    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                    let data = try handle.readToEnd() ?? Data()
+                    guard let text = String(data: data, encoding: .utf8) else {
+                        throw TMTError("Source file in --lines is not valid UTF-8: \(path)")
+                    }
+                    let map = SourceMap(text)
+                    let physicalCount = text.isEmpty ? 0 : (text.utf8.last == 10 ? max(1, map.starts.count - 1) : map.starts.count)
+                    let count = config.undoChanges ? max(physicalCount, map.starts.count) : physicalCount
+                    lineCountsByFile[path] = count
+                }
+            }
+            if let range = lineSpec.lines {
+                if lineCountsByFile[path] == nil {
+                    let fd = open(file.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+                    guard fd >= 0 else { throw TMTError("Unknown Swift source in --lines: \(path)") }
+                    defer { close(fd) }
+                    var fdInfo = stat()
+                    guard fstat(fd, &fdInfo) == 0, (fdInfo.st_mode & S_IFMT) == S_IFREG else {
+                        throw TMTError("Unknown Swift source in --lines: \(path)")
+                    }
+                    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                    let data = try handle.readToEnd() ?? Data()
+                    guard let text = String(data: data, encoding: .utf8) else {
+                        throw TMTError("Source file in --lines is not valid UTF-8: \(path)")
+                    }
+                    let map = SourceMap(text)
+                    let physicalCount = text.isEmpty ? 0 : (text.utf8.last == 10 ? max(1, map.starts.count - 1) : map.starts.count)
+                    let count = config.undoChanges ? max(physicalCount, map.starts.count) : physicalCount
+                    lineCountsByFile[path] = count
+                }
+                let effectiveLineCount = lineCountsByFile[path] ?? 0
+                if range.lowerBound > effectiveLineCount || range.upperBound > effectiveLineCount {
+                    let label = range.lowerBound == range.upperBound ? "\(range.lowerBound)" : "\(range.lowerBound)-\(range.upperBound)"
+                    throw TMTError("Line range \(label) is out of range for \(path) (file has \(effectiveLineCount) line(s))")
+                }
+            }
         }
         if config.replayIDs?.isEmpty == true, config.selectedIDs.isEmpty {
-            return Plan(sources: [:], candidates: [])
+            let reason = "previous report contained 0 surviving gaps to replay"
+            if config.failOnEmpty { throw TMTError("No mutation candidates selected (\(reason)).") }
+            return Plan(sources: [:], candidates: [], staleReplayIDs: [], emptyScopeReason: reason)
         }
         let inventory = config.xcode == nil ? try SwiftPMInventory.load(driver: config.swift, project: checkout) : nil
         let sources = try SourceFile.discover(project: checkout, include: config.includes,
@@ -94,6 +167,7 @@ public enum Campaign {
         var candidates: [Candidate] = []
         let requested = config.selectedIDs.union(config.replayIDs ?? [])
         var available: Set<String> = []
+        var scannedTotal = 0
         func lineMatches(_ candidate: Candidate) -> Bool {
             config.lines.isEmpty || config.lines.contains { $0.contains(candidate) }
         }
@@ -102,24 +176,26 @@ public enum Campaign {
                !config.lines.contains(where: { $0.file == source.path }) { continue }
             let scanned = try Scanner.scan(file: source.path, source: source.text,
                 full: config.full || config.sourceOnly || config.replayIDs != nil)
+            scannedTotal += scanned.count
             if !requested.isEmpty { available.formUnion(scanned.lazy.map(\.id).filter { requested.contains($0) }) }
             candidates += scanned.filter { scope?.contains($0, restricting: config.lines) ?? lineMatches($0) }
         }
         if let reverts = scope?.reverts {
+            scannedTotal += reverts.count
             if !requested.isEmpty { available.formUnion(reverts.lazy.map(\.id).filter { requested.contains($0) }) }
             candidates += reverts.filter(lineMatches)
         }
+        let afterScopeCount = candidates.count
+        var staleReplayIDs: [String] = []
         if let replay = config.replayIDs {
-            let stale = replay.subtracting(available)
-            guard stale.isEmpty else {
-                throw TMTError("Previous report contains \(stale.count) stale or unavailable candidate IDs: \(stale.sorted().prefix(5).joined(separator: ", ")). List current candidates or check the source selection.")
-            }
+            staleReplayIDs = replay.subtracting(available).sorted()
             candidates = candidates.filter { replay.contains($0.id) }
         }
         if !config.selectedIDs.isSubset(of: available) {
             throw TMTError("Unknown candidate IDs: \(config.selectedIDs.subtracting(available).sorted().joined(separator: ", "))")
         }
         if !config.selectedIDs.isEmpty { candidates = candidates.filter { config.selectedIDs.contains($0.id) } }
+        let afterReplayCount = candidates.count
         if !config.rules.isEmpty { candidates = candidates.filter { config.rules.contains($0.rule) } }
         if !config.excludedRules.isEmpty {
             let excludeMessageStrings = config.excludedRules.contains("string-empty:messages")
@@ -127,6 +203,7 @@ public enum Campaign {
                 !config.excludedRules.contains($0.rule) && !(excludeMessageStrings && $0.isMessageString)
             }
         }
+        let afterRuleCount = candidates.count
         guard config.shardCount > 0, (0..<config.shardCount).contains(config.shardIndex) else { throw TMTError("Invalid shard") }
         if config.shardCount > 1 {
             candidates = candidates.filter {
@@ -134,7 +211,54 @@ public enum Campaign {
                 return value % UInt64(config.shardCount) == UInt64(config.shardIndex)
             }
         }
-        return Plan(sources: Dictionary(uniqueKeysWithValues: sources.map { ($0.path, $0) }), candidates: candidates)
+        if !staleReplayIDs.isEmpty, !config.allowStaleSurvivors {
+            let details = staleReplayIDs.prefix(5).map { id in
+                config.replaySummaries[id]?.briefDescription ?? id
+            }.joined(separator: "; ")
+            let more = staleReplayIDs.count > 5 ? " (+\(staleReplayIDs.count - 5) more)" : ""
+            let remaining = candidates.count
+            let hint = remaining > 0
+                ? " Pass --allow-stale-survivors to evaluate the remaining \(remaining) valid candidate(s)."
+                : " List current candidates or check the source selection."
+            throw TMTError("Previous report contains \(staleReplayIDs.count) stale or unavailable candidate IDs: \(details)\(more).\(hint)")
+        }
+        let emptyReason: String?
+        if candidates.isEmpty {
+            if sources.isEmpty {
+                emptyReason = (!config.includes.isEmpty || !config.excludes.isEmpty)
+                    ? "no source files matched --include/--exclude"
+                    : "no Swift source files discovered"
+            } else if scannedTotal == 0 {
+                emptyReason = "no mutation sites found in selected source files"
+            } else if afterScopeCount == 0 {
+                if config.since != nil && !config.lines.isEmpty {
+                    emptyReason = "no candidates matched --since and --lines"
+                } else if config.since != nil {
+                    emptyReason = "no candidates matched --since"
+                } else {
+                    emptyReason = "no candidates matched --lines"
+                }
+            } else if afterReplayCount == 0 {
+                if !staleReplayIDs.isEmpty, let replayCount = config.replayIDs?.count, staleReplayIDs.count == replayCount {
+                    emptyReason = "all \(staleReplayIDs.count) replay candidate(s) were stale"
+                } else if !staleReplayIDs.isEmpty {
+                    emptyReason = "no remaining valid replay candidates matched the current selection"
+                } else {
+                    emptyReason = "no candidates matched --replay-survivors/--candidate"
+                }
+            } else if afterRuleCount == 0 {
+                emptyReason = "no candidates matched --rule/--exclude-rule"
+            } else {
+                emptyReason = "no candidates assigned to shard \(config.shardIndex)/\(config.shardCount)"
+            }
+        } else {
+            emptyReason = nil
+        }
+        if config.failOnEmpty, candidates.isEmpty {
+            throw TMTError("No mutation candidates selected (\(emptyReason ?? "empty scope")).")
+        }
+        return Plan(sources: Dictionary(uniqueKeysWithValues: sources.map { ($0.path, $0) }),
+                    candidates: candidates, staleReplayIDs: staleReplayIDs, emptyScopeReason: emptyReason)
     }
 
     private static func evaluate(_ config: Configuration, workspace: Workspace, started: ContinuousClock.Instant,
@@ -145,6 +269,11 @@ public enum Campaign {
         let selection = try telemetry.measure("discovery") { try plan(config, checkout: project) }
         var byID: [String: Finding] = [:]
         var stats = RunStats()
+        if !selection.staleReplayIDs.isEmpty {
+            stats.staleReplayIDs = selection.staleReplayIDs
+            telemetry.phase("Skipping \(selection.staleReplayIDs.count) stale replay candidate(s)")
+        }
+        stats.emptyScopeReason = selection.emptyScopeReason
         let journal: Journal?
         if let path = config.checkpoint {
             let key = try Journal.identity(workspace: workspace, configuration: config, candidates: selection.candidates)
@@ -200,21 +329,25 @@ public enum Campaign {
         if !pending.isEmpty {
             var cachedLane: Lane?
             var cacheKey: String?
+            var cacheMetadata: [String: String] = [:]
             if let cacheLocation {
                 do {
                     cache = try BaselineBuildCache(location: cacheLocation, workspace: workspace, xcode: config.xcode)
                     if let cache {
                         let prepared = try telemetry.measure("baseline-cache-prepare") {
-                            let key = try BaselineBuildCache.key(workspace: workspace, config: config)
-                            cacheKey = key
-                            return try cache.prepare(workspace, key: key)
+                            let computed = try BaselineBuildCache.keyAndMetadata(workspace: workspace, config: config)
+                            cacheKey = computed.key
+                            cacheMetadata = computed.metadata
+                            return try cache.prepare(workspace, key: computed.key, metadata: computed.metadata)
                         }
                         cachedLane = prepared.lane
                         stats.buildCache = prepared.hit ? "hit" : "miss"
+                        stats.buildCacheDetail = prepared.missReason
                     } else { stats.buildCache = "busy" }
                 } catch {
                     cache = nil
                     stats.buildCache = "unavailable"
+                    stats.buildCacheDetail = String(describing: error)
                     telemetry.phase("Build cache unavailable: \(error)")
                 }
             }
@@ -226,16 +359,17 @@ public enum Campaign {
                 stats.builds += 1
                 return try telemetry.measure("baseline-build") { try backend.build(control, phase: "Building baseline", telemetry: telemetry) }
             }
-            func useColdArtifacts() throws {
+            func useColdArtifacts(reason: String) throws {
                 cache?.discardImage()
                 let manager = FileManager.default
                 if manager.fileExists(atPath: control.build.path) { try manager.removeItem(at: control.build) }
                 stats.buildCache = "miss"
+                stats.buildCacheDetail = reason
             }
             func stageBaseline() {
                 guard let cache, let cacheKey, stats.buildCache == "miss" else { return }
                 do {
-                    try telemetry.measure("baseline-cache-save") { try cache.stage(control, key: cacheKey) }
+                    try telemetry.measure("baseline-cache-save") { try cache.stage(control, key: cacheKey, metadata: cacheMetadata) }
                     staged = true
                 } catch { telemetry.phase("Could not stage baseline build artifacts: \(error)") }
             }
@@ -252,7 +386,7 @@ public enum Campaign {
             }
             var build = try buildBaseline()
             if !build.success, !build.timedOut, !Interruptions.requested, stats.buildCache == "hit" {
-                try useColdArtifacts()
+                try useColdArtifacts(reason: "build-failed")
                 build = try buildBaseline()
             }
             guard build.success else { throw TMTError("Baseline build failed: \(build.brief)") }
@@ -261,7 +395,7 @@ public enum Campaign {
             if suite.state != .passed, stats.buildCache == "hit" {
                 cache?.discardImage()
                 if suite.state == .unconfirmed, !Interruptions.requested {
-                    try useColdArtifacts()
+                    try useColdArtifacts(reason: "test-unconfirmed")
                     let build = try buildBaseline()
                     guard build.success else { throw TMTError("Baseline build failed: \(build.brief)") }
                     stageBaseline()

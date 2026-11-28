@@ -29,8 +29,14 @@ final class BaselineBuildCache {
     }
 
     static func key(workspace: Workspace, config: Configuration) throws -> String {
-        let identity = try Journal.identity(workspace: workspace, configuration: config, candidates: [],
-                                            includeTestFilter: false, includeXcodeSDKs: config.xcode != nil)
+        try keyAndMetadata(workspace: workspace, config: config).key
+    }
+
+    static func keyAndMetadata(workspace: Workspace, config: Configuration) throws -> (key: String, metadata: [String: String]) {
+        let computed = try Journal.identityWithMetadata(workspace: workspace, configuration: config, candidates: [],
+                                                        includeTestFilter: false, includeXcodeSDKs: config.xcode != nil)
+        let identity = computed.key
+        var metadata = computed.metadata
         let manager = FileManager.default
         guard let entries = manager.enumerator(at: workspace.seed, includingPropertiesForKeys: [.isSymbolicLinkKey]) else {
             throw TMTError("Could not fingerprint build cache input permissions")
@@ -44,7 +50,9 @@ final class BaselineBuildCache {
             }
             permissions.append("\(path):\(mode)")
         }
-        return fingerprint([identity] + permissions.sorted())
+        let sortedPermissions = permissions.sorted()
+        metadata["permissions"] = fingerprint(sortedPermissions)
+        return (fingerprint([identity] + sortedPermissions), metadata)
     }
 
     init?(location: URL, workspace: Workspace, xcode: XcodeConfiguration? = nil) throws {
@@ -94,28 +102,50 @@ final class BaselineBuildCache {
         close(descriptor)
     }
 
-    func prepare(_ workspace: Workspace, key: String) throws -> (lane: Lane, hit: Bool) {
+    func prepare(_ workspace: Workspace, key: String, metadata: [String: String] = [:]) throws -> (lane: Lane, hit: Bool, missReason: String?) {
         if manager.fileExists(atPath: active.path) { try manager.removeItem(at: active) }
         let lane = try workspace.makeLane(at: active)
-        guard (try? String(contentsOf: image.appendingPathComponent("key"), encoding: .utf8)) == key else {
-            return (lane, false)
+        let keyURL = image.appendingPathComponent("key")
+        guard let storedKey = try? String(contentsOf: keyURL, encoding: .utf8) else {
+            return (lane, false, "no-entry")
+        }
+        guard storedKey == key else {
+            let reason = Self.mismatchReason(storedMetaURL: image.appendingPathComponent("meta.json"), current: metadata)
+            return (lane, false, reason)
         }
         do {
             try copyArtifacts(from: image.appendingPathComponent("build"), to: lane.build)
-            return (lane, true)
+            return (lane, true, nil)
         } catch {
             if manager.fileExists(atPath: lane.build.path) { try manager.removeItem(at: lane.build) }
-            return (lane, false)
+            return (lane, false, "copy-failed")
         }
+    }
+
+    private static func mismatchReason(storedMetaURL: URL, current: [String: String]) -> String {
+        guard !current.isEmpty,
+              let data = try? Data(contentsOf: storedMetaURL),
+              let previous = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return "key-mismatch"
+        }
+        let allKeys = Set(previous.keys).union(current.keys).sorted()
+        let changed = allKeys.filter { previous[$0] != current[$0] }
+        return changed.isEmpty ? "key-mismatch" : "key-mismatch: \(changed.joined(separator: ", "))"
     }
 
     func discardImage() { try? manager.removeItem(at: image) }
 
-    func stage(_ lane: Lane, key: String) throws {
+    func stage(_ lane: Lane, key: String, metadata: [String: String] = [:]) throws {
         if manager.fileExists(atPath: staging.path) { try manager.removeItem(at: staging) }
         try manager.createDirectory(at: staging, withIntermediateDirectories: false)
         try copyArtifacts(from: lane.build, to: staging.appendingPathComponent("build"))
         try key.write(to: staging.appendingPathComponent("key"), atomically: true, encoding: .utf8)
+        if !metadata.isEmpty {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let metaData = try encoder.encode(metadata)
+            try metaData.write(to: staging.appendingPathComponent("meta.json"), options: .atomic)
+        }
     }
 
     func publish() throws {

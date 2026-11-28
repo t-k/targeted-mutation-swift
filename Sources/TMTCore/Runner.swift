@@ -386,7 +386,13 @@ struct TestResult: Sendable {
             if failures.isEmpty { failures.append("runtime-trap") }
         }
         else { state = .unconfirmed }
-        return TestResult(state: state, inventory: inventory.sorted(), failedTests: failures.sorted(), detail: result.brief)
+        var detail = result.brief
+        if state == .unconfirmed, completed, result.success, !inventory.isEmpty,
+           inventory.allSatisfy({ $0.hasSuffix(":skipped") }) {
+            let prefix = "0 runnable tests; \(inventory.count) skipped."
+            detail = detail.isEmpty ? prefix : prefix + "\n" + detail
+        }
+        return TestResult(state: state, inventory: inventory.sorted(), failedTests: failures.sorted(), detail: detail)
     }
 }
 
@@ -572,6 +578,11 @@ struct Backend: Sendable {
             return "xcode:" + id + (node.result == "Skipped" ? ":skipped" : "")
         }.sorted()
         let failures = metrics.testFailures.map { "xcode:" + $0.testIdentifierString }
+        if tested == 0 && metrics.skippedTests > 0 && results.success {
+            let prefix = "0 runnable tests; \(metrics.skippedTests) skipped."
+            let detail = results.brief.isEmpty ? prefix : prefix + "\n" + results.brief
+            return TestResult(state: .unconfirmed, inventory: inventory, failedTests: [], detail: detail)
+        }
         if tested == 0 || inventory.isEmpty || inventory.count != totalReported || Set(inventory).count != inventory.count {
             return classifyUnconfirmed()
         }

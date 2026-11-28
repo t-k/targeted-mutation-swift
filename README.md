@@ -35,7 +35,7 @@ Tagged releases publish prebuilt binaries for macOS (`arm64`) and Linux (`x86_64
 
 ```sh
 # Download and install a prebuilt release tarball (example: macOS arm64)
-TAG="v0.4.0"
+TAG="v0.5.0"
 curl -fsSL "https://github.com/t-k/targeted-mutation-swift/releases/download/${TAG}/targeted-mutation-swift-${TAG}-macos-arm64.tar.gz" \
   | tar -xz -C ~/.local/bin targeted-mutation-swift
 targeted-mutation-swift --version
@@ -50,7 +50,10 @@ Add this repository to your `Package.swift` dependencies (or unpack the release 
 
 ```sh
 swift package --disable-sandbox tmt analyze .
+swift package --disable-sandbox tmt list .
 ```
+
+- **Plugin exit codes vs. direct CLI (CI note):** SwiftPM converts any non-zero command plugin failure into exit status `1` (the plugin still prints the underlying CLI exit status, e.g. `status 2 (test gaps found)` or `status 3 (incomplete campaign)`). In CI workflows that distinguish exit `0` / `1` / `2` / `3`, invoke the prebuilt `targeted-mutation-swift` binary directly instead of `swift package tmt`.
 
 #### Build from source
 
@@ -228,8 +231,8 @@ targeted-mutation-swift analyze . --full --candidate CANDIDATE_ID
 targeted-mutation-swift analyze . --replay-survivors before.jsonl --progress
 ```
 
-- **Line & file scoping:** Repeat `--lines` with `FILE`, `FILE:LINE`, or `FILE:START-END` relative to the project (unknown files fail fast with a diagnostic). Repeat `--include` and `--exclude` with project-relative globs (`*`, `**`, `?`). SwiftPM source discovery uses `swift package describe --type json` (including custom target paths); explicit `--include` globs can also opt test targets into mutation. Use `--workspace-root` when the package references local path dependencies in an enclosing directory.
-- **Survivor replay:** `--replay-survivors` accepts schema 1 JSON or JSONL reports, searches the full catalogue automatically, and composes with `--lines`, `--rule`, and `--shard`. Empty survivor sets run zero builds; stale candidate IDs fail before building. Pass the original `--include` options if custom targets were included, and pass `--since` with `--undo-changes` again when replaying `pr-revert` candidates.
+- **Line & file scoping:** Repeat `--lines` with `FILE`, `FILE:LINE`, or `FILE:START-END` relative to the project (unknown files and out-of-range line numbers fail fast with a diagnostic). Repeat `--include` and `--exclude` with project-relative globs (`*`, `**`, `?`). Unknown `--rule` / `--exclude-rule` names fail fast with spelling suggestions. Pass `--fail-on-empty` (or `fail_on_empty = true` in config) in CI to fail with exit `1` when no candidates are selected. SwiftPM source discovery uses `swift package describe --type json` in an isolated temporary scratch path (so it never contends with a parent SwiftPM `.build` lock); explicit `--include` globs can also opt test targets into mutation. Use `--workspace-root` when the package references local path dependencies in an enclosing directory.
+- **Survivor replay:** `--replay-survivors` accepts schema 1 JSON or JSONL reports, searches the full catalogue automatically, and composes with `--lines`, `--rule`, and `--shard`. Empty survivor sets run zero builds; stale candidate IDs fail before building with each stale candidate's original file, line, rule, and edit (pass `--allow-stale-survivors` to skip stale entries and evaluate the remaining valid candidates). Pass the original `--include` options if custom targets were included, and pass `--since` with `--undo-changes` again when replaying `pr-revert` candidates.
 - **Inline suppression:** Place `// tmt:ignore <reason>` on the mutated line or as a standalone comment on the line immediately above to suppress all rules on that line, or scope suppression to specific rules with `// tmt:ignore[comparison-boundary, integer-threshold] <reason>` (consecutive standalone directive lines above a statement are all checked; empty or unclosed brackets suppress nothing).
 
 ### Xcode projects, workspaces, and XCUITest E2E (macOS / iOS Simulator)
@@ -322,6 +325,8 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | `--exclude-rule <RULE>` | Exclude candidates from `<RULE>` (repeatable; also accepts `string-empty:messages` for syntax-based exclusion of string literals passed to `print`/`debugPrint`/`dump`/`NSLog`/`os_log`/`fatalError`/`preconditionFailure`/`assertionFailure`, assertion messages in `assert`/`precondition`, and `*Log`/`*Logger` method calls while preserving candidate IDs and business/API strings) |
 | `--candidate <ID>` | Evaluate only specific candidate IDs from `list` or a prior report (repeatable) |
 | `--replay-survivors <PATH>` | Re-evaluate gap candidates from a prior schema 1 JSON or JSONL report |
+| `--allow-stale-survivors` | With `--replay-survivors`, skip stale IDs and evaluate remaining valid candidates instead of exiting `1` |
+| `--fail-on-empty` | Exit `1` when no mutation candidates are selected (also `fail_on_empty` in config) |
 | `--shard <INDEX/TOTAL>` | Select deterministic zero-based hash shard `INDEX` of `TOTAL` |
 | `--workspace-root <PATH>` | Enclosing directory to snapshot when the package uses local relative dependencies |
 | `--config <PATH>` / `--no-config` | Load defaults from an explicit `.toml`/`.json` file, or disable automatic `tmt.toml`/`tmt.json` discovery |
@@ -358,7 +363,8 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | Option | Description |
 | --- | --- |
 | `--baseline <PATH>` | Suppress gap findings whose candidate IDs appear in `<PATH>` (structured schema 1 baseline with optional `reason`, legacy JSON ID array, or prior JSON report) |
-| `--write-baseline <PATH>` | Atomically write current gap and baseline-suppressed candidates as a structured schema 1 baseline (`id`, `file`, `line`, `rule`, `before`, `after`, `reason` — includes source snippets `before`/`after`), preserving existing non-empty `reason` entries (fails without overwriting if an existing output file cannot be parsed) |
+| `--write-baseline <PATH>` | Atomically write current gap and baseline-suppressed candidates as a structured schema 1 baseline (`id`, `file`, `line`, `rule`, `before`, `after`, `reason` — includes source snippets `before`/`after`), preserving existing non-empty `reason` entries. When scoped (`--lines`, `--rule`, `--include`, `--since`, etc.), out-of-scope entries in an existing file are preserved by default; unscoped 0-candidate runs refuse to clear a non-empty baseline unless `--replace-baseline` is passed |
+| `--replace-baseline` | With `--write-baseline`, replace an existing baseline file entirely instead of merging out-of-scope entries |
 | `--checkpoint <PATH>` | Persist completed non-incomplete verdicts to a locked journal file (use one file per shard) |
 | `--resume` | Reuse verdicts from `--checkpoint <PATH>` when snapshot, candidates, options, env, and toolchain match |
 | `--checkpoint-reset-on-mismatch` | With `--resume`, truncate and restart a valid non-hard-linked `--checkpoint` cleanly instead of exiting `1` when the campaign fingerprint no longer matches (also `checkpoint_reset_on_mismatch` in config; ignored when `--resume` is not passed via config) |
