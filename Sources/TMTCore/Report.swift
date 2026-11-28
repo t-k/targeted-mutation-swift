@@ -135,14 +135,81 @@ public enum Reporting {
     }
 
     public static func baseline(from url: URL) throws -> Set<String> {
-        let content = try Data(contentsOf: url)
-        if let list = try? JSONDecoder().decode([String].self, from: content) { return Set(list) }
-        let decoded = try JSONDecoder().decode(Report.self, from: content)
-        return Set(decoded.findings.filter { $0.status.gap || $0.evidence == "baseline" }.map(\.candidate.id))
+        Set(try baselineReasons(from: url).keys)
     }
 
-    public static func baseline(_ report: Report) throws -> Data {
-        try json(report.findings.filter { $0.status.gap || $0.evidence == "baseline" }.map(\.candidate.id).sorted(), pretty: true)
+    public static func baselineReasons(from url: URL) throws -> [String: String] {
+        let content = try Data(contentsOf: url)
+        let decoder = JSONDecoder()
+        if let list = try? decoder.decode([String].self, from: content) {
+            var map: [String: String] = [:]
+            for id in list {
+                guard !id.isEmpty else { throw TMTError("Baseline contains an empty candidate ID") }
+                map[id] = ""
+            }
+            return map
+        }
+        if let doc = try? decoder.decode(BaselineDocumentInput.self, from: content) {
+            guard doc.schema == 1 else { throw TMTError("Unsupported baseline schema: \(doc.schema)") }
+            var map: [String: String] = [:]
+            for entry in doc.entries {
+                guard !entry.id.isEmpty else { throw TMTError("Baseline contains an empty candidate ID") }
+                let reason = (entry.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if map[entry.id]?.isEmpty ?? true { map[entry.id] = reason }
+            }
+            return map
+        }
+        if let entries = try? decoder.decode([BaselineEntryInput].self, from: content) {
+            var map: [String: String] = [:]
+            for entry in entries {
+                guard !entry.id.isEmpty else { throw TMTError("Baseline contains an empty candidate ID") }
+                let reason = (entry.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if map[entry.id]?.isEmpty ?? true { map[entry.id] = reason }
+            }
+            return map
+        }
+        let decoded = try decoder.decode(Report.self, from: content)
+        var map: [String: String] = [:]
+        for finding in decoded.findings where finding.status.gap || finding.evidence == "baseline" {
+            map[finding.candidate.id] = ""
+        }
+        return map
+    }
+
+    private struct BaselineDocumentEntryInput: Decodable {
+        let id: String
+        let file: String
+        let line: Int
+        let rule: String
+        let before: String
+        let after: String
+        let reason: String?
+    }
+
+    private struct BaselineDocumentInput: Decodable {
+        let schema: Int
+        let entries: [BaselineDocumentEntryInput]
+    }
+
+    private struct BaselineEntryInput: Decodable {
+        let id: String
+        let reason: String?
+    }
+
+    public static func baseline(_ report: Report, preservingReasons existing: [String: String] = [:]) throws -> Data {
+        let entries = report.findings
+            .filter { $0.status.gap || $0.evidence == "baseline" }
+            .sorted {
+                let a = $0.candidate, b = $1.candidate
+                return (a.file, a.line, a.rule, a.id) < (b.file, b.line, b.rule, b.id)
+            }
+            .map { finding in
+                let c = finding.candidate
+                let reason = existing[c.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return BaselineEntry(id: c.id, file: c.file, line: c.line, rule: c.rule,
+                                     before: c.before, after: c.after, reason: reason)
+            }
+        return try json(BaselineDocument(schema: 1, entries: entries), pretty: true)
     }
 
     public static func safe(_ input: String) -> String {

@@ -67,9 +67,38 @@ import Testing
     #expect(throws: TMTError.self) { _ = try ProjectConfig.load(from: hugeInt) }
 
     let crlfToml = root.appendingPathComponent("crlf.toml")
-    try "# comment\r\nfull = true\r\njobs = 3\r\n".write(to: crlfToml, atomically: true, encoding: .utf8)
+    try "# comment\r\nfull = true\r\njobs = 3\r\ncheckpoint_reset_on_mismatch = true\r\n".write(to: crlfToml, atomically: true, encoding: .utf8)
     let crlfLoaded = try ProjectConfig.load(from: crlfToml)
-    #expect(crlfLoaded.full == true && crlfLoaded.jobs == 3)
+    #expect(crlfLoaded.full == true && crlfLoaded.jobs == 3 && crlfLoaded.checkpointResetOnMismatch == true)
+}
+
+@Test func excludeRuleStringEmptyMessagesFiltersOnlyMessageStringsInPreview() throws {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("tmt-exmsg-\(UUID())", isDirectory: true)
+    defer { try? fm.removeItem(at: dir) }
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    try """
+    func ok(_ x: Int) -> String {
+        print("log message")
+        return "API_OK"
+    }
+    """.write(to: dir.appendingPathComponent("A.swift"), atomically: true, encoding: .utf8)
+    var config = Configuration(project: dir, swift: "/unused")
+    config.xcode = XcodeConfiguration(container: "Unused.xcodeproj", scheme: "Unused", destination: "platform=macOS")
+    config.full = true
+    config.excludedRules = ["string-empty:messages"]
+    let items = try Campaign.preview(config).filter { $0.rule == "string-empty" }
+    #expect(items.map(\.before) == ["\"API_OK\""])
+
+    // Replaying a prior survivor set that includes a message string ID must not fail as stale.
+    var unfiltered = config
+    unfiltered.excludedRules = []
+    let allStringIDs = Set(try Campaign.preview(unfiltered).filter { $0.rule == "string-empty" }.map(\.id))
+    #expect(allStringIDs.count == 2)
+    var replayConfig = config
+    replayConfig.replayIDs = allStringIDs
+    let replayed = try Campaign.preview(replayConfig)
+    #expect(replayed.map(\.before) == ["\"API_OK\""])
 }
 
 @Test func excludeRuleFiltersOutSelectedRules() throws {

@@ -64,12 +64,21 @@ Crash ==
     /\ baseline' = "unknown"
     /\ UNCHANGED durable
 
+ResetOnMismatch ==
+    /\ baseline = "unknown"
+    /\ \A w \in Workers : holds[w] = None /\ ~edited[w]
+    /\ pending' = Jobs
+    /\ outcome' = [j \in Jobs |-> None]
+    /\ durable' = {}
+    /\ UNCHANGED <<baseline, holds, edited>>
+
 Next ==
     \/ \E ok \in BOOLEAN : Baseline(ok)
     \/ \E w \in Workers, j \in Jobs : Claim(w, j)
     \/ \E w \in Workers : Apply(w) \/ Restore(w) \/ Publish(w)
     \/ \E w \in Workers, r \in {"source", "shared"}, c \in BOOLEAN, v \in Verdicts : Assess(w, r, c, v)
     \/ Crash
+    \/ ResetOnMismatch
 
 Spec == Init /\ [][Next]_vars
 

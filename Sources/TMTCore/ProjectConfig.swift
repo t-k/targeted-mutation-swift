@@ -28,6 +28,7 @@ public struct ProjectConfig: Sendable, Equatable {
     public var buildTimeout: Double?
     public var buildCache: String?
     public var baseline: String?
+    public var checkpointResetOnMismatch: Bool?
     public var format: String?
     public var progress: Bool?
     public var minScore: Double?
@@ -190,6 +191,7 @@ public struct ProjectConfig: Sendable, Equatable {
                 config.buildTimeout = t
             case "build_cache": config.buildCache = try string(value, key)
             case "baseline": config.baseline = try string(value, key)
+            case "checkpoint_reset_on_mismatch": config.checkpointResetOnMismatch = try bool(value, key)
             case "format":
                 let f = try string(value, key)
                 guard OutputFormat(rawValue: f) != nil else { throw TMTError("Unknown output format in config: \(f)") }

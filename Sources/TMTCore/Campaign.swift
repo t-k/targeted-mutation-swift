@@ -31,8 +31,10 @@ public struct Configuration: Sendable {
     public var buildCache: URL?
     public var buildLog: URL? = nil
     public var baselineIDs: Set<String> = []
+    public var baselineReasons: [String: String] = [:]
     public var checkpoint: URL?
     public var resume = false
+    public var checkpointResetOnMismatch = false
     public var minScore: Double? = nil
     public var excludedOutputPaths: [URL] = []
     var xcrun: String = "/usr/bin/xcrun"
@@ -119,7 +121,12 @@ public enum Campaign {
         }
         if !config.selectedIDs.isEmpty { candidates = candidates.filter { config.selectedIDs.contains($0.id) } }
         if !config.rules.isEmpty { candidates = candidates.filter { config.rules.contains($0.rule) } }
-        if !config.excludedRules.isEmpty { candidates = candidates.filter { !config.excludedRules.contains($0.rule) } }
+        if !config.excludedRules.isEmpty {
+            let excludeMessageStrings = config.excludedRules.contains("string-empty:messages")
+            candidates = candidates.filter {
+                !config.excludedRules.contains($0.rule) && !(excludeMessageStrings && $0.isMessageString)
+            }
+        }
         guard config.shardCount > 0, (0..<config.shardCount).contains(config.shardIndex) else { throw TMTError("Invalid shard") }
         if config.shardCount > 1 {
             candidates = candidates.filter {
@@ -141,7 +148,11 @@ public enum Campaign {
         let journal: Journal?
         if let path = config.checkpoint {
             let key = try Journal.identity(workspace: workspace, configuration: config, candidates: selection.candidates)
-            journal = try Journal(url: path, key: key, resume: config.resume)
+            let opened = try Journal(url: path, key: key, resume: config.resume, resetOnMismatch: config.checkpointResetOnMismatch)
+            if opened.resetOccurred {
+                telemetry.phase("Checkpoint fingerprint mismatch; resetting checkpoint and starting fresh")
+            }
+            journal = opened
         } else { journal = nil }
         let buildLogWriter = try config.buildLog.map { try BuildLogWriter(url: $0) }
         var pending: [Candidate] = []
@@ -690,8 +701,12 @@ public enum Campaign {
     }
 
     private static func applyBaseline(_ finding: Finding, config: Configuration) -> Finding {
-        guard config.baselineIDs.contains(finding.candidate.id), finding.status.gap else { return finding }
-        return Finding(finding.candidate, .suppressed, "baseline", finding.status.rawValue,
+        let id = finding.candidate.id
+        let listed = config.baselineIDs.contains(id) || config.baselineReasons[id] != nil
+        guard listed, finding.status.gap else { return finding }
+        let reason = config.baselineReasons[id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let detail = reason.isEmpty ? finding.status.rawValue : "\(finding.status.rawValue): \(reason)"
+        return Finding(finding.candidate, .suppressed, "baseline", detail,
                        reachedTests: finding.reachedTests, routeReason: finding.routeReason, reusedFrom: finding.reusedFrom)
     }
 

@@ -69,6 +69,37 @@ public struct Candidate: Codable, Hashable, Sendable {
     let start: Int
     let end: Int
     let schema: SchemaSite?
+    var isMessageString: Bool = false
+
+    private enum CodingKeys: String, CodingKey {
+        case id, file, line, column, utf16Column, endLine, endUTF16Column, rule, before, after, suggestion, suppression, start, end, schema
+    }
+
+    public static func == (lhs: Candidate, rhs: Candidate) -> Bool {
+        lhs.id == rhs.id && lhs.file == rhs.file && lhs.line == rhs.line && lhs.column == rhs.column &&
+        lhs.utf16Column == rhs.utf16Column && lhs.endLine == rhs.endLine && lhs.endUTF16Column == rhs.endUTF16Column &&
+        lhs.rule == rhs.rule && lhs.before == rhs.before && lhs.after == rhs.after &&
+        lhs.suggestion == rhs.suggestion && lhs.suppression == rhs.suppression &&
+        lhs.start == rhs.start && lhs.end == rhs.end && lhs.schema == rhs.schema
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(file)
+        hasher.combine(line)
+        hasher.combine(column)
+        hasher.combine(utf16Column)
+        hasher.combine(endLine)
+        hasher.combine(endUTF16Column)
+        hasher.combine(rule)
+        hasher.combine(before)
+        hasher.combine(after)
+        hasher.combine(suggestion)
+        hasher.combine(suppression)
+        hasher.combine(start)
+        hasher.combine(end)
+        hasher.combine(schema)
+    }
 
     public func applying(to source: String) throws -> String {
         try replacing(in: source, range: start..<end, expected: before, with: after)
@@ -78,7 +109,7 @@ public struct Candidate: Codable, Hashable, Sendable {
         Candidate(id: id, file: file, line: line, column: column, utf16Column: utf16Column,
                   endLine: endLine, endUTF16Column: endUTF16Column, rule: rule, before: before,
                   after: after, suggestion: suggestion, suppression: reason, start: start, end: end,
-                  schema: schema)
+                  schema: schema, isMessageString: isMessageString)
     }
 }
 
@@ -231,5 +262,35 @@ public struct Report: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case schema, candidates, counts, mutationScore, minScore, stats, findings, elapsedSeconds
+    }
+}
+
+public struct BaselineEntry: Codable, Equatable, Sendable {
+    public let id: String
+    public let file: String
+    public let line: Int
+    public let rule: String
+    public let before: String
+    public let after: String
+    public let reason: String
+
+    public init(id: String, file: String, line: Int, rule: String, before: String, after: String, reason: String = "") {
+        self.id = id
+        self.file = file
+        self.line = line
+        self.rule = rule
+        self.before = before
+        self.after = after
+        self.reason = reason
+    }
+}
+
+public struct BaselineDocument: Codable, Equatable, Sendable {
+    public let schema: Int
+    public let entries: [BaselineEntry]
+
+    public init(schema: Int = 1, entries: [BaselineEntry]) {
+        self.schema = schema
+        self.entries = entries
     }
 }

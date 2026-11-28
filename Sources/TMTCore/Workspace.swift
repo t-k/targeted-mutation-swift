@@ -16,7 +16,7 @@ struct Lane: Sendable {
     func withRestoredCheckout<T>(_ operation: () throws -> T) throws -> T {
         let saved = root.appendingPathComponent("checkout-backup-\(UUID().uuidString)", isDirectory: true)
         let manager = FileManager.default
-        try Workspace.copy(from: checkout, to: saved, snapshotRoot: checkout)
+        try Workspace.copy(from: checkout, to: saved, snapshotRoot: checkout, applyExclusions: false)
         let result = Result { try operation() }
         try manager.removeItem(at: checkout)
         try manager.moveItem(at: saved, to: checkout)
@@ -26,7 +26,7 @@ struct Lane: Sendable {
 }
 
 struct Workspace {
-    static let excluded = Set([".build", ".git", ".worktree", ".DS_Store", "docs.local", "DerivedData", ".tmt"])
+    static let excluded = Set([".build", ".git", ".worktree", ".worktrees", ".DS_Store", "docs.local", "DerivedData", ".tmt"])
     let original: URL
     let root: URL
     let seed: URL
@@ -49,7 +49,18 @@ struct Workspace {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         let excludedSet = Set(excludingPaths.map { Self.canonical($0).path })
-        do { try Self.copy(from: original, to: seed, snapshotRoot: original, excluding: excludedSet) }
+        var requiredAncestors: Set<String> = []
+        if !path.isEmpty {
+            var current = original
+            for component in path.split(separator: "/") {
+                current = current.appendingPathComponent(String(component))
+                requiredAncestors.insert(current.path)
+            }
+        }
+        do {
+            try Self.copy(from: original, to: seed, snapshotRoot: original,
+                          excluding: excludedSet, requiredAncestors: requiredAncestors)
+        }
         catch {
             try? FileManager.default.removeItem(at: root)
             throw error
@@ -67,7 +78,7 @@ struct Workspace {
         let sourceRoot = subdir.appendingPathComponent("source", isDirectory: true)
         try FileManager.default.createDirectory(at: sourceRoot, withIntermediateDirectories: false)
         let checkout = sourceRoot.appendingPathComponent(original.lastPathComponent, isDirectory: true)
-        try Self.copy(from: seed, to: checkout, snapshotRoot: seed)
+        try Self.copy(from: seed, to: checkout, snapshotRoot: seed, applyExclusions: false)
         let project = projectPath.isEmpty ? checkout : checkout.appendingPathComponent(projectPath, isDirectory: true)
         return Lane(root: subdir, checkout: checkout, project: project, build: subdir.appendingPathComponent("build"))
     }
@@ -87,13 +98,27 @@ struct Workspace {
         return URL(fileURLWithPath: String(cString: path))
     }
 
-    static func copy(from source: URL, to destination: URL, snapshotRoot: URL, excluding: Set<String> = []) throws {
+    static func copy(from source: URL, to destination: URL, snapshotRoot: URL,
+                     excluding: Set<String> = [], requiredAncestors: Set<String> = [],
+                     applyExclusions: Bool = true) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: destination, withIntermediateDirectories: false)
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
         let entries = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: Array(keys))
-        for entry in entries where !excluded.contains(entry.lastPathComponent) && !excluding.contains(entry.path) {
-            let output = destination.appendingPathComponent(entry.lastPathComponent)
+        for entry in entries where !excluding.contains(entry.path) {
+            let name = entry.lastPathComponent
+            if applyExclusions {
+                let isRequiredPath = requiredAncestors.contains(entry.path)
+                if !isRequiredPath {
+                    if excluded.contains(name) { continue }
+                    if source.lastPathComponent == ".claude" && name == "worktrees" { continue }
+                    if (source.lastPathComponent == ".worktree" || source.lastPathComponent == ".worktrees" ||
+                        (source.deletingLastPathComponent().lastPathComponent == ".claude" && source.lastPathComponent == "worktrees")) {
+                        continue
+                    }
+                }
+            }
+            let output = destination.appendingPathComponent(name)
             let properties = try entry.resourceValues(forKeys: keys)
             if properties.isSymbolicLink == true {
                 let target = try fm.destinationOfSymbolicLink(atPath: entry.path)
@@ -114,7 +139,9 @@ struct Workspace {
                 }
                 try fm.createSymbolicLink(atPath: output.path, withDestinationPath: target)
             } else if properties.isDirectory == true {
-                try copy(from: entry, to: output, snapshotRoot: snapshotRoot, excluding: excluding)
+                try copy(from: entry, to: output, snapshotRoot: snapshotRoot,
+                         excluding: excluding, requiredAncestors: requiredAncestors,
+                         applyExclusions: applyExclusions)
             } else if properties.isRegularFile == true {
                 if tmt_clone_file(entry.path, output.path) != 0 { try fm.copyItem(at: entry, to: output) }
             }

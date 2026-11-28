@@ -35,7 +35,7 @@ Tagged releases publish prebuilt binaries for macOS (`arm64`) and Linux (`x86_64
 
 ```sh
 # Download and install a prebuilt release tarball (example: macOS arm64)
-TAG="v0.3.0"
+TAG="v0.4.0"
 curl -fsSL "https://github.com/t-k/targeted-mutation-swift/releases/download/${TAG}/targeted-mutation-swift-${TAG}-macos-arm64.tar.gz" \
   | tar -xz -C ~/.local/bin targeted-mutation-swift
 targeted-mutation-swift --version
@@ -64,7 +64,7 @@ targeted-mutation-swift --version
 ```
 
 - **Toolchain selection:** On macOS, SwiftPM analysis uses `/usr/bin/swift` (the active Xcode toolchain) by default, and Xcode analysis uses `xcrun xcodebuild` and `xcresulttool get test-results`. On Linux, SwiftPM analysis uses `swift` from `PATH`. Override the SwiftPM driver at any time with `--swift <PATH>` or `TMT_SWIFT_DRIVER`.
-- **Security note:** `targeted-mutation-swift` snapshots your workspace into a private temporary directory (`0700`) and builds and executes your project's tests and build plugins there. Run it only on code you trust.
+- **Security note:** `targeted-mutation-swift` snapshots your workspace into a private temporary directory (`0700`) and builds and executes your project's tests and build plugins there. Run it only on code you trust. Note that a mutation can disable endpoint overrides or conditional guards and cause test code to attempt connections to real external services instead of local fakes; always run mutation tests with dummy/non-production credentials and isolate external network access where possible.
 
 ### Catching missing boundaries and weak assertions
 
@@ -162,7 +162,7 @@ $ echo $?
 | `unreached` | Gap (exit `2`) | The instrumented baseline control never executed this comparison in a deterministic campaign. |
 | `killed` | Distinguished | At least one named test from the baseline inventory failed (preserving the baseline inventory), or a started test suite terminated with a Swift runtime trap (`SIGTRAP`/`SIGILL`/`SIGABRT`/`Fatal error:`). |
 | `non-viable` | Distinguished | The Swift compiler rejected the edited source or its callers within the project during isolated SwiftPM or Xcode compilation. |
-| `suppressed` | Suppressed | Silenced by an inline `// tmt:ignore` directive or a `--baseline` file (does not trigger exit `2`). |
+| `suppressed` | Suppressed | Silenced by an inline `// tmt:ignore` / `// tmt:ignore[rule1, rule2]` directive or a `--baseline` file (does not trigger exit `2`). |
 | `timeout`, `unstable`, `build-error`, `error`, `audit-disagreement` | Incomplete (exit `3`) | Execution timed out, test inventory drifted from baseline, an unattributed build/runner failure occurred, or `--audit` disagreed on distinguishing outcome or failing tests. |
 
 **Reviewing generated suggestions:** Concrete `XCTAssertTrue` / `XCTAssertFalse` calls are synthesized for single-expression top-level `Int -> Bool` functions, and distinguishing case hints are generated syntactically for logical operators (`&&` / `||`, including `!c.isEmpty && c.allSatisfy(...)`), ternary branches and swaps, forced conditions, `??` fallbacks, and `allSatisfy` → `contains`. Always check syntactic suggestions against the intended domain contract. For `assertion-gap` findings, the report names the exact test when a single test was selected.
@@ -230,7 +230,7 @@ targeted-mutation-swift analyze . --replay-survivors before.jsonl --progress
 
 - **Line & file scoping:** Repeat `--lines` with `FILE`, `FILE:LINE`, or `FILE:START-END` relative to the project (unknown files fail fast with a diagnostic). Repeat `--include` and `--exclude` with project-relative globs (`*`, `**`, `?`). SwiftPM source discovery uses `swift package describe --type json` (including custom target paths); explicit `--include` globs can also opt test targets into mutation. Use `--workspace-root` when the package references local path dependencies in an enclosing directory.
 - **Survivor replay:** `--replay-survivors` accepts schema 1 JSON or JSONL reports, searches the full catalogue automatically, and composes with `--lines`, `--rule`, and `--shard`. Empty survivor sets run zero builds; stale candidate IDs fail before building. Pass the original `--include` options if custom targets were included, and pass `--since` with `--undo-changes` again when replaying `pr-revert` candidates.
-- **Inline suppression:** Place `// tmt:ignore <reason>` on the mutated line or as a standalone comment on the line immediately above to mark candidates `suppressed` with the recorded reason.
+- **Inline suppression:** Place `// tmt:ignore <reason>` on the mutated line or as a standalone comment on the line immediately above to suppress all rules on that line, or scope suppression to specific rules with `// tmt:ignore[comparison-boundary, integer-threshold] <reason>` (consecutive standalone directive lines above a statement are all checked; empty or unclosed brackets suppress nothing).
 
 ### Xcode projects, workspaces, and XCUITest E2E (macOS / iOS Simulator)
 
@@ -257,14 +257,16 @@ base="$(git merge-base HEAD origin/main)"
 targeted-mutation-swift analyze . --since "$base" --undo-changes \
   --full --format sarif --out mutation.sarif
 
-# Record a baseline of existing gaps (stable across line-number shifts within the same scope)
+# Record a structured baseline of existing gaps with file/rule/edit context and an editable `reason` field
+# (existing `reason` values from `--baseline` or an existing output file are preserved on rewrite)
 targeted-mutation-swift analyze . --full --write-baseline mutation-baseline.json
 
 # Run deterministic shard 0 of 4 with baseline suppression and a crash-safe checkpoint journal
 targeted-mutation-swift analyze . --full --baseline mutation-baseline.json \
   --shard 0/4 --checkpoint /tmp/mutation-shard-0.jsonl
 
-# Resume an interrupted shard (reuses completed verdicts when workspace, options, env, and toolchain match)
+# Resume an interrupted shard (reuses completed verdicts when workspace, options, env, and toolchain match;
+# add --checkpoint-reset-on-mismatch to reset and start fresh if the fingerprint changed)
 targeted-mutation-swift analyze . --full --baseline mutation-baseline.json \
   --shard 0/4 --checkpoint /tmp/mutation-shard-0.jsonl --resume
 ```
@@ -317,7 +319,7 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | `--since <REV>` | Restrict to lines changed since Git `<REV>` plus untracked files (use `git merge-base` on diverged branches) |
 | `--undo-changes` | Also evaluate inverse tracked Git hunks (`pr-revert`); requires `--since` |
 | `--rule <RULE>` | Keep only candidates from `<RULE>` (repeatable) |
-| `--exclude-rule <RULE>` | Exclude candidates from `<RULE>` (repeatable) |
+| `--exclude-rule <RULE>` | Exclude candidates from `<RULE>` (repeatable; also accepts `string-empty:messages` for syntax-based exclusion of string literals passed to `print`/`debugPrint`/`dump`/`NSLog`/`os_log`/`fatalError`/`preconditionFailure`/`assertionFailure`, assertion messages in `assert`/`precondition`, and `*Log`/`*Logger` method calls while preserving candidate IDs and business/API strings) |
 | `--candidate <ID>` | Evaluate only specific candidate IDs from `list` or a prior report (repeatable) |
 | `--replay-survivors <PATH>` | Re-evaluate gap candidates from a prior schema 1 JSON or JSONL report |
 | `--shard <INDEX/TOTAL>` | Select deterministic zero-based hash shard `INDEX` of `TOTAL` |
@@ -355,10 +357,11 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 
 | Option | Description |
 | --- | --- |
-| `--baseline <PATH>` | Suppress gap findings whose candidate IDs appear in `<PATH>` (JSON ID array or prior JSON report) |
-| `--write-baseline <PATH>` | Atomically write current gap and baseline-suppressed candidate IDs to `<PATH>` |
+| `--baseline <PATH>` | Suppress gap findings whose candidate IDs appear in `<PATH>` (structured schema 1 baseline with optional `reason`, legacy JSON ID array, or prior JSON report) |
+| `--write-baseline <PATH>` | Atomically write current gap and baseline-suppressed candidates as a structured schema 1 baseline (`id`, `file`, `line`, `rule`, `before`, `after`, `reason` — includes source snippets `before`/`after`), preserving existing non-empty `reason` entries (fails without overwriting if an existing output file cannot be parsed) |
 | `--checkpoint <PATH>` | Persist completed non-incomplete verdicts to a locked journal file (use one file per shard) |
 | `--resume` | Reuse verdicts from `--checkpoint <PATH>` when snapshot, candidates, options, env, and toolchain match |
+| `--checkpoint-reset-on-mismatch` | With `--resume`, truncate and restart a valid non-hard-linked `--checkpoint` cleanly instead of exiting `1` when the campaign fingerprint no longer matches (also `checkpoint_reset_on_mismatch` in config; ignored when `--resume` is not passed via config) |
 | `--format <text\|json\|jsonl\|sarif\|markdown\|html>` | Primary output format (default: `text`) |
 | `--min-score <PERCENT>` | Require `killed / (killed + unsuppressed gaps) * 100 >= PERCENT` (`0...100`) to exit `0` |
 | `--out <PATH>` | Write the primary formatted report atomically to `<PATH>` instead of stdout |

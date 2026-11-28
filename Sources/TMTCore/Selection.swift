@@ -114,7 +114,7 @@ struct Scope {
                 let new = map.text(newRange)
                 let start = map.location(newRange.lowerBound)
                 let end = map.location(newRange.upperBound)
-                let suppression = Scanner.suppression(atLine: start.line, directives: directives)
+                let suppression = Scanner.suppression(atLine: start.line, rule: "pr-revert", directives: directives)
                 reverts.append(Candidate(id: fingerprint([source.path, "pr-revert", String(newLine), new, old]),
                     file: source.path, line: start.line, column: start.byte, utf16Column: start.utf16,
                     endLine: end.line, endUTF16Column: end.utf16, rule: "pr-revert", before: new, after: old,
@@ -144,8 +144,9 @@ final class Journal: @unchecked Sendable {
     private let handle: FileHandle
     private let lock = NSLock()
     let restored: [String: Finding]
+    let resetOccurred: Bool
 
-    init(url: URL, key: String, resume: Bool) throws {
+    init(url: URL, key: String, resume: Bool, resetOnMismatch: Bool = false) throws {
         let descriptor = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
         guard descriptor >= 0 else { throw TMTError("Could not open checkpoint: \(url.path)") }
         var info = stat()
@@ -162,21 +163,50 @@ final class Journal: @unchecked Sendable {
         let bytes = try handle.readToEnd() ?? Data()
         let header = Data(("tmt-swift-v1 " + key + "\n").utf8)
         if resume, !bytes.isEmpty {
-            guard bytes.starts(with: header) else { throw TMTError("Checkpoint does not match the workspace, toolchain, or options") }
-            let end = (bytes.lastIndex(of: 10) ?? 0) + 1
-            let decoded = try bytes[header.count..<end].split(separator: 10).map {
-                try JSONDecoder().decode(Finding.self, from: Data($0))
+            if bytes.starts(with: header) {
+                let end = (bytes.lastIndex(of: 10) ?? 0) + 1
+                let decoded = try bytes[header.count..<end].split(separator: 10).map {
+                    try JSONDecoder().decode(Finding.self, from: Data($0))
+                }
+                self.restored = Dictionary(decoded.filter { !$0.status.incomplete }.map { ($0.candidate.id, $0) },
+                                           uniquingKeysWith: { _, last in last })
+                self.resetOccurred = false
+                try handle.truncate(atOffset: UInt64(end))
+                try handle.seek(toOffset: UInt64(end))
+            } else if resetOnMismatch {
+                guard info.st_nlink == 1 else {
+                    throw TMTError("Refusing to reset hard-linked checkpoint file: \(url.path)")
+                }
+                guard Self.hasValidCheckpointHeader(bytes) else {
+                    throw TMTError("Refusing to reset file that does not have a valid checkpoint header: \(url.path)")
+                }
+                self.restored = [:]
+                self.resetOccurred = true
+                try handle.truncate(atOffset: 0)
+                try handle.seek(toOffset: 0)
+                try handle.write(contentsOf: header)
+                try handle.synchronize()
+            } else {
+                throw TMTError("Checkpoint does not match the workspace, toolchain, or options")
             }
-            self.restored = Dictionary(decoded.filter { !$0.status.incomplete }.map { ($0.candidate.id, $0) },
-                                       uniquingKeysWith: { _, last in last })
-            try handle.truncate(atOffset: UInt64(end))
-            try handle.seek(toOffset: UInt64(end))
         } else {
             guard bytes.isEmpty else { throw TMTError("Checkpoint exists. Pass --resume or use a new file.") }
             self.restored = [:]
+            self.resetOccurred = false
             try handle.write(contentsOf: header)
             try handle.synchronize()
         }
+    }
+
+    private static func hasValidCheckpointHeader(_ bytes: Data) -> Bool {
+        guard let newline = bytes.firstIndex(of: 10),
+              let firstLine = String(data: bytes[..<newline], encoding: .utf8) else {
+            return false
+        }
+        let prefix = "tmt-swift-v1 "
+        guard firstLine.hasPrefix(prefix) else { return false }
+        let key = firstLine.dropFirst(prefix.count)
+        return key.count == 32 && key.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
     deinit { try? handle.close() }

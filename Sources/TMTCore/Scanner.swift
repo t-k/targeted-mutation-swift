@@ -2,25 +2,37 @@ import Foundation
 internal import SwiftParser
 internal import SwiftSyntax
 
+struct IgnoreDirective {
+    let rules: Set<String>?
+    let reason: String
+    let standalone: Bool
+
+    func matches(_ rule: String) -> Bool {
+        guard let rules else { return true }
+        return rules.contains(rule)
+    }
+}
+
 public enum Scanner {
-    public static func scan(file: String, source: String, full: Bool) throws -> [Candidate] {
+    public static func scan(file: String, source: String, full: Bool, excludeMessageStrings: Bool = false) throws -> [Candidate] {
         let tree = Parser.parse(source: source)
         guard !tree.hasError else { throw TMTError("SwiftSyntax could not parse \(file)") }
         let visitor = Catalogue(tree: tree, file: file, source: source, full: full)
         visitor.walk(tree)
         visitor.appendSupplementalEdits()
-        return visitor.candidates.sorted {
+        let sorted = visitor.candidates.sorted {
             ($0.start, $0.end, $0.rule, $0.after) < ($1.start, $1.end, $1.rule, $1.after)
         }
+        return excludeMessageStrings ? sorted.filter { !$0.isMessageString } : sorted
     }
 
-    static func ignoreDirectives(in source: String) -> [Int: (reason: String, standalone: Bool)] {
+    static func ignoreDirectives(in source: String) -> [Int: [IgnoreDirective]] {
         let tree = Parser.parse(source: source)
         return ignoreDirectives(in: tree, map: SourceMap(source))
     }
 
-    static func ignoreDirectives(in tree: SourceFileSyntax, map: SourceMap) -> [Int: (reason: String, standalone: Bool)] {
-        var directives: [Int: (String, Bool)] = [:]
+    static func ignoreDirectives(in tree: SourceFileSyntax, map: SourceMap) -> [Int: [IgnoreDirective]] {
+        var directives: [Int: [IgnoreDirective]] = [:]
         for token in tree.tokens(viewMode: .sourceAccurate) {
             for (trivia, start) in [(token.leadingTrivia, token.position.utf8Offset),
                                     (token.trailingTrivia, token.endPositionBeforeTrailingTrivia.utf8Offset)] {
@@ -30,9 +42,28 @@ public enum Scanner {
                     switch piece {
                     case .lineComment(let comment), .blockComment(let comment):
                         if let range = comment.range(of: "tmt:ignore") {
-                            var reason = String(comment[range.upperBound...])
-                            if reason.hasSuffix("*/") { reason.removeLast(2) }
-                            reason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+                            var tail = String(comment[range.upperBound...])
+                            if tail.hasSuffix("*/") { tail.removeLast(2) }
+                            let rules: Set<String>?
+                            let rawReason: String
+                            if tail.hasPrefix("[") {
+                                if let close = tail.firstIndex(of: "]") {
+                                    let inner = tail[tail.index(after: tail.startIndex)..<close]
+                                    let parsed = inner.split(separator: ",")
+                                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                        .filter { !$0.isEmpty }
+                                    rules = Set(parsed)
+                                    rawReason = String(tail[tail.index(after: close)...])
+                                } else {
+                                    // Unclosed rule bracket: fail safe by matching no rules.
+                                    rules = []
+                                    rawReason = ""
+                                }
+                            } else {
+                                rules = nil
+                                rawReason = tail
+                            }
+                            let reason = rawReason.trimmingCharacters(in: .whitespacesAndNewlines)
                             let startLocation = map.location(offset)
                             let endOffset = offset + length
                             let endLocation = map.location(max(offset, endOffset - 1))
@@ -41,7 +72,8 @@ public enum Scanner {
                             let afterBlank = endOffset >= lineEnd ||
                                 map.bytes[endOffset..<lineEnd].allSatisfy { $0 == 32 || $0 == 9 || $0 == 13 }
                             let standalone = beforeBlank && afterBlank
-                            directives[endLocation.line] = (reason.isEmpty ? "tmt:ignore" : reason, standalone)
+                            let directive = IgnoreDirective(rules: rules, reason: reason.isEmpty ? "tmt:ignore" : reason, standalone: standalone)
+                            directives[endLocation.line, default: []].append(directive)
                         }
                     default: break
                     }
@@ -52,8 +84,18 @@ public enum Scanner {
         return directives
     }
 
-    static func suppression(atLine line: Int, directives: [Int: (reason: String, standalone: Bool)]) -> String? {
-        directives[line]?.reason ?? (directives[line - 1].flatMap { $0.standalone ? $0.reason : nil })
+    static func suppression(atLine line: Int, rule: String, directives: [Int: [IgnoreDirective]]) -> String? {
+        if let sameLine = directives[line]?.first(where: { $0.matches(rule) }) {
+            return sameLine.reason
+        }
+        var prev = line - 1
+        while prev >= 1, let list = directives[prev], !list.isEmpty, list.allSatisfy(\.standalone) {
+            if let matched = list.first(where: { $0.matches(rule) }) {
+                return matched.reason
+            }
+            prev -= 1
+        }
+        return nil
     }
 }
 
@@ -81,7 +123,7 @@ private final class Catalogue: SyntaxVisitor {
     private let file: String
     private let map: SourceMap
     private let full: Bool
-    private let directives: [Int: (reason: String, standalone: Bool)]
+    private let directives: [Int: [IgnoreDirective]]
     private var occurrences: [String: Int] = [:]
     private var supplemental: [(ParityEdit, Syntax, SchemaSite?)] = []
     private var continuationSites: [SyntaxIdentifier: Set<SyntaxIdentifier>] = [:]
@@ -100,12 +142,14 @@ private final class Catalogue: SyntaxVisitor {
     }
 
     private func append(_ node: some SyntaxProtocol, rule: String, after: String,
-                        schema: SchemaSite? = nil, suggestion: String? = nil) {
-        add(range(node), rule: rule, after: after, schema: schema, suggestion: suggestion, context: Syntax(node))
+                        schema: SchemaSite? = nil, suggestion: String? = nil, isMessageString: Bool = false) {
+        add(range(node), rule: rule, after: after, schema: schema, suggestion: suggestion,
+            isMessageString: isMessageString, context: Syntax(node))
     }
 
     private func add(_ edit: Range<Int>, rule: String, after: String,
-                     schema: SchemaSite? = nil, suggestion: String? = nil, context: Syntax) {
+                     schema: SchemaSite? = nil, suggestion: String? = nil,
+                     isMessageString: Bool = false, context: Syntax) {
         guard !edit.isEmpty else { return }
         let before = map.text(edit)
         guard before != after else { return }
@@ -115,12 +159,12 @@ private final class Catalogue: SyntaxVisitor {
         let key = fingerprint([file, lexicalScope(context), rule, before, after, anchor])
         let n = occurrences[key, default: 0]
         occurrences[key] = n + 1
-        let suppression = Scanner.suppression(atLine: start.line, directives: directives)
+        let suppression = Scanner.suppression(atLine: start.line, rule: rule, directives: directives)
         candidates.append(Candidate(id: fingerprint([key, String(n)]), file: file,
             line: start.line, column: start.byte, utf16Column: start.utf16,
             endLine: end.line, endUTF16Column: end.utf16, rule: rule, before: before, after: after,
             suggestion: suggestion, suppression: suppression, start: edit.lowerBound, end: edit.upperBound,
-            schema: schema))
+            schema: schema, isMessageString: isMessageString))
     }
 
     private func queue(_ edits: [ParityEdit], in context: some SyntaxProtocol, returnSchema: SchemaSite? = nil) {
@@ -579,9 +623,73 @@ private final class Catalogue: SyntaxVisitor {
 
     override func visit(_ node: StringLiteralExprSyntax) -> SyntaxVisitorContinueKind {
         if full, node.segments.contains(where: { !$0.trimmedDescription.isEmpty }) {
-            append(node, rule: "string-empty", after: "\"\"")
+            append(node, rule: "string-empty", after: "\"\"", isMessageString: Self.isMessageStringArgument(node))
         }
         return .visitChildren
+    }
+
+    private static let messageCallNames: Set<String> = [
+        "print", "debugPrint", "dump", "NSLog", "os_log",
+        "fatalError", "preconditionFailure", "assertionFailure"
+    ]
+    private static let messageCallModules: Set<String> = ["Swift", "Foundation", "os"]
+    private static let assertionCallNames: Set<String> = ["assert", "precondition"]
+    private static let loggerMethodNames: Set<String> = [
+        "trace", "debug", "info", "notice", "warning", "error", "critical", "fault", "log"
+    ]
+
+    private static func isLoggerReceiver(_ base: ExprSyntax?) -> Bool {
+        guard let base else { return false }
+        let terminal: String?
+        if let ref = base.as(DeclReferenceExprSyntax.self) {
+            terminal = ref.baseName.text
+        } else if let member = base.as(MemberAccessExprSyntax.self) {
+            terminal = member.declName.baseName.text
+        } else {
+            terminal = nil
+        }
+        guard let name = terminal, !name.isEmpty else { return false }
+        let lower = name.lowercased()
+        if lower == "log" || lower == "logger" { return true }
+        if name.hasSuffix("Log") || name.hasSuffix("Logger") { return true }
+        if lower.hasSuffix("_log") || lower.hasSuffix("_logger") { return true }
+        return false
+    }
+
+    private static func isMessageStringArgument(_ node: StringLiteralExprSyntax) -> Bool {
+        guard let arg = node.parent?.as(LabeledExprSyntax.self),
+              let argList = arg.parent?.as(LabeledExprListSyntax.self),
+              let call = argList.parent?.as(FunctionCallExprSyntax.self) else {
+            return false
+        }
+        let label = arg.label?.text
+        if label == "file" || label == "line" || label == "fileID" || label == "filePath" {
+            return false
+        }
+        if let ref = call.calledExpression.as(DeclReferenceExprSyntax.self) {
+            let name = ref.baseName.text
+            if messageCallNames.contains(name) { return true }
+            if assertionCallNames.contains(name) {
+                if label == "message" { return true }
+                if let first = argList.first, first.id != arg.id { return true }
+            }
+            return false
+        }
+        if let member = call.calledExpression.as(MemberAccessExprSyntax.self) {
+            let method = member.declName.baseName.text
+            let baseName = member.base?.trimmedDescription
+            if messageCallNames.contains(method), let baseName, messageCallModules.contains(baseName) {
+                return true
+            }
+            if assertionCallNames.contains(method), baseName == "Swift" {
+                if label == "message" { return true }
+                if let first = argList.first, first.id != arg.id { return true }
+            }
+            if loggerMethodNames.contains(method), isLoggerReceiver(member.base) {
+                return true
+            }
+        }
+        return false
     }
 
     override func visit(_ node: PrefixOperatorExprSyntax) -> SyntaxVisitorContinueKind {

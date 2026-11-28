@@ -251,3 +251,85 @@ import Testing
     let secondComparison = try #require(items.first { $0.rule == "comparison-boundary" && $0.line == 7 })
     #expect(secondComparison.suppression == nil)
 }
+
+@Test func ruleScopedIgnoreDirectivesSuppressOnlyMatchingRules() throws {
+    let source = """
+    func check(_ x: Int) -> Bool {
+        let a = x >= 10 // tmt:ignore[comparison-boundary] boundary equivalent
+        // tmt:ignore[comparison-boundary, integer-threshold] range checked elsewhere
+        let b = x <= 20
+        // tmt:ignore[comparison-boundary] b-reason
+        // tmt:ignore[comparison-negation] n-reason
+        let c = x > 5
+        let d = x < 3 // tmt:ignore[] empty list must not suppress
+        let e = x >= 1 // tmt:ignore[comparison-boundary unclosed bracket
+        /* tmt:ignore[comparison-negation] block rule */ let f = x == 0
+        return a && b && c && d && e && f
+    }
+    """
+    let items = try Scanner.scan(file: "Scoped.swift", source: source, full: false)
+
+    let line2 = items.filter { $0.line == 2 }
+    #expect(line2.first { $0.rule == "comparison-boundary" }?.suppression == "boundary equivalent")
+    #expect(line2.first { $0.rule == "comparison-negation" }?.suppression == nil)
+    #expect(line2.filter { $0.rule == "integer-threshold" }.allSatisfy { $0.suppression == nil })
+
+    let line4 = items.filter { $0.line == 4 }
+    #expect(line4.first { $0.rule == "comparison-boundary" }?.suppression == "range checked elsewhere")
+    #expect(line4.filter { $0.rule == "integer-threshold" }.allSatisfy { $0.suppression == "range checked elsewhere" })
+    #expect(line4.first { $0.rule == "comparison-negation" }?.suppression == nil)
+
+    let line7 = items.filter { $0.line == 7 }
+    #expect(line7.first { $0.rule == "comparison-boundary" }?.suppression == "b-reason")
+    #expect(line7.first { $0.rule == "comparison-negation" }?.suppression == "n-reason")
+    #expect(line7.filter { $0.rule == "integer-threshold" }.allSatisfy { $0.suppression == nil })
+
+    #expect(items.filter { $0.line == 8 }.allSatisfy { $0.suppression == nil })
+    #expect(items.filter { $0.line == 9 }.allSatisfy { $0.suppression == nil })
+
+    let line10 = items.filter { $0.line == 10 }
+    #expect(line10.first { $0.rule == "comparison-negation" }?.suppression == "block rule")
+}
+
+@Test func excludeMessageStringsFiltersLoggingAndAssertionMessagesOnly() throws {
+    let source = """
+    func demo(_ name: String, _ x: Int, _ logger: AnyLogger, _ api: AnyAPI, _ catalog: AnyCatalog) -> String {
+        print("starting")
+        debugPrint("debug")
+        NSLog("nslog")
+        os_log("oslog")
+        assert(name == "admin", "bad name")
+        Swift.assert(name == "root", "swift bad name")
+        precondition(x > 0, "must be positive")
+        Swift.precondition(x < 100, "swift too large")
+        logger.info("info msg")
+        appLogger.error("error msg")
+        if x < 0 { fatalError("negative") }
+        let code = api.error("ERR_CODE")
+        _ = catalog.error("CATALOG_ERR")
+        _ = api.print("INVOICE")
+        print("dup"); return "dup"
+    }
+    """
+    let allStrings = try Scanner.scan(file: "Msg.swift", source: source, full: true, excludeMessageStrings: false)
+        .filter { $0.rule == "string-empty" }
+    let filteredStrings = try Scanner.scan(file: "Msg.swift", source: source, full: true, excludeMessageStrings: true)
+        .filter { $0.rule == "string-empty" }
+
+    #expect(allStrings.count == 18)
+    let kept = Set(filteredStrings.map(\.before))
+    #expect(kept == ["\"admin\"", "\"root\"", "\"ERR_CODE\"", "\"CATALOG_ERR\"", "\"INVOICE\"", "\"dup\""])
+
+    // Candidate ID of the non-message string on the same line must remain identical with or without exclusion.
+    let dupAll = allStrings.filter { $0.before == "\"dup\"" }
+    let dupFiltered = filteredStrings.filter { $0.before == "\"dup\"" }
+    #expect(dupAll.count == 2)
+    #expect(dupFiltered.count == 1)
+    #expect(dupFiltered[0].id == dupAll[1].id)
+
+    // Message candidate survives JSON round-trip with Equatable/Hashable equality.
+    let msgCandidate = try #require(allStrings.first { $0.before == "\"starting\"" })
+    let decoded = try JSONDecoder().decode(Candidate.self, from: JSONEncoder().encode(msgCandidate))
+    #expect(decoded == msgCandidate)
+    #expect(Set([msgCandidate]).contains(decoded))
+}

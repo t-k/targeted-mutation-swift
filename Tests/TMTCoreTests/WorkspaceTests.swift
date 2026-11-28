@@ -414,3 +414,105 @@ import Testing
     #expect(fallbackRun.counts == ["killed": 1])
 }
 #endif
+
+@Test func snapshotExcludesWorktreesAndClaudeWorktreesFromFingerprint() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("tmt-wt-excl-\(UUID())", isDirectory: true)
+    defer { try? fm.removeItem(at: root) }
+    try fm.createDirectory(at: root.appendingPathComponent("Sources"), withIntermediateDirectories: true)
+    try "func f(_ x: Int) -> Bool { x >= 1 }\n".write(to: root.appendingPathComponent("Sources/F.swift"), atomically: true, encoding: .utf8)
+    let driver = fm.temporaryDirectory.appendingPathComponent("tmt-swift-driver-\(UUID())")
+    defer { try? fm.removeItem(at: driver) }
+    try "#!/bin/sh\necho 'swift fixture compiler'\n".write(to: driver, atomically: true, encoding: .utf8)
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: driver.path)
+
+    let config = Configuration(project: root, swift: driver.path)
+    let ws1 = try Workspace(project: root, workspace: root)
+    defer { try? ws1.cleanup() }
+    let id1 = try Journal.identity(workspace: ws1, configuration: config, candidates: [])
+
+    try fm.createDirectory(at: root.appendingPathComponent(".worktrees/peer"), withIntermediateDirectories: true)
+    try "peer".write(to: root.appendingPathComponent(".worktrees/peer/A.swift"), atomically: true, encoding: .utf8)
+    try fm.createDirectory(at: root.appendingPathComponent(".claude/worktrees/agent1"), withIntermediateDirectories: true)
+    try "agent".write(to: root.appendingPathComponent(".claude/worktrees/agent1/B.swift"), atomically: true, encoding: .utf8)
+
+    let ws2 = try Workspace(project: root, workspace: root)
+    defer { try? ws2.cleanup() }
+    #expect(!fm.fileExists(atPath: ws2.seed.appendingPathComponent(".worktrees").path))
+    #expect(!fm.fileExists(atPath: ws2.seed.appendingPathComponent(".claude/worktrees").path))
+    let id2 = try Journal.identity(workspace: ws2, configuration: config, candidates: [])
+    #expect(id1 == id2)
+
+    // Explicit project inside .claude/worktrees is preserved across seed, makeLane, and withRestoredCheckout while sibling worktrees stay excluded.
+    let targetWorktree = root.appendingPathComponent(".claude/worktrees/target", isDirectory: true)
+    try fm.createDirectory(at: targetWorktree.appendingPathComponent("Sources"), withIntermediateDirectories: true)
+    try "func target(_ x: Int) -> Bool { x >= 2 }\n".write(to: targetWorktree.appendingPathComponent("Sources/T.swift"), atomically: true, encoding: .utf8)
+    let wsNested = try Workspace(project: targetWorktree, workspace: root)
+    defer { try? wsNested.cleanup() }
+    #expect(fm.fileExists(atPath: wsNested.seed.appendingPathComponent(".claude/worktrees/target/Sources/T.swift").path))
+    #expect(!fm.fileExists(atPath: wsNested.seed.appendingPathComponent(".claude/worktrees/agent1").path))
+    #expect(!fm.fileExists(atPath: wsNested.seed.appendingPathComponent(".worktrees").path))
+
+    let lane = try wsNested.makeLane("worktree-lane")
+    #expect(fm.fileExists(atPath: lane.source("Sources/T.swift").path))
+    #expect(!fm.fileExists(atPath: lane.checkout.appendingPathComponent(".claude/worktrees/agent1").path))
+    try lane.withRestoredCheckout {
+        try "mutated".write(to: lane.source("Sources/T.swift"), atomically: true, encoding: .utf8)
+    }
+    #expect(try String(contentsOf: lane.source("Sources/T.swift"), encoding: .utf8) == "func target(_ x: Int) -> Bool { x >= 2 }\n")
+}
+
+@Test func checkpointResetOnMismatchClearsStaleJournalAndContinues() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("tmt-cp-reset-\(UUID())", isDirectory: true)
+    defer { try? fm.removeItem(at: root) }
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    let cp = root.appendingPathComponent("checkpoint.jsonl")
+    let candidate = try #require(Scanner.scan(file: "A.swift", source: "func f(_ x: Int) -> Bool { x >= 1 }", full: false).first)
+    let key1 = String(repeating: "a", count: 32)
+    let key2 = String(repeating: "b", count: 32)
+    let key3 = String(repeating: "c", count: 32)
+
+    do {
+        let j1 = try Journal(url: cp, key: key1, resume: false)
+        #expect(j1.resetOccurred == false)
+        try j1.record(Finding(candidate, .killed, "replayed"))
+    }
+
+    // Mismatch without reset fails.
+    #expect(throws: TMTError.self) {
+        _ = try Journal(url: cp, key: key2, resume: true, resetOnMismatch: false)
+    }
+
+    // Mismatch with reset truncates, writes new header, and records fresh verdicts.
+    do {
+        let j2 = try Journal(url: cp, key: key2, resume: true, resetOnMismatch: true)
+        #expect(j2.resetOccurred == true)
+        #expect(j2.restored.isEmpty)
+        try j2.record(Finding(candidate, .inputGap, "observed"))
+    }
+
+    // Subsequent resume with matching new key restores the new verdict.
+    do {
+        let j3 = try Journal(url: cp, key: key2, resume: true, resetOnMismatch: true)
+        #expect(j3.resetOccurred == false)
+        #expect(j3.restored[candidate.id]?.status == .inputGap)
+    }
+
+    // Non-checkpoint file must never be truncated on mismatch.
+    let unrelated = root.appendingPathComponent("notes.txt")
+    try "important user data\n".write(to: unrelated, atomically: true, encoding: .utf8)
+    #expect(throws: TMTError.self) {
+        _ = try Journal(url: unrelated, key: key2, resume: true, resetOnMismatch: true)
+    }
+    #expect(try String(contentsOf: unrelated, encoding: .utf8) == "important user data\n")
+
+    // Hard-linked checkpoint file must not be truncated on mismatch.
+    let linked = root.appendingPathComponent("checkpoint-hardlink.jsonl")
+    try fm.linkItem(at: cp, to: linked)
+    let beforeLinkReset = try String(contentsOf: cp, encoding: .utf8)
+    #expect(throws: TMTError.self) {
+        _ = try Journal(url: cp, key: key3, resume: true, resetOnMismatch: true)
+    }
+    #expect(try String(contentsOf: cp, encoding: .utf8) == beforeLinkReset)
+}

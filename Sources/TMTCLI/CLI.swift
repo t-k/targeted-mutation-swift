@@ -8,7 +8,7 @@ import Glibc
 
 @main
 struct SwiftTMT {
-    static let version = "0.3.0"
+    static let version = "0.4.0"
 
     static func main() {
         Interruptions.install()
@@ -98,6 +98,7 @@ struct SwiftTMT {
             case "--assume-standard-integer-operators": try flag(); config.assumeStandardIntegerOperators = true; cliSet.insert("assume_standard_integer_operators")
             case "--audit": try flag(); config.audit = true; cliSet.insert("audit")
             case "--resume": try flag(); config.resume = true
+            case "--checkpoint-reset-on-mismatch": try flag(); config.checkpointResetOnMismatch = true; cliSet.insert("checkpoint_reset_on_mismatch")
             case "--since": config.since = try value()
             case "--undo-changes": try flag(); config.undoChanges = true
             case "--include": config.includes.append(try value()); cliSet.insert("include")
@@ -187,6 +188,7 @@ struct SwiftTMT {
             if !cliSet.contains("build_timeout"), let v = fc.buildTimeout { config.buildTimeout = v }
             if !cliSet.contains("build_cache"), !isList, let v = fc.buildCache { config.buildCache = resolveRel(v) }
             if !cliSet.contains("baseline"), let v = fc.baseline { baseline = resolveRel(v) }
+            if !cliSet.contains("checkpoint_reset_on_mismatch"), let v = fc.checkpointResetOnMismatch { config.checkpointResetOnMismatch = v }
             if !cliSet.contains("xcode"), let v = fc.xcode { xcode = v }
             if !cliSet.contains("scheme"), let v = fc.scheme { scheme = v }
             if !cliSet.contains("destination"), let v = fc.destination { destination = v }
@@ -215,6 +217,9 @@ struct SwiftTMT {
             try ProjectSupport.requireSwiftPackageManifest(at: config.project)
         }
         if config.resume, config.checkpoint == nil { throw TMTError("--resume requires --checkpoint") }
+        if cliSet.contains("checkpoint_reset_on_mismatch"), !config.resume {
+            throw TMTError("--checkpoint-reset-on-mismatch requires --resume")
+        }
         if config.undoChanges, config.since == nil { throw TMTError("--undo-changes requires --since") }
         if config.audit, config.sourceOnly { throw TMTError("--audit requires the shared execution route") }
         if config.buildCache != nil, isList { throw TMTError("--build-cache is not supported with list") }
@@ -254,7 +259,15 @@ struct SwiftTMT {
             if let inode = claim.inode { seenInodes[inode] = claim.label }
         }
         config.excludedOutputPaths = ([output, writeBaseline, config.buildLog].compactMap { $0 }) + extraOutputs.map(\.path)
-        if let baseline { config.baselineIDs = try Reporting.baseline(from: baseline) }
+        if let baseline {
+            let reasons = try Reporting.baselineReasons(from: baseline)
+            config.baselineReasons = reasons
+            config.baselineIDs = Set(reasons.keys)
+        }
+        var existingWriteBaselineReasons: [String: String] = [:]
+        if !isList, let writeBaseline, FileManager.default.fileExists(atPath: writeBaseline.path) {
+            existingWriteBaselineReasons = try Reporting.baselineReasons(from: writeBaseline)
+        }
         if let replayReport { config.replayIDs = try Reporting.replayIDs(Data(contentsOf: replayReport)) }
         let result: Data
         let code: Int32
@@ -271,7 +284,13 @@ struct SwiftTMT {
             for extra in extraOutputs {
                 try Reporting.report(report, as: extra.format).write(to: extra.path, options: .atomic)
             }
-            if let writeBaseline { try Reporting.baseline(report).write(to: writeBaseline, options: .atomic) }
+            if let writeBaseline {
+                var preserved = config.baselineReasons
+                for (id, reason) in existingWriteBaselineReasons where !reason.isEmpty {
+                    if preserved[id]?.isEmpty ?? true { preserved[id] = reason }
+                }
+                try Reporting.baseline(report, preservingReasons: preserved).write(to: writeBaseline, options: .atomic)
+            }
             code = report.exitCode
         }
         if let output { try result.write(to: output, options: .atomic) }
@@ -293,7 +312,7 @@ struct SwiftTMT {
       --full                           Use the full syntax mutation catalogue
       --source-only                    Build each full-catalogue edit in isolation
       --rule RULE                      Keep only this rule (repeatable)
-      --exclude-rule RULE              Exclude this rule (repeatable)
+      --exclude-rule RULE              Exclude this rule (repeatable; supports string-empty:messages)
       --candidate ID                   Replay a candidate from list or a report (repeatable)
       --lines FILE[:LINE[-LINE]]       Restrict edits to project-relative lines (repeatable)
       --replay-survivors PATH          Reevaluate survivors from a JSON or JSONL report
@@ -326,8 +345,9 @@ struct SwiftTMT {
       --undo-changes                   Add inverse edits for changed Git hunks
       --shard INDEX/TOTAL              Take one deterministic zero-based shard
       --baseline PATH                  Suppress findings from a prior JSON baseline
-      --write-baseline PATH            Write observed survivor IDs
+      --write-baseline PATH            Write observed survivors with context and preserved reasons
       --checkpoint PATH [--resume]     Persist completed verdicts for identical inputs
+      --checkpoint-reset-on-mismatch   Reset checkpoint and start fresh when fingerprint mismatches
       --format text|json|jsonl|sarif|markdown|html
                                        Select the primary report format
       --min-score PERCENT              Require killed / (killed + gaps) >= PERCENT (0..100)
