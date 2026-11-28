@@ -12,10 +12,28 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("binary", type=Path)
 parser.add_argument("--xcode", action="store_true")
 parser.add_argument("--xcode-only", action="store_true")
+parser.add_argument("--xcode-ui", action="store_true")
+parser.add_argument("--ios-destination", type=str, default=None)
 parser.add_argument("--swift-build-system", choices=["native", "swiftbuild"])
 options = parser.parse_args()
 binary = str(options.binary.resolve())
 fixtures = Path(__file__).resolve().parent / "fixtures"
+
+def pick_ios_destination():
+    if options.ios_destination:
+        return options.ios_destination
+    out = subprocess.check_output(
+        ["xcrun", "simctl", "list", "devices", "available", "--json"],
+        text=True, timeout=30
+    )
+    data = json.loads(out)
+    for runtime in sorted(data.get("devices", {}).keys(), reverse=True):
+        if "iOS" not in runtime:
+            continue
+        for dev in data["devices"][runtime]:
+            if dev.get("isAvailable") and "iPhone" in dev.get("name", ""):
+                return f"platform=iOS Simulator,id={dev['udid']}"
+    raise RuntimeError("No available iOS Simulator found for --xcode-ui")
 
 def run(*args, expected):
     result = subprocess.run([binary, *map(str, args)], stdout=subprocess.PIPE,
@@ -26,7 +44,7 @@ def run(*args, expected):
 
 with tempfile.TemporaryDirectory(prefix="tmt-swift-smoke-") as folder:
     root = Path(folder)
-    if not options.xcode_only:
+    if not options.xcode_only and not options.xcode_ui:
         project = root / "mixed"
         shutil.copytree(fixtures / "mixed", project)
         source = project / "Sources/Rules/Rules.swift"
@@ -71,3 +89,24 @@ with tempfile.TemporaryDirectory(prefix="tmt-swift-smoke-") as folder:
         report = run(*args, "--candidate", target["id"], expected=0)
         assert report["counts"] == {"killed": 1}, report
         print("Xcode source-replay kill passed")
+
+    if options.xcode_ui:
+        project = root / "xcode-ui"
+        shutil.copytree(fixtures / "xcode-ui", project)
+        subprocess.run(["xcodegen", "generate", "--spec", "project.yml"], cwd=project, check=True, timeout=30)
+        destination = pick_ios_destination()
+        args = [project, "--xcode", "DemoApp.xcodeproj", "--scheme", "DemoApp",
+                "--destination", destination, "--include", "Sources/EligibilityRules.swift",
+                "--rule", "comparison-boundary", "--deterministic",
+                "--per-test-reachability", "--assume-standard-integer-operators",
+                "--format", "json"]
+        report = run(*args, expected=2)
+        assert report["candidates"] == 2, report
+        assert report["stats"]["sourceRuns"] == 0, report
+        assert report["stats"]["narrowedReplays"] == 2, report
+        by_line = {f["candidate"]["line"]: f for f in report["findings"]}
+        assert by_line[3]["status"] == "killed", by_line[3]
+        assert len(by_line[3]["reachedTests"]) == 1 and "testEligibilityFlow" in by_line[3]["reachedTests"][0], by_line[3]
+        assert by_line[7]["status"] == "assertion-gap", by_line[7]
+        assert len(by_line[7]["reachedTests"]) == 1 and "testDiscountFlow" in by_line[7]["reachedTests"][0], by_line[7]
+        print(f"Xcode iOS Simulator XCUITest shared-replay + per-test reachability passed ({destination})")

@@ -1,4 +1,6 @@
 import Foundation
+internal import SwiftParser
+internal import SwiftSyntax
 
 struct Variant: Sendable {
     let candidate: Candidate
@@ -68,6 +70,31 @@ struct Observations: Sendable {
         guard !values.isEmpty else { return nil }
         let label = relative ? "nearest observed lhs - rhs" : "nearest observed values"
         return "\(label): \(values.joined(separator: ", "))"
+    }
+
+    static func merge(_ directories: [URL], into target: URL) throws -> Observations {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: target.path) {
+            try fm.createDirectory(at: target, withIntermediateDirectories: true)
+        }
+        for (index, dir) in directories.enumerated() {
+            let entries = (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
+            for entry in entries {
+                if entry.hasPrefix("m-") {
+                    let src = dir.appendingPathComponent(entry)
+                    let dst = target.appendingPathComponent("\(entry)-\(index)")
+                    if let data = try? Data(contentsOf: src) {
+                        try data.write(to: dst, options: .atomic)
+                    }
+                } else {
+                    let dst = target.appendingPathComponent(entry).path
+                    if !fm.fileExists(atPath: dst) {
+                        _ = fm.createFile(atPath: dst, contents: nil)
+                    }
+                }
+            }
+        }
+        return Observations(path: target)
     }
 }
 
@@ -461,32 +488,118 @@ enum Instrumentation {
     private static let runtime = #"""
 
     import Foundation
+    #if canImport(Darwin)
+    import Darwin
+    #elseif canImport(Glibc)
+    import Glibc
+    #elseif canImport(Musl)
+    import Musl
+    #endif
 
     private enum __PREFIX__ {
         private static let environment = Foundation.ProcessInfo.processInfo.environment
         private static let active = environment["TMT_SWIFT_RUN_VARIANT"].flatMap(Swift.Int.init) ?? 0
         private static let directory = environment["TMT_SWIFT_RUN_TRACE"]
+        private static let endpoint: (port: Swift.UInt16, token: Swift.String)? = {
+            guard let raw = environment["TMT_SWIFT_RUN_TRACE_URL"],
+                  let token = environment["TMT_SWIFT_RUN_TRACE_TOKEN"], !token.isEmpty else { return nil }
+            let prefix = "http://127.0.0.1:"
+            guard raw.hasPrefix(prefix) else { return nil }
+            let rest = raw.dropFirst(prefix.count).split(separator: "/", maxSplits: 1).first ?? ""
+            guard let port = Swift.UInt16(rest), port > 0 else { return nil }
+            return (port, token)
+        }()
         private static let state = State()
         private static let watching = environment["TMT_SWIFT_RUN_SITE"]
-        static var tracksOperands: Swift.Bool { active == 0 && directory != nil }
+        private static var hasSink: Swift.Bool { endpoint != nil || directory != nil }
+        static var tracksOperands: Swift.Bool { active == 0 && hasSink }
 
         private final class State: @unchecked Sendable {
             private let lock = Foundation.NSLock()
             private var emitted: Swift.Set<Swift.String> = []
             private var nearest: [Swift.String: (below: Swift.Int?, equal: Swift.Bool, above: Swift.Int?)] = [:]
 
-            func emit(_ event: Swift.String, in directory: Swift.String) {
+            private func postHTTP(_ body: Swift.String, port: Swift.UInt16, token: Swift.String) -> Swift.Bool {
+                #if os(Linux)
+                let streamType = Swift.Int32(SOCK_STREAM.rawValue)
+                let sendFlags = Swift.Int32(MSG_NOSIGNAL)
+                #else
+                let streamType = SOCK_STREAM
+                let sendFlags: Swift.Int32 = 0
+                #endif
+                let fd = socket(AF_INET, streamType, 0)
+                guard fd >= 0 else { return false }
+                defer { _ = close(fd) }
+                #if canImport(Darwin)
+                var one: Swift.Int32 = 1
+                _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(Swift.MemoryLayout<Swift.Int32>.size))
+                #endif
+                var tv = timeval(tv_sec: 2, tv_usec: 0)
+                _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(Swift.MemoryLayout<timeval>.size))
+                _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(Swift.MemoryLayout<timeval>.size))
+                var addr = sockaddr_in()
+                #if canImport(Darwin)
+                addr.sin_len = Swift.UInt8(Swift.MemoryLayout<sockaddr_in>.size)
+                #endif
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = port.bigEndian
+                addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+                let connected = Swift.withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        connect(fd, $0, socklen_t(Swift.MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                guard connected == 0 else { return false }
+                let bodyBytes = Swift.Array(body.utf8)
+                let request = "POST /trace HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nX-TMT-Token: \(token)\r\nContent-Length: \(bodyBytes.count)\r\nConnection: close\r\n\r\n" + body
+                let bytes = Swift.Array(request.utf8)
+                var sent = 0
+                while sent < bytes.count {
+                    let n = bytes.withUnsafeBytes { raw in
+                        send(fd, raw.baseAddress!.advanced(by: sent), bytes.count - sent, sendFlags)
+                    }
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    if n == 0 { return false }
+                    sent += n
+                }
+                var reply: [Swift.UInt8] = []
+                var chunk = [Swift.UInt8](repeating: 0, count: 64)
+                while reply.count < 128 {
+                    let readCount = recv(fd, &chunk, chunk.count, 0)
+                    if readCount < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    if readCount == 0 { break }
+                    reply.append(contentsOf: chunk[..<readCount])
+                    if reply.contains(10) { break }
+                }
+                guard reply.contains(10) else { return false }
+                let statusLine = Swift.String(decoding: reply, as: Swift.UTF8.self)
+                return statusLine.hasPrefix("HTTP/1.1 2") || statusLine.hasPrefix("HTTP/1.0 2")
+            }
+
+            func emit(_ event: Swift.String) {
                 lock.lock()
                 defer { lock.unlock() }
                 if emitted.insert(event).inserted {
-                    let path = directory + "/" + event
-                    if !Foundation.FileManager.default.createFile(atPath: path, contents: nil) {
-                        Swift.fatalError("Could not write targeted-mutation-swift trace")
+                    if let ep = __PREFIX__.endpoint {
+                        if !postHTTP("E " + event + "\n", port: ep.port, token: ep.token) {
+                            Swift.fatalError("Could not write targeted-mutation-swift trace")
+                        }
+                    } else if let directory = __PREFIX__.directory {
+                        let path = directory + "/" + event
+                        if !Foundation.FileManager.default.createFile(atPath: path, contents: nil) {
+                            Swift.fatalError("Could not write targeted-mutation-swift trace")
+                        }
                     }
                 }
             }
 
-            func updateNearest(_ site: Swift.String, below: Swift.Int?, equal: Swift.Bool, above: Swift.Int?, in directory: Swift.String) {
+            func updateNearest(_ site: Swift.String, below: Swift.Int?, equal: Swift.Bool, above: Swift.Int?) {
                 lock.lock()
                 defer { lock.unlock() }
                 var entry = nearest[site] ?? (nil, false, nil)
@@ -499,87 +612,95 @@ enum Instrumentation {
                 let lo = entry.below.map(Swift.String.init) ?? ""
                 let eq = entry.equal ? "1" : "0"
                 let hi = entry.above.map(Swift.String.init) ?? ""
-                let payload = (lo + "|" + eq + "|" + hi).data(using: .utf8)
-                let path = directory + "/m-" + site + "-" + Swift.String(Foundation.ProcessInfo.processInfo.processIdentifier)
-                if !Foundation.FileManager.default.createFile(atPath: path, contents: payload) {
-                    Swift.fatalError("Could not write targeted-mutation-swift trace")
+                let payloadText = lo + "|" + eq + "|" + hi
+                let pid = Swift.String(Foundation.ProcessInfo.processInfo.processIdentifier)
+                if let ep = __PREFIX__.endpoint {
+                    if !postHTTP("M " + site + " " + pid + " " + payloadText + "\n", port: ep.port, token: ep.token) {
+                        Swift.fatalError("Could not write targeted-mutation-swift trace")
+                    }
+                } else if let directory = __PREFIX__.directory {
+                    let payload = payloadText.data(using: .utf8)
+                    let path = directory + "/m-" + site + "-" + pid
+                    if !Foundation.FileManager.default.createFile(atPath: path, contents: payload) {
+                        Swift.fatalError("Could not write targeted-mutation-swift trace")
+                    }
                 }
             }
         }
 
         static func pick(_ site: Swift.String, _ lower: Swift.Int, _ upper: Swift.Int) -> Swift.Int {
             if active >= lower && active < upper {
-                if let directory { state.emit("a-" + Swift.String(active), in: directory) }
+                if hasSink { state.emit("a-" + Swift.String(active)) }
                 return active
             }
             return 0
         }
 
         static func record(_ site: Swift.String, _ value: Swift.Bool) -> Swift.Bool {
-            if let directory, active == 0 || watching == site {
-                if active == 0 { state.emit("r-" + site, in: directory) }
-                state.emit("v-" + site + (value ? "-1" : "-0"), in: directory)
+            if hasSink, active == 0 || watching == site {
+                if active == 0 { state.emit("r-" + site) }
+                state.emit("v-" + site + (value ? "-1" : "-0"))
             }
             return value
         }
 
         static func recordMutant(_ site: Swift.String, original: Swift.Bool, mutated: Swift.Bool) -> Swift.Bool {
-            if let directory, watching == site {
-                state.emit("v-" + site + (mutated ? "-1" : "-0"), in: directory)
-                if original != mutated { state.emit("d-" + site, in: directory) }
+            if hasSink, watching == site {
+                state.emit("v-" + site + (mutated ? "-1" : "-0"))
+                if original != mutated { state.emit("d-" + site) }
             }
             return mutated
         }
 
         static func recordInteger(_ site: Swift.String, _ value: Swift.Int) -> Swift.Int {
-            if active == 0, let directory {
-                state.emit("r-" + site, in: directory)
+            if active == 0, hasSink {
+                state.emit("r-" + site)
                 let tag: Swift.String = value == 0 ? "0" : value == 1 ? "1" : value == -1 ? "m1" : "other"
-                state.emit("iv-" + site + "-" + tag, in: directory)
+                state.emit("iv-" + site + "-" + tag)
             }
             return value
         }
 
         static func recordLogicalAnd(_ site: Swift.String, _ left: Swift.Bool, _ right: @autoclosure () -> Swift.Bool) -> Swift.Bool {
             if !left {
-                if let directory, active == 0 || watching == site {
+                if hasSink, active == 0 || watching == site {
                     if active == 0 {
-                        state.emit("r-" + site, in: directory)
-                        state.emit("l-" + site + "-0", in: directory)
+                        state.emit("r-" + site)
+                        state.emit("l-" + site + "-0")
                     }
-                    state.emit("v-" + site + "-0", in: directory)
+                    state.emit("v-" + site + "-0")
                 }
                 return false
             }
             let rhs = right()
-            if let directory, active == 0 || watching == site {
+            if hasSink, active == 0 || watching == site {
                 if active == 0 {
-                    state.emit("r-" + site, in: directory)
-                    state.emit("l-" + site + (rhs ? "-11" : "-10"), in: directory)
+                    state.emit("r-" + site)
+                    state.emit("l-" + site + (rhs ? "-11" : "-10"))
                 }
-                state.emit("v-" + site + (rhs ? "-1" : "-0"), in: directory)
+                state.emit("v-" + site + (rhs ? "-1" : "-0"))
             }
             return rhs
         }
 
         static func recordLogicalOr(_ site: Swift.String, _ left: Swift.Bool, _ right: @autoclosure () -> Swift.Bool) -> Swift.Bool {
             if left {
-                if let directory, active == 0 || watching == site {
+                if hasSink, active == 0 || watching == site {
                     if active == 0 {
-                        state.emit("r-" + site, in: directory)
-                        state.emit("l-" + site + "-1", in: directory)
+                        state.emit("r-" + site)
+                        state.emit("l-" + site + "-1")
                     }
-                    state.emit("v-" + site + "-1", in: directory)
+                    state.emit("v-" + site + "-1")
                 }
                 return true
             }
             let rhs = right()
-            if let directory, active == 0 || watching == site {
+            if hasSink, active == 0 || watching == site {
                 if active == 0 {
-                    state.emit("r-" + site, in: directory)
-                    state.emit("l-" + site + (rhs ? "-01" : "-00"), in: directory)
+                    state.emit("r-" + site)
+                    state.emit("l-" + site + (rhs ? "-01" : "-00"))
                 }
-                state.emit("v-" + site + (rhs ? "-1" : "-0"), in: directory)
+                state.emit("v-" + site + (rhs ? "-1" : "-0"))
             }
             return rhs
         }
@@ -596,9 +717,9 @@ enum Instrumentation {
                 return value ? then() : otherwise()
             }
             let value = condition()
-            if active == 0, let directory {
-                state.emit("r-" + site, in: directory)
-                state.emit("v-" + site + (value ? "-1" : "-0"), in: directory)
+            if active == 0, hasSink {
+                state.emit("r-" + site)
+                state.emit("v-" + site + (value ? "-1" : "-0"))
             }
             return value ? then() : otherwise()
         }
@@ -609,19 +730,19 @@ enum Instrumentation {
             let picked = pick(site, lower, upper)
             if picked != 0, picked == fallbackVariant { return right() }
             let value = left()
-            if active == 0, let directory {
-                state.emit("r-" + site, in: directory)
-                state.emit("v-" + site + (value != nil ? "-1" : "-0"), in: directory)
+            if active == 0, hasSink {
+                state.emit("r-" + site)
+                state.emit("v-" + site + (value != nil ? "-1" : "-0"))
             }
             if let value { return value }
             return right()
         }
 
         static func observe<T, U>(_ site: Swift.String, _ left: T, _ right: U, relative: Swift.Bool) {
-            guard let directory else { return }
+            guard hasSink else { return }
             guard T.self == Swift.Int.self, U.self == Swift.Int.self,
                   let left = left as? Swift.Int, let right = right as? Swift.Int else {
-                state.emit("i-" + site + "-non-int", in: directory)
+                state.emit("i-" + site + "-non-int")
                 return
             }
             let (lower, minOverflow) = right.subtractingReportingOverflow(1)
@@ -632,21 +753,100 @@ enum Instrumentation {
             else if !maxOverflow && left == upper { bucket = "right" }
             else if left < right { bucket = "below" }
             else { bucket = "above" }
-            state.emit("i-" + site + "-" + bucket, in: directory)
-            if minOverflow { state.emit("i-" + site + "-ovf-lo", in: directory) }
-            if maxOverflow { state.emit("i-" + site + "-ovf-hi", in: directory) }
+            state.emit("i-" + site + "-" + bucket)
+            if minOverflow { state.emit("i-" + site + "-ovf-lo") }
+            if maxOverflow { state.emit("i-" + site + "-ovf-hi") }
             if relative {
                 let (diff, overflow) = left.subtractingReportingOverflow(right)
                 if !overflow {
-                    state.updateNearest(site, below: diff < 0 ? diff : nil, equal: diff == 0, above: diff > 0 ? diff : nil, in: directory)
+                    state.updateNearest(site, below: diff < 0 ? diff : nil, equal: diff == 0, above: diff > 0 ? diff : nil)
                 }
             } else {
-                state.updateNearest(site, below: left < right ? left : nil, equal: left == right, above: left > right ? left : nil, in: directory)
+                state.updateNearest(site, below: left < right ? left : nil, equal: left == right, above: left > right ? left : nil)
             }
         }
     }
 
     """#
+}
+
+enum XCUIBridge {
+    static func apply(in lane: Lane, compiledFiles: Set<String>) throws -> [String: String] {
+        var originals: [String: String] = [:]
+        for relative in compiledFiles.sorted() where relative.hasSuffix(".swift") {
+            let url = lane.source(relative)
+            guard let source = try? String(contentsOf: url, encoding: .utf8),
+                  source.contains("XCTest"), source.contains(".launch") else { continue }
+            guard let rewritten = instrument(source: source, file: relative) else { continue }
+            originals[relative] = source
+            try rewritten.write(to: url, atomically: true, encoding: .utf8)
+        }
+        return originals
+    }
+
+    static func instrument(source: String, file: String) -> String? {
+        guard !source.contains("__tmt_xcui_") else { return nil }
+        let prefix = "__tmt_xcui_\(fingerprint([file, source]).prefix(12))"
+        let tree = Parser.parse(source: source)
+        let collector = LaunchBaseCollector(viewMode: .sourceAccurate)
+        collector.walk(tree)
+        let ranges = collector.ranges.sorted { $0.lowerBound < $1.lowerBound }
+        guard !ranges.isEmpty else { return nil }
+        let bytes = Array(source.utf8)
+        var output: [UInt8] = []
+        output.reserveCapacity(bytes.count + 512)
+        var cursor = 0
+        for range in ranges where range.lowerBound >= cursor && range.upperBound <= bytes.count {
+            output += bytes[cursor..<range.lowerBound]
+            output += "\(prefix)(".utf8
+            output += bytes[range]
+            output += ")".utf8
+            cursor = range.upperBound
+        }
+        guard cursor > 0 else { return nil }
+        output += bytes[cursor...]
+        let helper = #"""
+
+        #if canImport(XCTest) && (os(iOS) || os(macOS) || os(tvOS) || os(watchOS) || os(visionOS))
+        import Foundation
+        import XCTest
+
+        private func __PREFIX__<T>(_ target: T) -> T { target }
+        @MainActor
+        private func __PREFIX__(_ app: XCUIApplication) -> XCUIApplication {
+            for (key, value) in Foundation.ProcessInfo.processInfo.environment where key.hasPrefix("TMT_SWIFT_RUN_") {
+                app.launchEnvironment[key] = value
+            }
+            return app
+        }
+        #endif
+
+        """#.replacingOccurrences(of: "__PREFIX__", with: prefix)
+        output += helper.utf8
+        return String(decoding: output, as: UTF8.self)
+    }
+
+    private final class LaunchBaseCollector: SyntaxVisitor {
+        var ranges: [Range<Int>] = []
+
+        override func visit(_ node: FunctionCallExprSyntax) -> SyntaxVisitorContinueKind {
+            guard node.arguments.isEmpty,
+                  node.trailingClosure == nil,
+                  node.additionalTrailingClosures.isEmpty,
+                  let member = node.calledExpression.as(MemberAccessExprSyntax.self),
+                  member.declName.baseName.text == "launch",
+                  let base = member.base,
+                  !base.is(OptionalChainingExprSyntax.self) else {
+                return .visitChildren
+            }
+            let start = base.positionAfterSkippingLeadingTrivia.utf8Offset
+            let end = base.endPositionBeforeTrailingTrivia.utf8Offset
+            if start < end {
+                ranges.append(start..<end)
+            }
+            return .skipChildren
+        }
+    }
 }
 
 enum Assessment {

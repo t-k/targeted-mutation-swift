@@ -9,6 +9,7 @@ public struct ProjectConfig: Sendable, Equatable {
     public var full: Bool?
     public var sourceOnly: Bool?
     public var deterministic: Bool?
+    public var perTestReachability: Bool?
     public var assumeStandardIntegerOperators: Bool?
     public var audit: Bool?
     public var includes: [String]?
@@ -156,6 +157,7 @@ public struct ProjectConfig: Sendable, Equatable {
             case "full": config.full = try bool(value, key)
             case "source_only": config.sourceOnly = try bool(value, key)
             case "deterministic": config.deterministic = try bool(value, key)
+            case "per_test_reachability": config.perTestReachability = try bool(value, key)
             case "assume_standard_integer_operators": config.assumeStandardIntegerOperators = try bool(value, key)
             case "audit": config.audit = try bool(value, key)
             case "include": config.includes = try stringArray(value, key)

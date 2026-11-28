@@ -34,6 +34,7 @@ public enum Reporting {
             }
             lines.append(summaryLine)
             lines.append("Builds \(report.stats.builds), binary replays \(report.stats.mutationReplays), source runs \(report.stats.sourceRuns), resumed \(report.stats.resumed)")
+            if let narrowed = report.stats.narrowedReplays, narrowed > 0 { lines.append("Narrowed test replays \(narrowed)") }
             if let reused = report.stats.reusedEdits { lines.append("Identical edits reused \(reused)") }
             if let cache = report.stats.buildCache { lines.append("Baseline build cache \(cache)") }
             if let timing = report.stats.timing, !timing.isEmpty {

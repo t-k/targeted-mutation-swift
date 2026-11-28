@@ -8,7 +8,7 @@ import Glibc
 
 @main
 struct SwiftTMT {
-    static let version = "0.2.0"
+    static let version = "0.3.0"
 
     static func main() {
         Interruptions.install()
@@ -94,6 +94,7 @@ struct SwiftTMT {
             case "--source-only": try flag(); config.sourceOnly = true; cliSet.insert("source_only")
             case "--conventional": try flag(); config.deterministic = false; cliSet.insert("deterministic")
             case "--deterministic": try flag(); config.deterministic = true; cliSet.insert("deterministic")
+            case "--per-test-reachability": try flag(); config.perTestReachability = true; cliSet.insert("per_test_reachability")
             case "--assume-standard-integer-operators": try flag(); config.assumeStandardIntegerOperators = true; cliSet.insert("assume_standard_integer_operators")
             case "--audit": try flag(); config.audit = true; cliSet.insert("audit")
             case "--resume": try flag(); config.resume = true
@@ -170,6 +171,7 @@ struct SwiftTMT {
             if !cliSet.contains("full"), let v = fc.full { config.full = v }
             if !cliSet.contains("source_only"), let v = fc.sourceOnly { config.sourceOnly = v }
             if !cliSet.contains("deterministic"), let v = fc.deterministic { config.deterministic = v }
+            if !cliSet.contains("per_test_reachability"), let v = fc.perTestReachability { config.perTestReachability = v }
             if !cliSet.contains("assume_standard_integer_operators"), let v = fc.assumeStandardIntegerOperators { config.assumeStandardIntegerOperators = v }
             if !cliSet.contains("audit"), let v = fc.audit { config.audit = v }
             if !cliSet.contains("include"), let v = fc.includes { config.includes = v }
@@ -299,6 +301,7 @@ struct SwiftTMT {
       --no-config                      Disable automatic tmt.toml / tmt.json discovery
       --progress                       Print campaign progress to stderr
       --deterministic                  Prune observed unreachable variants
+      --per-test-reachability          Probe per-test reachability and narrow replays to reached tests
       --assume-standard-integer-operators
                                       Enable fixed-width Int boundary suggestions from observations
       --audit                          Cross-check shared results with exact source mutants

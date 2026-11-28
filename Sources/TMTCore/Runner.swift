@@ -447,13 +447,24 @@ struct Backend: Sendable {
         return result
     }
 
-    func test(_ lane: Lane, environment: [String: String] = [:], editedFile: String? = nil) throws -> TestResult {
+    func test(_ lane: Lane, environment: [String: String] = [:], editedFile: String? = nil,
+              onlyTests: [String]? = nil, xcodeFilterMap: [String: String] = [:]) throws -> TestResult {
         try lane.withRestoredCheckout {
-            if let xcode { return try xcodeTest(xcode, lane: lane, environment: environment, editedFile: editedFile) }
+            if let xcode {
+                return try xcodeTest(xcode, lane: lane, environment: environment, editedFile: editedFile,
+                                     onlyTests: onlyTests, xcodeFilterMap: xcodeFilterMap)
+            }
             let eventLog = lane.root.appendingPathComponent("events-\(UUID().uuidString).jsonl")
             defer { try? FileManager.default.removeItem(at: eventLog) }
             var args = swiftArgs("test", lane: lane) + ["--skip-build", "--event-stream-output-path", eventLog.path]
-            if let filter { args += ["--filter", filter] }
+            if let onlyTests {
+                guard let regex = TestFilter.swiftPMRegex(for: onlyTests) else {
+                    return TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: "Could not build SwiftPM test filter")
+                }
+                args += ["--filter", regex]
+            } else if let filter {
+                args += ["--filter", filter]
+            }
             let cmd = try runner.run(swift, args, at: lane.project, timeout: testTimeout, environment: environment)
             let streamData: Data?
             if let handle = try? FileHandle(forReadingFrom: eventLog) {
@@ -489,14 +500,23 @@ struct Backend: Sendable {
         return paths
     }
 
-    private func xcodeTest(_ config: XcodeConfiguration, lane: Lane, environment: [String: String], editedFile: String?) throws -> TestResult {
+    private func xcodeTest(_ config: XcodeConfiguration, lane: Lane, environment: [String: String],
+                           editedFile: String?, onlyTests: [String]? = nil,
+                           xcodeFilterMap: [String: String] = [:]) throws -> TestResult {
         let bundle = lane.root.appendingPathComponent("result-\(UUID().uuidString).xcresult")
         defer { try? FileManager.default.removeItem(at: bundle) }
         let container = config.container.hasSuffix(".xcworkspace") ? "-workspace" : "-project"
         var args = ["xcodebuild", "test-without-building", container, config.container, "-scheme", config.scheme,
                     "-destination", config.destination, "-derivedDataPath", lane.build.path,
                     "-resultBundlePath", bundle.path, "-parallel-testing-enabled", "NO"]
-        if let filter { args.append("-only-testing:\(filter)") }
+        if let onlyTests {
+            guard let ids = TestFilter.xcodeIdentifiers(for: onlyTests, filterMap: xcodeFilterMap) else {
+                return TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: "Could not build Xcode test filter")
+            }
+            for id in ids { args.append("-only-testing:\(id)") }
+        } else if let filter {
+            args.append("-only-testing:\(filter)")
+        }
         var forwarded: [String: String] = [:]
         for (key, value) in environment {
             forwarded[key] = value
@@ -562,15 +582,110 @@ struct Backend: Sendable {
         return TestResult(state: state, inventory: inventory, failedTests: outFailures, detail: results.brief)
     }
 
+    func xcodeFilterMap(for lane: Lane, inventory: [String]) -> [String: String] {
+        guard let xcode else { return [:] }
+        let enumerated = enumerateXcodeTests(xcode, lane: lane)
+        return TestFilter.buildXcodeFilterMap(inventory: inventory, enumerated: enumerated)
+    }
+
     private func enumerateXcodeTests(_ config: XcodeConfiguration, lane: Lane) -> [String] {
         let container = config.container.hasSuffix(".xcworkspace") ? "-workspace" : "-project"
         let args = ["xcodebuild", "test-without-building", container, config.container, "-scheme", config.scheme,
                     "-destination", config.destination, "-derivedDataPath", lane.build.path,
                     "-enumerate-tests", "-test-enumeration-style", "flat", "-test-enumeration-format", "json"]
-        guard let result = try? runner.run(xcrun, args, at: lane.project, timeout: 30), result.success else {
+        guard let result = try? runner.run(xcrun, args, at: lane.project, timeout: max(60, testTimeout)), result.success else {
             return []
         }
         return XcodeFilterGuidance.parseEnumeratedTests(result.output)
+    }
+}
+
+enum TestFilter {
+    static func canFilterIndividually(_ tests: [String], xcode: Bool, xcodeFilterMap: [String: String] = [:]) -> Bool {
+        guard !tests.isEmpty else { return false }
+        if xcode {
+            return xcodeIdentifiers(for: tests, filterMap: xcodeFilterMap) != nil
+        }
+        return tests.allSatisfy { swiftPMRegex(for: [$0]) != nil } && swiftPMRegex(for: tests) != nil
+    }
+
+    static func buildXcodeFilterMap(inventory: [String], enumerated: [String]) -> [String: String] {
+        guard !enumerated.isEmpty else { return [:] }
+        let enumSet = Set(enumerated)
+        var map: [String: String] = [:]
+        for item in inventory where item.hasPrefix("xcode:") && !item.hasSuffix(":skipped") {
+            let raw = String(item.dropFirst("xcode:".count))
+            if enumSet.contains(raw) {
+                map[item] = raw
+                continue
+            }
+            let stripped = raw.hasSuffix("()") ? String(raw.dropLast(2)) : raw
+            if enumSet.contains(stripped) {
+                map[item] = stripped
+                continue
+            }
+            let suffixExact = enumerated.filter { $0.hasSuffix("/" + raw) }
+            if suffixExact.count == 1 {
+                map[item] = suffixExact[0]
+                continue
+            }
+            let suffixStripped = enumerated.filter { $0.hasSuffix("/" + stripped) }
+            if suffixStripped.count == 1 {
+                map[item] = suffixStripped[0]
+                continue
+            }
+        }
+        return map
+    }
+
+    static func xcodeIdentifiers(for tests: [String], filterMap: [String: String] = [:]) -> [String]? {
+        guard !tests.isEmpty else { return nil }
+        var ids: [String] = []
+        ids.reserveCapacity(tests.count)
+        for test in tests {
+            guard test.hasPrefix("xcode:"), !test.hasSuffix(":skipped") else { return nil }
+            let id = filterMap[test] ?? String(test.dropFirst("xcode:".count))
+            guard !id.isEmpty, !id.hasPrefix("-") else { return nil }
+            ids.append(id)
+        }
+        return ids
+    }
+
+    static func swiftPMRegex(for tests: [String]) -> String? {
+        guard !tests.isEmpty else { return nil }
+        var patterns: [String] = []
+        patterns.reserveCapacity(tests.count)
+        for test in tests {
+            guard !test.hasSuffix(":skipped") else { return nil }
+            if test.hasPrefix("xctest:") {
+                let raw = String(test.dropFirst("xctest:".count))
+                if raw.hasPrefix("-["), raw.hasSuffix("]") {
+                    let inner = String(raw.dropFirst(2).dropLast())
+                    let parts = inner.split(separator: " ", maxSplits: 1)
+                    guard parts.count == 2 else { return nil }
+                    let targetAndClass = NSRegularExpression.escapedPattern(for: String(parts[0]))
+                    let method = NSRegularExpression.escapedPattern(for: String(parts[1]))
+                    patterns.append("\(targetAndClass)/\(method)")
+                } else if let dot = raw.lastIndex(of: ".") {
+                    let prefix = NSRegularExpression.escapedPattern(for: String(raw[..<dot]))
+                    let method = NSRegularExpression.escapedPattern(for: String(raw[raw.index(after: dot)...]))
+                    guard !prefix.isEmpty, !method.isEmpty else { return nil }
+                    patterns.append("(?:.*\\.)?\(prefix)[./]\(method)")
+                } else {
+                    return nil
+                }
+            } else if test.hasPrefix("swift-testing:") {
+                let raw = String(test.dropFirst("swift-testing:".count))
+                guard !raw.isEmpty else { return nil }
+                patterns.append(NSRegularExpression.escapedPattern(for: raw))
+            } else {
+                return nil
+            }
+        }
+        if patterns.count == 1 {
+            return "^\(patterns[0])$"
+        }
+        return "^(?:\(patterns.joined(separator: "|")))$"
     }
 }
 
@@ -589,7 +704,7 @@ enum XcodeFilterGuidance {
                 if let id = dict["identifier"] as? String, id.contains("/"), seen.insert(id).inserted {
                     found.append(id)
                 }
-                for key in ["values", "tests", "children", "testPlanConfigurations"] {
+                for key in ["values", "enabledTests", "tests", "children", "testPlanConfigurations"] {
                     if let child = dict[key] { walk(child) }
                 }
             } else if let array = node as? [Any] {

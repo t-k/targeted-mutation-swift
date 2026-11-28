@@ -214,7 +214,8 @@ final class Journal: @unchecked Sendable {
                       configuration.swiftBuildSystem ?? ""]
         if includeTestFilter {
             hashes += [configuration.filter ?? "", String(configuration.sourceOnly), String(configuration.audit),
-                       String(configuration.deterministic), String(configuration.assumeStandardIntegerOperators),
+                       String(configuration.deterministic), String(configuration.perTestReachability),
+                       String(configuration.assumeStandardIntegerOperators),
                        configuration.timeout.map { "explicit:\($0)" } ?? "adaptive", String(configuration.buildTimeout)]
         }
         if configuration.xcode == nil {

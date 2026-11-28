@@ -10,6 +10,7 @@ public struct Configuration: Sendable {
     public var full = false
     public var sourceOnly = false
     public var deterministic = false
+    public var perTestReachability = false
     public var assumeStandardIntegerOperators = false
     public var audit = false
     public var includes: [String] = []
@@ -269,8 +270,10 @@ public enum Campaign {
                 catch { telemetry.phase("Could not publish baseline build artifacts: \(error)") }
             }
             normalInventory = suite.inventory
+            var compiledXcodeSources: Set<String> = []
             if config.xcode != nil {
                 let compiled = backend.compiledXcodeFiles(control)
+                compiledXcodeSources = compiled
                 pending = pending.filter { candidate in
                     if compiled.contains(candidate.file) { return true }
                     let finding = Finding(candidate, .error, "xcode-build-inventory",
@@ -287,11 +290,46 @@ public enum Campaign {
                 var variants = try telemetry.measure("shared-prepare") {
                     try Instrumentation.apply(candidates: pending, sources: selection.sources, to: shared)
                 }
+                var xcuiOriginals: [String: String] = [:]
+                if config.xcode != nil, !variants.isEmpty {
+                    let excluded = Set(variants.values.map { $0.candidate.file })
+                    let uiCandidates = compiledXcodeSources.subtracting(excluded)
+                    xcuiOriginals = try XCUIBridge.apply(in: shared, compiledFiles: uiCandidates)
+                }
+                let traceServer: TraceServer? = (config.xcode != nil && !variants.isEmpty) ? try TraceServer() : nil
+                defer {
+                    traceServer?.stop()
+                    for (path, original) in xcuiOriginals {
+                        try? original.write(to: shared.source(path), atomically: true, encoding: .utf8)
+                    }
+                }
+                func traceEnvironment(for directory: URL, extra: [String: String] = [:]) -> [String: String] {
+                    var env = traceServer?.beginRun(traceDirectory: directory) ?? ["TMT_SWIFT_RUN_TRACE": directory.path]
+                    for (k, v) in extra { env[k] = v }
+                    return env
+                }
+                @discardableResult
+                func finishTraceRun() -> Bool {
+                    traceServer?.endRun() ?? false
+                }
                 if !variants.isEmpty {
                     telemetry.phase("Building shared test bundle")
                     var build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Building shared test bundle", telemetry: telemetry) }
                     stats.builds += 1
                     var instrumentedFiles = Set(variants.values.map { $0.candidate.file })
+                    if !build.success, !build.timedOut, !Interruptions.requested, !xcuiOriginals.isEmpty {
+                        let failingUI = BuildClassifier.failedFiles(in: build.output, projectRoot: shared.project, candidates: Set(xcuiOriginals.keys))
+                        if !failingUI.isEmpty {
+                            for path in failingUI {
+                                if let original = xcuiOriginals.removeValue(forKey: path) {
+                                    try original.write(to: shared.source(path), atomically: true, encoding: .utf8)
+                                }
+                            }
+                            telemetry.phase("Retrying shared test bundle without XCUI bridge on \(failingUI.count) file(s)")
+                            build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Retrying shared test bundle", telemetry: telemetry) }
+                            stats.builds += 1
+                        }
+                    }
                     if !build.success, !build.timedOut, !Interruptions.requested, instrumentedFiles.count > 1 {
                         let failing = BuildClassifier.failedFiles(in: build.output, projectRoot: shared.project, candidates: instrumentedFiles)
                         if !failing.isEmpty, failing.count < instrumentedFiles.count {
@@ -319,12 +357,70 @@ public enum Campaign {
                     }
                     if build.success, !variants.isEmpty {
                         let trace = try traceDirectory(in: shared)
+                        defer { try? FileManager.default.removeItem(at: trace) }
+                        let activeTests = normalInventory.filter { !$0.hasSuffix(":skipped") }
+                        let xcodeFilterMap: [String: String] = (config.xcode != nil && config.perTestReachability && activeTests.count > 1)
+                            ? backend.xcodeFilterMap(for: shared, inventory: activeTests) : [:]
+                        var reachedBySite: [String: [String]]? = nil
+                        var controlPassed = false
+                        var observations = Observations(path: trace)
+
                         telemetry.phase("Validating shared test bundle")
+                        var controlWriteError = false
                         let run = try telemetry.measure("shared-control-test") {
-                            try backend.test(shared, environment: ["TMT_SWIFT_RUN_TRACE": trace.path])
+                            let env = traceEnvironment(for: trace)
+                            defer { controlWriteError = finishTraceRun() }
+                            return try backend.test(shared, environment: env)
                         }
-                        if run.state == .passed, run.inventory == normalInventory {
-                            let observations = Observations(path: trace)
+                        if !controlWriteError, run.state == .passed, run.inventory == normalInventory {
+                            observations = Observations(path: trace)
+                            controlPassed = true
+                            if activeTests.count == 1 {
+                                var singleMap: [String: [String]] = [:]
+                                for event in observations.events where event.hasPrefix("r-") {
+                                    singleMap[String(event.dropFirst(2))] = activeTests
+                                }
+                                reachedBySite = singleMap
+                            } else if config.perTestReachability, activeTests.count > 1,
+                                      TestFilter.canFilterIndividually(activeTests, xcode: config.xcode != nil, xcodeFilterMap: xcodeFilterMap) {
+                                telemetry.phase("Probing per-test reachability (\(activeTests.count) tests)")
+                                var probeDirs: [URL] = []
+                                var siteMap: [String: [String]] = [:]
+                                var probeOK = true
+                                defer { for dir in probeDirs { try? FileManager.default.removeItem(at: dir) } }
+                                for testID in activeTests {
+                                    if Interruptions.requested { probeOK = false; break }
+                                    let probeDir = try traceDirectory(in: shared)
+                                    probeDirs.append(probeDir)
+                                    let probeRun = try telemetry.measure("shared-reachability-probe") {
+                                        let env = traceEnvironment(for: probeDir)
+                                        defer { finishTraceRun() }
+                                        return try backend.test(shared, environment: env,
+                                                                onlyTests: [testID], xcodeFilterMap: xcodeFilterMap)
+                                    }
+                                    guard probeRun.state == .passed, probeRun.inventory == [testID] else {
+                                        probeOK = false
+                                        break
+                                    }
+                                    let probeObs = Observations(path: probeDir)
+                                    for event in probeObs.events where event.hasPrefix("r-") {
+                                        let site = String(event.dropFirst(2))
+                                        siteMap[site, default: []].append(testID)
+                                    }
+                                }
+                                if probeOK {
+                                    // Keep narrowed reachability only for sites where individual probes observed reachability
+                                    // consistent with the full suite control run.
+                                    var validatedMap: [String: [String]] = [:]
+                                    for (site, tests) in siteMap where observations.reached(site) {
+                                        validatedMap[site] = tests.sorted()
+                                    }
+                                    reachedBySite = validatedMap
+                                }
+                            }
+                        }
+
+                        if controlPassed {
                             let direct: DirectSwiftTests? = config.xcode == nil ? (try? telemetry.measure("direct-validation") {
                                 try DirectSwiftTests.validated(backend: backend, lane: shared, expected: normalInventory)
                             }) : nil
@@ -332,12 +428,44 @@ public enum Campaign {
                             var fallback: [Candidate] = []
                             var semanticCache: [CanonicalComparison: (ownerID: String, finding: Finding)] = [:]
                             var semanticReused = 0
+                            func classifySurvivor(_ item: Candidate, variant: Variant, evidence: Observations,
+                                                  inventory: [String], reachedTests: [String]?) -> Finding {
+                                var status: Verdict = .survivor
+                                var replayGapDetail: String?
+                                let replayDecision = Observation.evaluate(
+                                    candidate: item, siteKey: variant.site, observations: observations,
+                                    assumeStandardIntegerOperators: config.assumeStandardIntegerOperators,
+                                    replayFallback: true
+                                )
+                                if case .inputGap(let gapDetail) = replayDecision {
+                                    status = .inputGap
+                                    replayGapDetail = gapDetail
+                                } else if evidence.diverged(variant.site) ||
+                                          (!observations.results(variant.site).isEmpty && !evidence.results(variant.site).isEmpty &&
+                                           observations.results(variant.site) != evidence.results(variant.site)) {
+                                    status = .assertionGap
+                                }
+                                let detail: String?
+                                if status == .assertionGap {
+                                    detail = assertionDetail(baseline: observations.results(variant.site),
+                                                             mutated: evidence.results(variant.site),
+                                                             diverged: evidence.diverged(variant.site),
+                                                             inventory: inventory,
+                                                             reachedTests: reachedTests)
+                                } else if status == .inputGap {
+                                    detail = replayGapDetail ?? "No baseline test exercised the distinguishing input."
+                                } else {
+                                    detail = nil
+                                }
+                                return Finding(item, status, "replayed", detail, reachedTests: reachedTests)
+                            }
                             for item in pending {
                                 guard !Interruptions.requested, let variant = variants[item.id] else {
                                     fallback.append(item); continue
                                 }
                                 let candidateStarted = ContinuousClock.now
                                 let finding: Finding?
+                                let siteReachedTests = reachedBySite?[variant.site]
                                 let canonical: CanonicalComparison?
                                 if config.deterministic, !config.audit, config.assumeStandardIntegerOperators,
                                    item.schema?.staticIntComparison == true,
@@ -352,69 +480,94 @@ public enum Campaign {
                                 )
                                 if let canonical, let cached = semanticCache[canonical] {
                                     finding = Finding(item, cached.finding.status, cached.finding.evidence, cached.finding.detail,
-                                                      failedTests: cached.finding.failedTests, routeReason: cached.finding.routeReason,
-                                                      reusedFrom: cached.ownerID)
+                                                      failedTests: cached.finding.failedTests, reachedTests: siteReachedTests,
+                                                      routeReason: cached.finding.routeReason, reusedFrom: cached.ownerID)
                                     semanticReused += 1
                                 } else if config.deterministic, case .inputGap(let detail) = decision {
-                                    finding = Finding(item, .inputGap, "observed", detail)
+                                    finding = Finding(item, .inputGap, "observed", detail, reachedTests: siteReachedTests)
                                 } else if config.deterministic, !observations.events.isEmpty, !observations.reached(variant.site) {
                                     let isComparison = item.schema?.resolvedKind == .comparison
                                     finding = Finding(item, .unreached, "observed",
-                                                      isComparison ? "No test reached this comparison." : "No test reached this expression.")
+                                                      isComparison ? "No test reached this comparison." : "No test reached this expression.",
+                                                      reachedTests: [])
                                 } else {
-                                    let active = try traceDirectory(in: shared)
-                                    defer { try? FileManager.default.removeItem(at: active) }
-                                    let environment = ["TMT_SWIFT_RUN_TRACE": active.path,
-                                                       "TMT_SWIFT_RUN_VARIANT": String(variant.selector),
-                                                       "TMT_SWIFT_RUN_SITE": variant.site]
-                                    stats.mutationReplays += 1
-                                    let result: TestResult
-                                    if let direct {
-                                        stats.directReplays += 1
-                                        result = try telemetry.measure("shared-replay") { try direct.test(environment: environment) }
-                                    } else {
-                                        result = try telemetry.measure("shared-replay") { try backend.test(shared, environment: environment) }
-                                    }
-                                    let evidence = Observations(path: active)
-                                    let reached = observations.reached(variant.site)
-                                    let activated = evidence.activated(variant.selector)
-                                    if let verdict = Assessment.shared(result, baseline: normalInventory, activated: activated,
-                                                                       reached: reached || !config.deterministic || observations.events.isEmpty) {
-                                        var status = verdict
-                                        var replayGapDetail: String?
-                                        if status == .survivor {
-                                            let replayDecision = Observation.evaluate(
-                                                candidate: item, siteKey: variant.site, observations: observations,
-                                                assumeStandardIntegerOperators: config.assumeStandardIntegerOperators,
-                                                replayFallback: true
-                                            )
-                                            if case .inputGap(let gapDetail) = replayDecision {
-                                                status = .inputGap
-                                                replayGapDetail = gapDetail
-                                            } else if evidence.diverged(variant.site) ||
-                                                      (!observations.results(variant.site).isEmpty && !evidence.results(variant.site).isEmpty &&
-                                                       observations.results(variant.site) != evidence.results(variant.site)) {
-                                                status = .assertionGap
+                                    var resolved: Finding? = nil
+                                    if !config.audit, let reachedList = siteReachedTests, !reachedList.isEmpty, reachedList.count < activeTests.count {
+                                        let narrowTrace = try traceDirectory(in: shared)
+                                        defer { try? FileManager.default.removeItem(at: narrowTrace) }
+                                        let narrowEnv = traceEnvironment(for: narrowTrace, extra: [
+                                            "TMT_SWIFT_RUN_VARIANT": String(variant.selector),
+                                            "TMT_SWIFT_RUN_SITE": variant.site
+                                        ])
+                                        stats.mutationReplays += 1
+                                        stats.narrowedReplays = (stats.narrowedReplays ?? 0) + 1
+                                        var narrowWriteError = false
+                                        let narrowResult = try telemetry.measure("shared-narrow-replay") {
+                                            defer { narrowWriteError = finishTraceRun() }
+                                            return try backend.test(shared, environment: narrowEnv, onlyTests: reachedList,
+                                                                    xcodeFilterMap: xcodeFilterMap)
+                                        }
+                                        let narrowEvidence = Observations(path: narrowTrace)
+                                        let narrowActivated = narrowEvidence.activated(variant.selector)
+                                        if !narrowWriteError,
+                                           let narrowVerdict = Assessment.shared(narrowResult, baseline: reachedList,
+                                                                                 activated: narrowActivated, reached: true) {
+                                            if narrowVerdict == .killed {
+                                                resolved = Finding(item, .killed, "replayed", nil,
+                                                                   failedTests: narrowResult.failedTests,
+                                                                   reachedTests: reachedList)
+                                            } else if narrowVerdict == .survivor, config.deterministic {
+                                                resolved = classifySurvivor(item, variant: variant, evidence: narrowEvidence,
+                                                                            inventory: narrowResult.inventory,
+                                                                            reachedTests: reachedList)
                                             }
                                         }
-                                        let detail: String?
-                                        if status == .assertionGap {
-                                            detail = assertionDetail(baseline: observations.results(variant.site),
-                                                                     mutated: evidence.results(variant.site),
-                                                                     diverged: evidence.diverged(variant.site),
-                                                                     inventory: result.inventory)
-                                        } else if status == .inputGap {
-                                            detail = replayGapDetail ?? "No baseline test exercised the distinguishing input."
-                                        } else if status.incomplete {
-                                            detail = result.detail
-                                        } else {
-                                            detail = nil
-                                        }
-                                        finding = Finding(item, status, "replayed", detail, failedTests: result.failedTests)
+                                    }
+                                    if let resolved {
+                                        finding = resolved
                                     } else {
-                                        sourceReasons[item.id] = result.state == .passed || result.state == .failed ?
-                                            "activation-unconfirmed" : "shared-replay-unconfirmed"
-                                        finding = nil
+                                        let active = try traceDirectory(in: shared)
+                                        defer { try? FileManager.default.removeItem(at: active) }
+                                        let environment = traceEnvironment(for: active, extra: [
+                                            "TMT_SWIFT_RUN_VARIANT": String(variant.selector),
+                                            "TMT_SWIFT_RUN_SITE": variant.site
+                                        ])
+                                        stats.mutationReplays += 1
+                                        var replayWriteError = false
+                                        let result: TestResult
+                                        if let direct {
+                                            stats.directReplays += 1
+                                            result = try telemetry.measure("shared-replay") {
+                                                defer { replayWriteError = finishTraceRun() }
+                                                return try direct.test(environment: environment)
+                                            }
+                                        } else {
+                                            result = try telemetry.measure("shared-replay") {
+                                                defer { replayWriteError = finishTraceRun() }
+                                                return try backend.test(shared, environment: environment)
+                                            }
+                                        }
+                                        let evidence = Observations(path: active)
+                                        let reached = observations.reached(variant.site)
+                                        let activated = evidence.activated(variant.selector)
+                                        if !replayWriteError,
+                                           let verdict = Assessment.shared(result, baseline: normalInventory, activated: activated,
+                                                                           reached: reached || !config.deterministic || observations.events.isEmpty) {
+                                            if verdict == .survivor {
+                                                finding = classifySurvivor(item, variant: variant, evidence: evidence,
+                                                                           inventory: result.inventory,
+                                                                           reachedTests: siteReachedTests)
+                                            } else {
+                                                let detail: String? = verdict.incomplete ? result.detail : nil
+                                                finding = Finding(item, verdict, "replayed", detail,
+                                                                  failedTests: result.failedTests,
+                                                                  reachedTests: siteReachedTests)
+                                            }
+                                        } else {
+                                            sourceReasons[item.id] = result.state == .passed || result.state == .failed ?
+                                                "activation-unconfirmed" : "shared-replay-unconfirmed"
+                                            finding = nil
+                                        }
                                     }
                                 }
                                 if let finding {
@@ -440,6 +593,10 @@ public enum Campaign {
                             guard let source = selection.sources[path] else { throw TMTError("Missing source: \(path)") }
                             try source.text.write(to: shared.source(path), atomically: true, encoding: .utf8)
                         }
+                        for (path, original) in xcuiOriginals {
+                            try original.write(to: shared.source(path), atomically: true, encoding: .utf8)
+                        }
+                        xcuiOriginals.removeAll()
                     }
                 }
             }
@@ -470,7 +627,8 @@ public enum Campaign {
                                             lane: workers[worker], inventory: inventory, telemetry: telemetry)
                     let finding = config.audit ? reconcile(result, shared: preliminary[item.id]) : result
                     let final = Finding(item, finding.status, finding.evidence, finding.detail,
-                                        failedTests: finding.failedTests, routeReason: reasons[item.id])
+                                        failedTests: finding.failedTests, reachedTests: finding.reachedTests,
+                                        routeReason: reasons[item.id])
                     output.append(final, ran: true)
                     do {
                         try journal?.record(final)
@@ -493,7 +651,7 @@ public enum Campaign {
         for (candidate, owner) in aliases {
             guard let result = byID[owner] else { continue }
             let replay = Finding(candidate, result.status, result.evidence, result.detail, failedTests: result.failedTests,
-                                 routeReason: result.routeReason, reusedFrom: owner)
+                                 reachedTests: result.reachedTests, routeReason: result.routeReason, reusedFrom: owner)
             byID[candidate.id] = replay
             if !Interruptions.requested { try journal?.record(replay) }
             reusedEdits += 1
@@ -511,8 +669,17 @@ public enum Campaign {
                       minScore: config.minScore)
     }
 
-    private static func assertionDetail(baseline: Set<Bool>, mutated: Set<Bool>, diverged: Bool, inventory: [String]) -> String {
-        let scope = inventory.count == 1 ? "In \(inventory[0]), assert the affected output." : "Assert the affected output in the selected suite."
+    private static func assertionDetail(baseline: Set<Bool>, mutated: Set<Bool>, diverged: Bool,
+                                        inventory: [String], reachedTests: [String]? = nil) -> String {
+        let targets = (reachedTests?.isEmpty == false ? reachedTests! : inventory)
+        let scope: String
+        if targets.count == 1 {
+            scope = "In \(targets[0]), assert the affected output."
+        } else if let reachedTests, !reachedTests.isEmpty, reachedTests.count <= 3 {
+            scope = "In \(reachedTests.joined(separator: ", ")), assert the affected output."
+        } else {
+            scope = "Assert the affected output in the selected suite."
+        }
         if baseline.count == 1, mutated.count == 1, let original = baseline.first, let replacement = mutated.first, original != replacement {
             return "The instrumented comparison observed only \(original) on the baseline and only \(replacement) after mutation. " + scope
         }
@@ -525,7 +692,7 @@ public enum Campaign {
     private static func applyBaseline(_ finding: Finding, config: Configuration) -> Finding {
         guard config.baselineIDs.contains(finding.candidate.id), finding.status.gap else { return finding }
         return Finding(finding.candidate, .suppressed, "baseline", finding.status.rawValue,
-                       routeReason: finding.routeReason, reusedFrom: finding.reusedFrom)
+                       reachedTests: finding.reachedTests, routeReason: finding.routeReason, reusedFrom: finding.reusedFrom)
     }
 
     private static func reconcile(_ source: Finding, shared: Finding?) -> Finding {
@@ -533,14 +700,16 @@ public enum Campaign {
         if source.status.incomplete || shared.status.incomplete || source.status == .nonViable ||
             shared.status.distinguishing != source.status.distinguishing {
             return Finding(source.candidate, .auditDisagreement, "audit",
-                           "Shared result \(shared.status.rawValue), source result \(source.status.rawValue)")
+                           "Shared result \(shared.status.rawValue), source result \(source.status.rawValue)",
+                           reachedTests: shared.reachedTests)
         }
         if shared.status == .killed, source.status == .killed, shared.failedTests != source.failedTests {
             return Finding(source.candidate, .auditDisagreement, "audit",
-                           "Shared failed tests \(shared.failedTests.joined(separator: ", ")), source failed tests \(source.failedTests.joined(separator: ", "))")
+                           "Shared failed tests \(shared.failedTests.joined(separator: ", ")), source failed tests \(source.failedTests.joined(separator: ", "))",
+                           reachedTests: shared.reachedTests)
         }
         return Finding(shared.candidate, shared.status, shared.evidence + "+source-audit",
-                       shared.detail, failedTests: shared.failedTests)
+                       shared.detail, failedTests: shared.failedTests, reachedTests: shared.reachedTests)
     }
 
     private static func traceDirectory(in lane: Lane) throws -> URL {

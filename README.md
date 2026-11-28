@@ -35,7 +35,7 @@ Tagged releases publish prebuilt binaries for macOS (`arm64`) and Linux (`x86_64
 
 ```sh
 # Download and install a prebuilt release tarball (example: macOS arm64)
-TAG="v0.2.0"
+TAG="v0.3.0"
 curl -fsSL "https://github.com/t-k/targeted-mutation-swift/releases/download/${TAG}/targeted-mutation-swift-${TAG}-macos-arm64.tar.gz" \
   | tar -xz -C ~/.local/bin targeted-mutation-swift
 targeted-mutation-swift --version
@@ -232,15 +232,21 @@ targeted-mutation-swift analyze . --replay-survivors before.jsonl --progress
 - **Survivor replay:** `--replay-survivors` accepts schema 1 JSON or JSONL reports, searches the full catalogue automatically, and composes with `--lines`, `--rule`, and `--shard`. Empty survivor sets run zero builds; stale candidate IDs fail before building. Pass the original `--include` options if custom targets were included, and pass `--since` with `--undo-changes` again when replaying `pr-revert` candidates.
 - **Inline suppression:** Place `// tmt:ignore <reason>` on the mutated line or as a standalone comment on the line immediately above to mark candidates `suppressed` with the recorded reason.
 
-### Xcode projects and workspaces (macOS)
+### Xcode projects, workspaces, and XCUITest E2E (macOS / iOS Simulator)
 
-Pass a shared scheme and project-relative `.xcodeproj` or `.xcworkspace`. The Xcode backend separates `xcodebuild build-for-testing` (`--build-timeout`) from `xcodebuild test-without-building` (`--timeout`), forwards `TEST_RUNNER_TMT_SWIFT_RUN_*` environment variables so eligible sites can run through the shared test bundle without rebuilding per mutant, and inspects per-run `.xcresult` bundles via `xcresulttool` (candidates in files not compiled by the selected scheme's `.SwiftFileList` report `error`):
+Pass a shared scheme and project-relative `.xcodeproj` or `.xcworkspace`. The Xcode backend separates `xcodebuild build-for-testing` (`--build-timeout`) from `xcodebuild test-without-building` (`--timeout`), forwards `TEST_RUNNER_TMT_SWIFT_RUN_*` environment variables, runs a per-run-token loopback HTTP trace collector so sandboxed iOS Simulator and macOS app targets can emit observations without direct host-filesystem writes, automatically bridges `XCUIApplication.launch()` calls in UI test targets inside the temporary snapshot, and inspects per-run `.xcresult` bundles via `xcresulttool` (candidates in files not compiled by the selected scheme's `.SwiftFileList` report `error`):
 
 ```sh
 targeted-mutation-swift analyze . --full \
   --xcode App.xcworkspace --scheme App \
   --destination 'platform=iOS Simulator,name=iPhone 17' \
   --filter AppTests/PricingTests
+
+# E2E / XCUITest: probe per-test reachability and narrow each mutant replay to reached tests
+targeted-mutation-swift analyze . \
+  --xcode DemoApp.xcodeproj --scheme DemoApp \
+  --destination 'platform=iOS Simulator,name=iPhone 17' \
+  --per-test-reachability --deterministic --assume-standard-integer-operators
 ```
 
 ### Pull requests, baselines, sharding, and CI
@@ -325,6 +331,7 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | `--full` | Enable the full Swift and Apple syntax mutation catalogue |
 | `--source-only` | Evaluate the full catalogue purely via isolated per-mutant source builds |
 | `--deterministic` / `--conventional` | Enable (`--deterministic`) or disable (`--conventional`, default) trace-based pruning of unreached/certified variants |
+| `--per-test-reachability` | Probe per-test reachability after the shared control run, record `reachedTests` on findings, and narrow shared replays to the tests that reached each site (assumes individual tests can run independently; in `--conventional` mode, surviving narrowed replays re-verify against the full suite) |
 | `--assume-standard-integer-operators` | Certify fixed-width `Swift.Int` comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`), integer-literal intervals, and scalar `Int` return values from runtime observations (and reuse semantically equivalent static `Int` comparison verdicts under `--deterministic`) |
 | `--audit` | Re-run shared-bundle verdicts as isolated source builds and check distinguishing and failing-test agreement (`audit-disagreement` on mismatch; incompatible with `--source-only`) |
 
@@ -379,13 +386,13 @@ See [docs/design/execution.md](docs/design/execution.md) for the execution archi
 - **Formal models (`formal/`):**
   - [formal/Boundary.lean](formal/Boundary.lean): Lean 4 proofs of the exact distinguishing integer buckets (`equal`, `left`, `right`) for `<`, `<=`, `>`, `>=` boundary swaps and `±1` threshold shifts.
   - [formal/Coalescing.lean](formal/Coalescing.lean): Lean 4 proof of right-associated `??` chain link removal semantics for pure `Option` values.
-  - [formal/Campaign.tla](formal/Campaign.tla), [formal/Progress.tla](formal/Progress.tla), [formal/Performance.tla](formal/Performance.tla), and [formal/ProcessCleanup.tla](formal/ProcessCleanup.tla): TLA+ specifications model-checked with TLC covering exclusive worker ownership, checkout restoration before durable checkpointing, monotone progress reporting, pristine build-cache publication, and PID-reuse-safe detached process cleanup.
+  - [formal/Campaign.tla](formal/Campaign.tla), [formal/Progress.tla](formal/Progress.tla), [formal/Performance.tla](formal/Performance.tla), [formal/ProcessCleanup.tla](formal/ProcessCleanup.tla), and [formal/E2EReachability.tla](formal/E2EReachability.tla): TLA+ specifications model-checked with TLC covering exclusive worker ownership, checkout restoration before durable checkpointing, monotone progress reporting, pristine build-cache publication, PID-reuse-safe detached process cleanup, and per-test reachability narrowing soundness.
 
 ### Operational caveats
 
 - **Checkout restoration & external state:** Each test invocation backs up the lane's checkout immediately beforehand and restores it afterward (in source builds, the mutated source file is then restored to its original snapshot), and macOS timeouts/interrupts also stop detached child processes tracked via `libproc`. Keep state outside the checkout (databases, network services, fixed ports, Simulator state) repeatable across runs, and ensure build plugins and tests tolerate directory relocation.
 - **Timing metrics:** `stats.timing` sums task durations within each phase; parallel worker phases can exceed wall-clock `elapsedSeconds`. Always compare end-to-end `elapsedSeconds` across runs.
-- **Xcode qualification:** Xcode projects separate `build-for-testing` (`baseline-build` / `shared-build` / `source-build`) from `test-without-building` (`baseline-xcode` / `shared-replay` / `source-xcode`), enabling shared-bundle replay via `TEST_RUNNER_TMT_SWIFT_RUN_*` and automatic fallback to isolated source builds for unsupported sites. The bundled Xcode fixture covers a macOS host XCTest scheme; qualify Simulator lifecycle, UI tests, and physical-device schemes on representative application targets.
+- **Xcode qualification:** Xcode projects separate `build-for-testing` (`baseline-build` / `shared-build` / `source-build`) from `test-without-building` (`baseline-xcode` / `shared-replay` / `source-xcode`), enabling shared-bundle replay via `TEST_RUNNER_TMT_SWIFT_RUN_*`, per-run loopback HTTP trace collection, automatic `XCUIApplication.launch()` environment forwarding, and automatic fallback to isolated source builds for unsupported sites. Bundled fixtures cover both a macOS host XCTest scheme (`--xcode-only`) and an iOS Simulator XCUITest app scheme (`--xcode-ui`); qualify physical-device schemes on representative application targets.
 
 ---
 
@@ -401,6 +408,9 @@ python3 benchmarks/smoke.py "$(swift build --show-bin-path)/targeted-mutation-sw
 # End-to-end Xcode smoke verification (macOS with Xcode and xcodegen installed)
 python3 benchmarks/smoke.py "$(swift build --show-bin-path)/targeted-mutation-swift" --xcode-only
 
+# End-to-end iOS Simulator XCUITest smoke verification (macOS with Xcode, xcodegen, and an available iOS Simulator)
+python3 benchmarks/smoke.py "$(swift build --show-bin-path)/targeted-mutation-swift" --xcode-ui
+
 # Formal verification (Lean 4 & TLA+ TLC)
 lean formal/Boundary.lean
 lean formal/Coalescing.lean
@@ -408,6 +418,7 @@ tla2tools -config formal/Campaign.cfg formal/Campaign.tla
 tla2tools -config formal/Progress.cfg formal/Progress.tla
 tla2tools -config formal/Performance.cfg formal/Performance.tla
 tla2tools -config formal/ProcessCleanup.cfg formal/ProcessCleanup.tla
+tla2tools -config formal/E2EReachability.cfg formal/E2EReachability.tla
 ```
 
 - **Host SwiftSyntax fast build:** Setting `TMT_SWIFT_HOST_LIB` to a toolchain library directory providing compatible `SwiftSyntax` / `SwiftParser` / `SwiftOperators` modules builds without fetching `swift-syntax` from GitHub (see [Package.swift](Package.swift)).
