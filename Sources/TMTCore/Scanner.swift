@@ -269,14 +269,14 @@ public enum Scanner {
 
     static func suppressionMatch(atLine line: Int, column: Int = 0,
                                  rule: String, after: String = "",
-                                 directives: [Int: [IgnoreDirective]]) -> (id: Int, reason: String)? {
+                                 directives: [Int: [IgnoreDirective]]) -> (id: Int, line: Int, reason: String)? {
         if let sameLine = directives[line]?.first(where: { $0.matches(rule: rule, column: column, after: after) }) {
-            return (sameLine.id, sameLine.reason)
+            return (sameLine.id, sameLine.line, sameLine.reason)
         }
         var prev = line - 1
         while prev >= 1, let list = directives[prev], !list.isEmpty, list.allSatisfy(\.standalone) {
             if let matched = list.first(where: { $0.matches(rule: rule, column: column, after: after) }) {
-                return (matched.id, matched.reason)
+                return (matched.id, matched.line, matched.reason)
             }
             prev -= 1
         }
@@ -375,7 +375,7 @@ private final class Catalogue: SyntaxVisitor {
             line: start.line, column: start.byte, utf16Column: start.utf16,
             endLine: end.line, endUTF16Column: end.utf16, rule: rule, before: before, after: after,
             suggestion: suggestion, suppression: suppression, start: edit.lowerBound, end: edit.upperBound,
-            schema: schema, isMessageString: isMessageString))
+            schema: schema, isMessageString: isMessageString, suppressionLine: matched?.line))
     }
 
     private func queue(_ edits: [ParityEdit], in context: some SyntaxProtocol, returnSchema: SchemaSite? = nil) {

@@ -18,6 +18,7 @@ public struct Configuration: Sendable {
     public var perTestReachability = false
     public var assumeStandardIntegerOperators = false
     public var audit = false
+    public var auditIgnores = false
     public var includes: [String] = []
     public var excludes: [String] = []
     public var rules: [String] = []
@@ -38,6 +39,7 @@ public struct Configuration: Sendable {
     public var buildTimeout: Double = 600
     public var killGrace: Double = 0
     public var afterAbnormalExit: String? = nil
+    public var afterFailedTrial: String? = nil
     public var buildCache: URL?
     public var buildLog: URL? = nil
     public var baselineIDs: Set<String> = []
@@ -48,6 +50,7 @@ public struct Configuration: Sendable {
     public var reportOnly = false
     public var minScore: Double? = nil
     public var excludedOutputPaths: [URL] = []
+    public var initialWarnings: [String] = []
     var xcrun: String = "/usr/bin/xcrun"
     var buildProgressInterval: Double = 15.0
 
@@ -297,9 +300,10 @@ public enum Campaign {
             telemetry.phase("Skipping \(selection.staleReplayIDs.count) stale replay candidate(s)")
         }
         stats.emptyScopeReason = selection.emptyScopeReason
-        if !selection.warnings.isEmpty {
-            stats.warnings = selection.warnings
-            for warning in selection.warnings {
+        let initialWarnings = config.initialWarnings + selection.warnings
+        if !initialWarnings.isEmpty {
+            stats.warnings = initialWarnings
+            for warning in initialWarnings {
                 telemetry.phase("Warning: \(warning)")
             }
         }
@@ -310,25 +314,36 @@ public enum Campaign {
             let key = try Journal.identity(workspace: workspace, configuration: config, candidates: selection.candidates)
             let restored = try Journal.loadReadOnly(url: path, key: key)
             var unevaluated = 0
-            let findings: [Finding] = selection.candidates.map { item in
-                let raw: Finding
-                if let reason = item.suppression {
-                    raw = Finding(item, .suppressed, "directive", reason)
+            var rawByID: [String: Finding] = [:]
+            for item in selection.candidates {
+                if let reason = item.suppression, !config.auditIgnores {
+                    rawByID[item.id] = Finding(item, .suppressed, "directive", reason)
                 } else if let saved = restored[item.id] {
                     stats.resumed += 1
-                    raw = saved
+                    rawByID[item.id] = saved
                 } else {
                     unevaluated += 1
-                    raw = Finding(item, .error, "checkpoint-report", "Candidate was not evaluated in checkpoint")
+                    rawByID[item.id] = Finding(item, .error, "checkpoint-report", "Candidate was not evaluated in checkpoint")
                 }
-                let final = applyBaseline(raw, config: config)
-                telemetry.complete(final)
-                return final
             }
+            let finalized = Self.finalizeFindings(
+                candidates: selection.candidates,
+                byID: rawByID,
+                config: config,
+                interrupted: false,
+                telemetry: telemetry
+            )
             if unevaluated > 0 { stats.unevaluated = unevaluated }
+            for warning in finalized.auditWarnings {
+                if stats.warnings == nil { stats.warnings = [] }
+                if stats.warnings?.contains(warning) == false {
+                    stats.warnings?.append(warning)
+                }
+                telemetry.phase("Warning: \(warning)")
+            }
             stats.timing = telemetry.snapshot()
             let elapsed = started.duration(to: .now).components
-            return Report(findings: findings, stats: stats,
+            return Report(findings: finalized.findings, stats: stats,
                           elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
                           minScore: config.minScore)
         }
@@ -345,7 +360,7 @@ public enum Campaign {
         let buildLogWriter = try config.buildLog.map { try BuildLogWriter(url: $0) }
         var pending: [Candidate] = []
         for item in selection.candidates {
-            if let reason = item.suppression {
+            if let reason = item.suppression, !config.auditIgnores {
                 byID[item.id] = Finding(item, .suppressed, "directive", reason)
             } else if let restored = journal?.restored[item.id] {
                 byID[item.id] = restored
@@ -380,6 +395,7 @@ public enum Campaign {
         let initialTimeout = config.timeout ?? 120
         let escalations = EscalationCounter()
         let abnormalExitHook = config.afterAbnormalExit.map { AbnormalExitHookRunner(command: $0, timeout: min(60.0, max(10.0, initialTimeout))) }
+        let failedTrialHook = config.afterFailedTrial.map { FailedTrialHookRunner(command: $0, timeout: min(60.0, max(10.0, initialTimeout))) }
         func appendWarning(_ message: String) {
             if stats.warnings == nil { stats.warnings = [] }
             if stats.warnings?.contains(message) == false {
@@ -398,6 +414,14 @@ public enum Campaign {
                     appendWarning(w)
                 }
             }
+            if let failedTrialHook {
+                if failedTrialHook.runs > 0 {
+                    stats.afterFailedTrialRuns = failedTrialHook.runs
+                }
+                for w in failedTrialHook.warnings {
+                    appendWarning(w)
+                }
+            }
         }
         func makeBaselineFailure(_ message: String) -> TMTError {
             syncProcessStats()
@@ -413,7 +437,7 @@ public enum Campaign {
                               testTimeout: initialTimeout, killGrace: config.killGrace,
                               buildJobs: max(1, min(config.jobs, 8)), swiftBuildSystem: config.swiftBuildSystem,
                               xcrun: config.xcrun, buildLog: buildLogWriter, heartbeatInterval: config.buildProgressInterval,
-                              escalations: escalations, abnormalExitHook: abnormalExitHook)
+                              escalations: escalations, abnormalExitHook: abnormalExitHook, failedTrialHook: failedTrialHook)
         var normalInventory: [String] = []
         var reusableLane: Lane?
         var cache: BaselineBuildCache?
@@ -533,7 +557,7 @@ public enum Campaign {
                                   buildTimeout: backend.buildTimeout, testTimeout: adaptive, killGrace: backend.killGrace,
                                   buildJobs: backend.buildJobs, swiftBuildSystem: backend.swiftBuildSystem,
                                   xcrun: backend.xcrun, buildLog: backend.buildLog, heartbeatInterval: backend.heartbeatInterval,
-                                  escalations: escalations, abnormalExitHook: abnormalExitHook)
+                                  escalations: escalations, abnormalExitHook: abnormalExitHook, failedTrialHook: failedTrialHook)
             }
             if staged {
                 do { try cache?.publish() }
@@ -637,11 +661,14 @@ public enum Campaign {
 
                         telemetry.phase("Validating shared test bundle")
                         var controlWriteError = false
+                        let controlStart = ContinuousClock.now
                         let run = try telemetry.measure("shared-control-test") {
                             let env = traceEnvironment(for: trace)
                             defer { controlWriteError = finishTraceRun() }
                             return try backend.test(shared, environment: env)
                         }
+                        let controlDuration = controlStart.duration(to: .now).components
+                        let controlElapsed = Double(controlDuration.seconds) + Double(controlDuration.attoseconds) / 1e18
                         if !controlWriteError, run.state == .passed, run.inventory == normalInventory {
                             observations = Observations(path: trace)
                             controlPassed = true
@@ -664,6 +691,7 @@ public enum Campaign {
                                     probeDirs.append(probeDir)
                                     let probeRun: TestResult
                                     var probeWriteError = false
+                                    let probeStart = ContinuousClock.now
                                     do {
                                         probeRun = try telemetry.measure("shared-reachability-probe") {
                                             let env = traceEnvironment(for: probeDir)
@@ -675,12 +703,15 @@ public enum Campaign {
                                         if Interruptions.requested { probeOK = false; break }
                                         throw error
                                     }
+                                    let probeDuration = probeStart.duration(to: .now).components
+                                    let probeElapsed = Double(probeDuration.seconds) + Double(probeDuration.attoseconds) / 1e18
                                     guard !probeWriteError, probeRun.state == .passed, probeRun.inventory == [testID] else {
                                         probeOK = false
                                         if !Interruptions.requested {
                                             let reason = Self.describeControlMismatch(
                                                 prefix: "Per-test reachability probe for \(testID)",
-                                                run: probeRun, expectedInventory: [testID], writeError: probeWriteError
+                                                run: probeRun, expectedInventory: [testID], writeError: probeWriteError,
+                                                elapsedSeconds: probeElapsed, timeoutSeconds: backend.testTimeout
                                             )
                                             appendWarning("\(reason); disabling narrowed replays.")
                                         }
@@ -705,7 +736,8 @@ public enum Campaign {
                         } else if !Interruptions.requested {
                             let reason = Self.describeControlMismatch(
                                 prefix: "Shared control run",
-                                run: run, expectedInventory: normalInventory, writeError: controlWriteError
+                                run: run, expectedInventory: normalInventory, writeError: controlWriteError,
+                                elapsedSeconds: controlElapsed, timeoutSeconds: backend.testTimeout
                             )
                             appendWarning("\(reason); falling back to isolated source edits.")
                         }
@@ -928,7 +960,7 @@ public enum Campaign {
                                         killGrace: backend.killGrace,
                                         buildJobs: max(1, config.jobs / workerCount), swiftBuildSystem: backend.swiftBuildSystem,
                                         xcrun: backend.xcrun, buildLog: backend.buildLog, heartbeatInterval: backend.heartbeatInterval,
-                                        escalations: escalations, abnormalExitHook: abnormalExitHook)
+                                        escalations: escalations, abnormalExitHook: abnormalExitHook, failedTrialHook: failedTrialHook)
             DispatchQueue.concurrentPerform(iterations: workers.count) { worker in
                 while let item = output.next() {
                     if Interruptions.requested {
@@ -980,12 +1012,48 @@ public enum Campaign {
             reusedEdits += 1
         }
         if reusedEdits > 0 { stats.reusedEdits = (stats.reusedEdits ?? 0) + reusedEdits }
+        let finalized = Self.finalizeFindings(
+            candidates: selection.candidates,
+            byID: byID,
+            config: config,
+            interrupted: Interruptions.requested,
+            telemetry: telemetry
+        )
+        for warning in finalized.auditWarnings {
+            appendWarning(warning)
+        }
+        if Interruptions.requested { stats.interrupted = true }
+        if finalized.unevaluatedCount > 0 { stats.unevaluated = finalized.unevaluatedCount }
+        syncProcessStats()
+        stats.timing = telemetry.snapshot()
+        let elapsed = started.duration(to: .now).components
+        return Report(findings: finalized.findings, stats: stats,
+                      elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
+                      minScore: config.minScore)
+    }
+
+    private struct FinalizedFindings {
+        let findings: [Finding]
+        let unevaluatedCount: Int
+        let auditWarnings: [String]
+    }
+
+    private static func finalizeFindings(candidates: [Candidate],
+                                         byID: [String: Finding],
+                                         config: Configuration,
+                                         interrupted: Bool,
+                                         telemetry: Telemetry) -> FinalizedFindings {
         var unevaluatedCount = 0
-        let findings = selection.candidates.map { item in
+        struct DirectiveSite: Hashable {
+            let file: String
+            let line: Int
+        }
+        var auditedKillableByDirective: [DirectiveSite: [(candidate: Candidate, status: Verdict)]] = [:]
+        let findings = candidates.map { item in
             let raw: Finding
             if let existing = byID[item.id] {
                 raw = existing
-            } else if Interruptions.requested {
+            } else if interrupted {
                 raw = Finding(item, .error, "interrupted", "Interrupted before evaluation")
             } else {
                 raw = Finding(item, .error, "campaign", "Candidate was not evaluated")
@@ -993,23 +1061,62 @@ public enum Campaign {
             if raw.status == .error && (raw.evidence == "interrupted" || raw.evidence == "campaign" || raw.evidence == "checkpoint-report") {
                 unevaluatedCount += 1
             }
+            if config.auditIgnores, let reason = item.suppression {
+                if raw.status.incomplete {
+                    let finding = applyBaseline(raw, config: config)
+                    telemetry.complete(finding)
+                    return finding
+                }
+                if raw.status.distinguishing {
+                    let site = DirectiveSite(file: item.file, line: item.suppressionLine ?? item.line)
+                    auditedKillableByDirective[site, default: []].append((item, raw.status))
+                }
+                let suppressed = Finding(item, .suppressed, "directive", reason,
+                                         failedTests: raw.failedTests, reachedTests: raw.reachedTests,
+                                         routeReason: raw.routeReason, reusedFrom: raw.reusedFrom)
+                telemetry.complete(suppressed)
+                return suppressed
+            }
             let finding = applyBaseline(raw, config: config)
             telemetry.complete(finding)
             return finding
         }
-        if Interruptions.requested { stats.interrupted = true }
-        if unevaluatedCount > 0 { stats.unevaluated = unevaluatedCount }
-        syncProcessStats()
-        stats.timing = telemetry.snapshot()
-        let elapsed = started.duration(to: .now).components
-        return Report(findings: findings, stats: stats,
-                      elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
-                      minScore: config.minScore)
+        var auditWarnings: [String] = []
+        if config.auditIgnores, !auditedKillableByDirective.isEmpty {
+            let sortedSites = auditedKillableByDirective.keys.sorted { ($0.file, $0.line) < ($1.file, $1.line) }
+            for site in sortedSites {
+                guard let matched = auditedKillableByDirective[site], !matched.isEmpty else { continue }
+                let allKilled = matched.allSatisfy { $0.status == .killed }
+                let allNonViable = matched.allSatisfy { $0.status == .nonViable }
+                let label = allKilled ? "killed" : (allNonViable ? "non-viable" : "distinguished")
+                let sample = matched.prefix(3).map { "\($0.candidate.rule) \($0.candidate.before) -> \($0.candidate.after)" }.joined(separator: ", ")
+                let more = matched.count > 3 ? ", +\(matched.count - 3) more" : ""
+                auditWarnings.append("tmt:ignore at \(site.file):\(site.line) also matched \(matched.count) \(label) mutation(s) (\(sample)\(more)); consider narrowing with [rule@col:after].")
+            }
+        }
+        return FinalizedFindings(findings: findings, unevaluatedCount: unevaluatedCount, auditWarnings: auditWarnings)
     }
 
-    static func describeControlMismatch(prefix: String, run: TestResult, expectedInventory: [String], writeError: Bool) -> String {
+    static func describeControlMismatch(prefix: String, run: TestResult, expectedInventory: [String], writeError: Bool,
+                                        elapsedSeconds: Double? = nil, timeoutSeconds: Double? = nil) -> String {
         if writeError {
             return "\(prefix) encountered a trace write error"
+        }
+        if run.state == .timedOut {
+            var timingParts: [String] = []
+            if let elapsedSeconds {
+                timingParts.append("after \(formatSeconds(elapsedSeconds))")
+            }
+            if let timeoutSeconds {
+                timingParts.append("limit \(formatSeconds(timeoutSeconds))")
+            }
+            let timing = timingParts.isEmpty ? "" : " " + timingParts.joined(separator: ", ")
+            var extra = ""
+            if !run.detail.isEmpty {
+                let firstLine = run.detail.split(whereSeparator: \.isNewline).first.map(String.init) ?? run.detail
+                extra = ": \(Reporting.safe(String(firstLine.prefix(160))))"
+            }
+            return "\(prefix) timed out\(timing) (pass --timeout <SECONDS> to increase)\(extra)"
         }
         if run.state != .passed {
             var details: [String] = ["state=\(run.state)"]

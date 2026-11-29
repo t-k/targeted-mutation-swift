@@ -114,13 +114,14 @@ struct Scope {
                 let new = map.text(newRange)
                 let start = map.location(newRange.lowerBound)
                 let end = map.location(newRange.upperBound)
-                let suppression = Scanner.suppression(atLine: start.line, column: start.byte,
-                                                      rule: "pr-revert", after: old, directives: directives)
+                let matched = Scanner.suppressionMatch(atLine: start.line, column: start.byte,
+                                                       rule: "pr-revert", after: old, directives: directives)
                 reverts.append(Candidate(id: fingerprint([source.path, "pr-revert", String(newLine), new, old]),
                     file: source.path, line: start.line, column: start.byte, utf16Column: start.utf16,
                     endLine: end.line, endUTF16Column: end.utf16, rule: "pr-revert", before: new, after: old,
                     suggestion: "Add a regression test that fails with this hunk restored to its reference-commit state.",
-                    suppression: suppression, start: newRange.lowerBound, end: newRange.upperBound, schema: nil))
+                    suppression: matched?.reason, start: newRange.lowerBound, end: newRange.upperBound, schema: nil,
+                    suppressionLine: matched?.line))
             }
         }
         return Scope(lines: lines, reverts: reverts)
@@ -304,6 +305,8 @@ final class Journal: @unchecked Sendable {
                             configuration.swiftBuildSystem ?? ""]
         if includeTestFilter {
             optionHashes += [configuration.filter ?? "", String(configuration.sourceOnly), String(configuration.audit),
+                             String(configuration.auditIgnores),
+                             configuration.afterAbnormalExit ?? "", configuration.afterFailedTrial ?? "",
                              String(configuration.deterministic), String(configuration.perTestReachability),
                              String(configuration.assumeStandardIntegerOperators),
                              configuration.timeout.map { "explicit:\($0)" } ?? "adaptive", String(configuration.buildTimeout)]

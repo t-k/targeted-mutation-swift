@@ -1,7 +1,7 @@
 import Foundation
 
 public enum TMTVersion {
-    public static let current = "0.7.0"
+    public static let current = "0.8.0"
 }
 
 public struct TMTError: Error, CustomStringConvertible, Sendable {
@@ -78,6 +78,7 @@ public struct Candidate: Codable, Hashable, Sendable {
     let end: Int
     let schema: SchemaSite?
     var isMessageString: Bool = false
+    var suppressionLine: Int? = nil
 
     private enum CodingKeys: String, CodingKey {
         case id, file, line, column, utf16Column, endLine, endUTF16Column, rule, before, after, suggestion, suppression, start, end, schema
@@ -113,11 +114,11 @@ public struct Candidate: Codable, Hashable, Sendable {
         try replacing(in: source, range: start..<end, expected: before, with: after)
     }
 
-    func changingSuppression(_ reason: String?) -> Candidate {
-        Candidate(id: id, file: file, line: line, column: column, utf16Column: utf16Column,
+    func changingSuppression(_ reason: String?, line: Int? = nil) -> Candidate {
+        Candidate(id: id, file: file, line: self.line, column: column, utf16Column: utf16Column,
                   endLine: endLine, endUTF16Column: endUTF16Column, rule: rule, before: before,
                   after: after, suggestion: suggestion, suppression: reason, start: start, end: end,
-                  schema: schema, isMessageString: isMessageString)
+                  schema: schema, isMessageString: isMessageString, suppressionLine: line)
     }
 }
 
@@ -242,6 +243,7 @@ public struct RunStats: Codable, Sendable {
     public internal(set) var killGraceExited = 0
     public internal(set) var killGraceEscalations = 0
     public internal(set) var afterAbnormalExitRuns: Int?
+    public internal(set) var afterFailedTrialRuns: Int?
     public internal(set) var baselineFailure: String?
 
     public init() {}
@@ -267,6 +269,7 @@ public struct RunStats: Codable, Sendable {
         killGraceExited = try c.decodeIfPresent(Int.self, forKey: .killGraceExited) ?? 0
         killGraceEscalations = try c.decodeIfPresent(Int.self, forKey: .killGraceEscalations) ?? 0
         afterAbnormalExitRuns = try c.decodeIfPresent(Int.self, forKey: .afterAbnormalExitRuns)
+        afterFailedTrialRuns = try c.decodeIfPresent(Int.self, forKey: .afterFailedTrialRuns)
         baselineFailure = try c.decodeIfPresent(String.self, forKey: .baselineFailure)
     }
 }

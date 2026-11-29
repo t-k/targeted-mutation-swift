@@ -12,6 +12,7 @@ public struct ProjectConfig: Sendable, Equatable {
     public var perTestReachability: Bool?
     public var assumeStandardIntegerOperators: Bool?
     public var audit: Bool?
+    public var auditIgnores: Bool?
     public var includes: [String]?
     public var excludes: [String]?
     public var rules: [String]?
@@ -28,6 +29,7 @@ public struct ProjectConfig: Sendable, Equatable {
     public var buildTimeout: Double?
     public var killGrace: Double?
     public var afterAbnormalExit: String?
+    public var afterFailedTrial: String?
     public var buildCache: String?
     public var baseline: String?
     public var checkpointResetOnMismatch: Bool?
@@ -35,10 +37,65 @@ public struct ProjectConfig: Sendable, Equatable {
     public var progress: Bool?
     public var minScore: Double?
     public var failOnEmpty: Bool?
+    public var swiftpmSection: ProjectConfig? {
+        get { _swiftpmSection?.value }
+        set { _swiftpmSection = newValue.map(Box.init) }
+    }
+    public var xcodeSection: ProjectConfig? {
+        get { _xcodeSection?.value }
+        set { _xcodeSection = newValue.map(Box.init) }
+    }
+    private var _swiftpmSection: Box<ProjectConfig>?
+    private var _xcodeSection: Box<ProjectConfig>?
     public var baseDirectory: URL
+
+    private final class Box<T: Sendable & Equatable>: Sendable, Equatable {
+        let value: T
+        init(_ value: T) { self.value = value }
+        static func == (lhs: Box<T>, rhs: Box<T>) -> Bool { lhs.value == rhs.value }
+    }
 
     public init(baseDirectory: URL) {
         self.baseDirectory = baseDirectory
+    }
+
+    public func resolved(forXcode: Bool) -> ProjectConfig {
+        guard let overlay = forXcode ? xcodeSection : swiftpmSection else { return self }
+        var merged = self
+        merged.swiftpmSection = nil
+        merged.xcodeSection = nil
+        if let v = overlay.full { merged.full = v }
+        if let v = overlay.sourceOnly { merged.sourceOnly = v }
+        if let v = overlay.deterministic { merged.deterministic = v }
+        if let v = overlay.perTestReachability { merged.perTestReachability = v }
+        if let v = overlay.assumeStandardIntegerOperators { merged.assumeStandardIntegerOperators = v }
+        if let v = overlay.audit { merged.audit = v }
+        if let v = overlay.auditIgnores { merged.auditIgnores = v }
+        if let v = overlay.includes { merged.includes = v }
+        if let v = overlay.excludes { merged.excludes = v }
+        if let v = overlay.rules { merged.rules = v }
+        if let v = overlay.excludedRules { merged.excludedRules = v }
+        if let v = overlay.filter { merged.filter = v }
+        if let v = overlay.swift { merged.swift = v }
+        if let v = overlay.swiftBuildSystem { merged.swiftBuildSystem = v }
+        if let v = overlay.workspaceRoot { merged.workspaceRoot = v }
+        if let v = overlay.xcode { merged.xcode = v }
+        if let v = overlay.scheme { merged.scheme = v }
+        if let v = overlay.destination { merged.destination = v }
+        if let v = overlay.jobs { merged.jobs = v }
+        if let v = overlay.timeout { merged.timeout = v }
+        if let v = overlay.buildTimeout { merged.buildTimeout = v }
+        if let v = overlay.killGrace { merged.killGrace = v }
+        if let v = overlay.afterAbnormalExit { merged.afterAbnormalExit = v }
+        if let v = overlay.afterFailedTrial { merged.afterFailedTrial = v }
+        if let v = overlay.buildCache { merged.buildCache = v }
+        if let v = overlay.baseline { merged.baseline = v }
+        if let v = overlay.checkpointResetOnMismatch { merged.checkpointResetOnMismatch = v }
+        if let v = overlay.format { merged.format = v }
+        if let v = overlay.progress { merged.progress = v }
+        if let v = overlay.minScore { merged.minScore = v }
+        if let v = overlay.failOnEmpty { merged.failOnEmpty = v }
+        return merged
     }
 
     private static let maxBytes = 1_048_576
@@ -93,15 +150,15 @@ public struct ProjectConfig: Sendable, Equatable {
             throw TMTError("Configuration file must be valid UTF-8: \(url.path)")
         }
         let base = baseDirectory ?? url.deletingLastPathComponent().standardizedFileURL
-        let rawMap: [String: Any]
         if url.pathExtension.lowercased() == "json" {
-            rawMap = try parseJSON(data, path: url.path)
+            let rawMap = try parseJSON(data, path: url.path)
+            return try decode(rawMap, baseDirectory: base)
         } else if url.pathExtension.lowercased() == "toml" {
-            rawMap = try parseTOML(text, path: url.path)
+            let parsed = try parseTOML(text, path: url.path)
+            return try decode(parsed.top, sections: parsed.sections, baseDirectory: base)
         } else {
             throw TMTError("Unsupported configuration extension (expected .toml or .json): \(url.path)")
         }
-        return try decode(rawMap, baseDirectory: base)
     }
 
     private static func validateString(_ value: String, key: String) throws -> String {
@@ -119,7 +176,9 @@ public struct ProjectConfig: Sendable, Equatable {
         return value
     }
 
-    private static func decode(_ raw: [String: Any], baseDirectory: URL) throws -> ProjectConfig {
+    private static func decode(_ raw: [String: Any], sections: [String: [String: Any]] = [:],
+                               baseDirectory: URL, section: String? = nil) throws -> ProjectConfig {
+        let allowSections = (section == nil)
         var config = ProjectConfig(baseDirectory: baseDirectory)
         func bool(_ val: Any, _ key: String) throws -> Bool {
             if let num = val as? NSNumber, type(of: num) == type(of: NSNumber(value: true)) {
@@ -164,6 +223,7 @@ public struct ProjectConfig: Sendable, Equatable {
             case "per_test_reachability": config.perTestReachability = try bool(value, key)
             case "assume_standard_integer_operators": config.assumeStandardIntegerOperators = try bool(value, key)
             case "audit": config.audit = try bool(value, key)
+            case "audit_ignores": config.auditIgnores = try bool(value, key)
             case "include": config.includes = try stringArray(value, key)
             case "exclude": config.excludes = try stringArray(value, key)
             case "rule":
@@ -175,17 +235,44 @@ public struct ProjectConfig: Sendable, Equatable {
                 try Scanner.validateRules(excluded, allowExcludeOnly: true)
                 config.excludedRules = excluded
             case "filter": config.filter = try string(value, key)
-            case "swift": config.swift = try string(value, key)
+            case "swift":
+                guard section != "xcode" else {
+                    throw TMTError("Config key 'swift' is not valid inside [xcode]")
+                }
+                config.swift = try string(value, key)
             case "swift_build_system":
+                guard section != "xcode" else {
+                    throw TMTError("Config key 'swift_build_system' is not valid inside [xcode]")
+                }
                 let s = try string(value, key)
                 guard ["native", "swiftbuild"].contains(s) else {
                     throw TMTError("Config key 'swift_build_system' expects native or swiftbuild")
                 }
                 config.swiftBuildSystem = s
             case "workspace_root": config.workspaceRoot = try string(value, key)
-            case "xcode": config.xcode = try string(value, key)
-            case "scheme": config.scheme = try string(value, key)
-            case "destination": config.destination = try string(value, key)
+            case "xcode":
+                if allowSections, let sectionDict = value as? [String: Any] {
+                    config.xcodeSection = try decode(sectionDict, baseDirectory: baseDirectory, section: "xcode")
+                } else if allowSections {
+                    config.xcode = try string(value, key)
+                } else {
+                    throw TMTError("Config key 'xcode' must be set at the top level or via --xcode, not inside [\(section ?? "")]")
+                }
+            case "swiftpm" where allowSections:
+                guard let sectionDict = value as? [String: Any] else {
+                    throw TMTError("Config section 'swiftpm' expects an object")
+                }
+                config.swiftpmSection = try decode(sectionDict, baseDirectory: baseDirectory, section: "swiftpm")
+            case "scheme":
+                guard section != "swiftpm" else {
+                    throw TMTError("Config key 'scheme' is not valid inside [swiftpm]")
+                }
+                config.scheme = try string(value, key)
+            case "destination":
+                guard section != "swiftpm" else {
+                    throw TMTError("Config key 'destination' is not valid inside [swiftpm]")
+                }
+                config.destination = try string(value, key)
             case "jobs":
                 let n = try intVal(value, key)
                 guard (1...64).contains(n) else { throw TMTError("Config key 'jobs' must be between 1 and 64") }
@@ -203,6 +290,7 @@ public struct ProjectConfig: Sendable, Equatable {
                 guard t.isFinite, t >= 0, t <= 300 else { throw TMTError("Config key 'kill_grace' expects seconds in [0, 300]") }
                 config.killGrace = t
             case "after_abnormal_exit": config.afterAbnormalExit = try string(value, key)
+            case "after_failed_trial": config.afterFailedTrial = try string(value, key)
             case "build_cache": config.buildCache = try string(value, key)
             case "baseline": config.baseline = try string(value, key)
             case "checkpoint_reset_on_mismatch": config.checkpointResetOnMismatch = try bool(value, key)
@@ -220,6 +308,18 @@ public struct ProjectConfig: Sendable, Equatable {
                 throw TMTError("Unknown configuration key: '\(key)' (targeted-mutation-swift \(TMTVersion.current))")
             }
         }
+        if allowSections {
+            for (sectionName, sectionDict) in sections {
+                switch sectionName {
+                case "swiftpm":
+                    config.swiftpmSection = try decode(sectionDict, baseDirectory: baseDirectory, section: "swiftpm")
+                case "xcode":
+                    config.xcodeSection = try decode(sectionDict, baseDirectory: baseDirectory, section: "xcode")
+                default:
+                    throw TMTError("Unknown configuration section: '[\(sectionName)]' (supported: [swiftpm], [xcode])")
+                }
+            }
+        }
         return config
     }
 
@@ -233,8 +333,10 @@ public struct ProjectConfig: Sendable, Equatable {
         return dict
     }
 
-    private static func parseTOML(_ text: String, path: String) throws -> [String: Any] {
+    private static func parseTOML(_ text: String, path: String) throws -> (top: [String: Any], sections: [String: [String: Any]]) {
         var result: [String: Any] = [:]
+        var sections: [String: [String: Any]] = [:]
+        var currentSection: String? = nil
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
         let chars = Array(normalized)
         var i = 0
@@ -310,20 +412,50 @@ public struct ProjectConfig: Sendable, Equatable {
         while true {
             skipWSAndComments(newlines: true)
             if i >= chars.count { break }
+            if chars[i] == "[" {
+                i += 1
+                skipWSAndComments(newlines: false)
+                let nameStart = i
+                while i < chars.count && (chars[i].isLetter || chars[i].isNumber || chars[i] == "_" || chars[i] == "-") { i += 1 }
+                let name = String(chars[nameStart..<i])
+                skipWSAndComments(newlines: false)
+                guard !name.isEmpty, i < chars.count, chars[i] == "]" else {
+                    throw TMTError("Invalid TOML table header in \(path)")
+                }
+                i += 1
+                skipWSAndComments(newlines: false)
+                if i < chars.count && chars[i] != "\n" && chars[i] != "\r" {
+                    throw TMTError("Unexpected trailing tokens after '[\(name)]' in \(path)")
+                }
+                guard sections[name] == nil else {
+                    throw TMTError("Duplicate configuration section '[\(name)]' in \(path)")
+                }
+                sections[name] = [:]
+                currentSection = name
+                continue
+            }
             let keyStart = i
             while i < chars.count && (chars[i].isLetter || chars[i].isNumber || chars[i] == "_" || chars[i] == "-") { i += 1 }
             let key = String(chars[keyStart..<i])
             guard !key.isEmpty else { throw TMTError("Expected key in \(path)") }
-            guard result[key] == nil else { throw TMTError("Duplicate configuration key '\(key)' in \(path)") }
             skipWSAndComments(newlines: false)
             guard i < chars.count && chars[i] == "=" else { throw TMTError("Expected '=' after '\(key)' in \(path)") }
             i += 1
-            result[key] = try parseValue()
+            let value = try parseValue()
+            if let section = currentSection {
+                guard sections[section]?[key] == nil else {
+                    throw TMTError("Duplicate configuration key '\(key)' in '[\(section)]' in \(path)")
+                }
+                sections[section]?[key] = value
+            } else {
+                guard result[key] == nil else { throw TMTError("Duplicate configuration key '\(key)' in \(path)") }
+                result[key] = value
+            }
             skipWSAndComments(newlines: false)
             if i < chars.count && chars[i] != "\n" && chars[i] != "\r" {
                 throw TMTError("Unexpected trailing tokens after '\(key)' in \(path)")
             }
         }
-        return result
+        return (result, sections)
     }
 }

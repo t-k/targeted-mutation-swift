@@ -123,6 +123,78 @@ final class AbnormalExitHookRunner: @unchecked Sendable {
     }
 }
 
+final class FailedTrialHookRunner: @unchecked Sendable {
+    let command: String
+    let timeout: Double
+    private let lock = NSLock()
+    private var totalRuns = 0
+    private var recordedWarnings: [String] = []
+
+    init(command: String, timeout: Double = 30.0) {
+        self.command = command
+        self.timeout = min(60.0, max(5.0, timeout))
+    }
+
+    static func outcome(command result: CommandResult, parsed: TestResult) -> String? {
+        if parsed.state == .passed { return nil }
+        if result.timedOut || parsed.state == .timedOut { return "timeout" }
+        if result.signal != 0 { return "signal-\(result.signal)" }
+        switch parsed.state {
+        case .failed: return "failed"
+        case .crashed: return "crash"
+        case .nonViable: return "non-viable"
+        case .unconfirmed: return "unconfirmed"
+        case .passed, .timedOut: return nil
+        }
+    }
+
+    func runIfFailed(command result: CommandResult, parsed: TestResult, at root: URL) {
+        guard !Interruptions.requested, let outcome = Self.outcome(command: result, parsed: parsed) else { return }
+        run(outcome: outcome, at: root)
+    }
+
+    func run(outcome: String, at root: URL) {
+        guard !Interruptions.requested else { return }
+        lock.lock()
+        totalRuns += 1
+        lock.unlock()
+        do {
+            let hookResult = try ProcessRunner().run(
+                "/bin/sh", ["-c", command], at: root, timeout: timeout,
+                environment: ["TMT_TRIAL_OUTCOME": outcome]
+            )
+            if !hookResult.success {
+                let detail = hookResult.brief.isEmpty ? "exit=\(hookResult.code) signal=\(hookResult.signal) timedOut=\(hookResult.timedOut)" : hookResult.brief
+                recordWarning("after_failed_trial hook failed (\(outcome)): \(Reporting.safe(String(detail.prefix(200))))")
+            }
+        } catch {
+            if !Interruptions.requested {
+                recordWarning("after_failed_trial hook failed (\(outcome)): \(Reporting.safe(String(describing: error)))")
+            }
+        }
+    }
+
+    private func recordWarning(_ message: String) {
+        lock.lock()
+        if !recordedWarnings.contains(message) {
+            recordedWarnings.append(message)
+        }
+        lock.unlock()
+    }
+
+    var runs: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return totalRuns
+    }
+
+    var warnings: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedWarnings
+    }
+}
+
 struct CommandResult: Sendable {
     let code: Int32
     let signal: Int32
@@ -633,12 +705,14 @@ struct Backend: Sendable {
     let runner = ProcessRunner()
     let escalations: EscalationCounter
     let abnormalExitHook: AbnormalExitHookRunner?
+    let failedTrialHook: FailedTrialHookRunner?
 
     init(swift: String, xcode: XcodeConfiguration?, filter: String?, buildTimeout: Double, testTimeout: Double,
          killGrace: Double = 0, buildJobs: Int, swiftBuildSystem: String?, xcrun: String = "/usr/bin/xcrun",
          buildLog: BuildLogWriter? = nil, heartbeatInterval: Double = 15.0,
          escalations: EscalationCounter = EscalationCounter(),
-         abnormalExitHook: AbnormalExitHookRunner? = nil) {
+         abnormalExitHook: AbnormalExitHookRunner? = nil,
+         failedTrialHook: FailedTrialHookRunner? = nil) {
         self.swift = swift
         self.xcode = xcode
         self.filter = filter
@@ -652,6 +726,7 @@ struct Backend: Sendable {
         self.heartbeatInterval = heartbeatInterval
         self.escalations = escalations
         self.abnormalExitHook = abnormalExitHook
+        self.failedTrialHook = failedTrialHook
     }
 
     private func swiftArgs(_ subcommand: String, lane: Lane) -> [String] {
@@ -704,13 +779,23 @@ struct Backend: Sendable {
             } else if let filter {
                 args += ["--filter", filter]
             }
-            let cmd = try runner.run(swift, args, at: lane.project, timeout: testTimeout, killGrace: killGrace, escalations: escalations, environment: environment)
-            var abnormalReason = AbnormalExitHookRunner.reason(command: cmd)
+            var abnormalReason: String? = nil
+            var failedOutcome: String? = "unconfirmed"
+            var launched = false
             defer {
-                if let abnormalReason {
-                    abnormalExitHook?.run(reason: abnormalReason, at: lane.project)
+                if launched {
+                    if let abnormalReason {
+                        abnormalExitHook?.run(reason: abnormalReason, at: lane.project)
+                    }
+                    if let failedOutcome {
+                        failedTrialHook?.run(outcome: failedOutcome, at: lane.project)
+                    }
                 }
             }
+            launched = true
+            let cmd = try runner.run(swift, args, at: lane.project, timeout: testTimeout, killGrace: killGrace, escalations: escalations, environment: environment)
+            abnormalReason = AbnormalExitHookRunner.reason(command: cmd)
+            failedOutcome = abnormalReason ?? "unconfirmed"
             let streamData: Data?
             if let handle = try? FileHandle(forReadingFrom: eventLog) {
                 defer { try? handle.close() }
@@ -727,6 +812,7 @@ struct Backend: Sendable {
             if abnormalReason == nil {
                 abnormalReason = AbnormalExitHookRunner.reason(command: cmd, parsed: parsed)
             }
+            failedOutcome = FailedTrialHookRunner.outcome(command: cmd, parsed: parsed)
             return parsed
         }
     }
@@ -772,8 +858,18 @@ struct Backend: Sendable {
             if key.hasPrefix("TMT_SWIFT_RUN_") { forwarded["TEST_RUNNER_\(key)"] = value }
         }
         let results = try runner.run(xcrun, args, at: lane.project, timeout: testTimeout, killGrace: killGrace, escalations: escalations, environment: forwarded)
+        var hooksDispatched = false
+        defer {
+            if !hooksDispatched {
+                let fallback = TestResult(state: results.timedOut ? .timedOut : .unconfirmed, inventory: [], failedTests: [], detail: results.brief)
+                abnormalExitHook?.runIfAbnormal(command: results, parsed: fallback, at: lane.project)
+                failedTrialHook?.runIfFailed(command: results, parsed: fallback, at: lane.project)
+            }
+        }
         func finalize(_ parsed: TestResult) -> TestResult {
+            hooksDispatched = true
             abnormalExitHook?.runIfAbnormal(command: results, parsed: parsed, at: lane.project)
+            failedTrialHook?.runIfFailed(command: results, parsed: parsed, at: lane.project)
             return parsed
         }
         let diagPrefix = TestResult.processDiagnostic(results, lastStartedTest: TestResult.extractLastStartedTest(from: results.output))

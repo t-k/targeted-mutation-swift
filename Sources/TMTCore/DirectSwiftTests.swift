@@ -12,6 +12,7 @@ struct DirectSwiftTests {
     private let killGrace: Double
     private let escalations: EscalationCounter
     private let abnormalExitHook: AbnormalExitHookRunner?
+    private let failedTrialHook: FailedTrialHookRunner?
 
     static func validated(backend: Backend, lane: Lane, expected: [String]) throws -> DirectSwiftTests? {
         guard backend.filter == nil,
@@ -43,7 +44,8 @@ struct DirectSwiftTests {
         #endif
         let direct = DirectSwiftTests(invocations: commands, lane: lane, timeout: backend.testTimeout,
                                       killGrace: backend.killGrace, escalations: backend.escalations,
-                                      abnormalExitHook: backend.abnormalExitHook)
+                                      abnormalExitHook: backend.abnormalExitHook,
+                                      failedTrialHook: backend.failedTrialHook)
         let control = try direct.test(environment: [:])
         return control.state == .passed && control.inventory == expected ? direct : nil
     }
@@ -59,26 +61,60 @@ struct DirectSwiftTests {
     private func run(in targetLane: Lane, environment: [String: String]) throws -> TestResult {
         let clock = ContinuousClock.now
         var statuses: [TestResult] = []
+        var abnormalReason: String? = nil
+        var lastFailedCommand: CommandResult? = nil
+        var launchedAny = false
+        var hooksDispatched = false
+        defer {
+            if launchedAny, !hooksDispatched {
+                if let abnormalReason {
+                    abnormalExitHook?.run(reason: abnormalReason, at: targetLane.project)
+                }
+                let fallback = TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: "")
+                let cmd = lastFailedCommand ?? CommandResult(code: 1, signal: 0, timedOut: false, output: "")
+                failedTrialHook?.runIfFailed(command: cmd, parsed: fallback, at: targetLane.project)
+            }
+        }
+        func finalize(_ finalResult: TestResult) -> TestResult {
+            hooksDispatched = true
+            if let abnormalReason {
+                abnormalExitHook?.run(reason: abnormalReason, at: targetLane.project)
+            }
+            if finalResult.state != .passed {
+                let cmd = lastFailedCommand ?? CommandResult(code: 1, signal: 0, timedOut: finalResult.state == .timedOut, output: finalResult.detail)
+                failedTrialHook?.runIfFailed(command: cmd, parsed: finalResult, at: targetLane.project)
+            }
+            return finalResult
+        }
         for command in invocations {
             let elapsed = clock.duration(to: .now).components
             let remaining = timeout - Double(elapsed.seconds) - Double(elapsed.attoseconds) / 1e18
             if remaining <= 0 {
-                return TestResult(state: .timedOut, inventory: [], failedTests: [], detail: "Replay deadline exceeded")
+                if abnormalReason == nil { abnormalReason = "timeout" }
+                return finalize(TestResult(state: .timedOut, inventory: [], failedTests: [], detail: "Replay deadline exceeded"))
             }
+            launchedAny = true
             let result = try ProcessRunner().run(command.executable, command.arguments, at: targetLane.project,
                                                  timeout: remaining, killGrace: killGrace, escalations: escalations,
                                                  environment: environment)
             let decoded = TestResult.parse(result)
-            abnormalExitHook?.runIfAbnormal(command: result, parsed: decoded, at: targetLane.project)
+            if abnormalReason == nil {
+                abnormalReason = AbnormalExitHookRunner.reason(command: result, parsed: decoded)
+            }
             // A separate invocation for an unused framework or bundle can legitimately run zero tests.
             if decoded.state == .unconfirmed && result.success && decoded.inventory.isEmpty,
                result.output.contains("Executed 0 tests") || result.output.contains("Test run with 0 tests") { continue }
-            if decoded.state == .unconfirmed || decoded.state == .timedOut || decoded.state == .crashed { return decoded }
+            if decoded.state != .passed {
+                lastFailedCommand = result
+            }
+            if decoded.state == .unconfirmed || decoded.state == .timedOut || decoded.state == .crashed {
+                return finalize(decoded)
+            }
             statuses.append(decoded)
         }
         let failed = statuses.flatMap(\.failedTests).sorted()
         let state: TestState = statuses.isEmpty ? .unconfirmed : failed.isEmpty ? .passed : .failed
-        return TestResult(state: state, inventory: statuses.flatMap(\.inventory).sorted(), failedTests: failed,
-                          detail: statuses.map(\.detail).joined(separator: "\n"))
+        return finalize(TestResult(state: state, inventory: statuses.flatMap(\.inventory).sorted(), failedTests: failed,
+                                   detail: statuses.map(\.detail).joined(separator: "\n")))
     }
 }

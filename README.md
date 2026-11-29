@@ -37,7 +37,7 @@ Tagged releases publish prebuilt binaries for macOS (`arm64`) and Linux (`x86_64
 
 ```sh
 # Download and install a prebuilt release tarball (example: macOS arm64)
-TAG="v0.6.1"
+TAG="v0.8.0"
 curl -fsSL "https://github.com/t-k/targeted-mutation-swift/releases/download/${TAG}/targeted-mutation-swift-${TAG}-macos-arm64.tar.gz" \
   | tar -xz -C ~/.local/bin targeted-mutation-swift
 targeted-mutation-swift --version
@@ -235,7 +235,7 @@ targeted-mutation-swift analyze . --replay-survivors before.jsonl --progress
 
 - **Line & file scoping:** Repeat `--lines` with `FILE`, `FILE:LINE`, or `FILE:START-END` relative to the project (unknown files and out-of-range line numbers fail fast with a diagnostic). Repeat `--include` and `--exclude` with project-relative globs (`*`, `**`, `?`). Unknown `--rule` / `--exclude-rule` names fail fast with spelling suggestions. Pass `--fail-on-empty` (or `fail_on_empty = true` in config) in CI to fail with exit `1` when no candidates are selected. SwiftPM source discovery uses `swift package describe --type json` in an isolated temporary scratch path (so it never contends with a parent SwiftPM `.build` lock); explicit `--include` globs can also opt test targets into mutation. Use `--workspace-root` when the package references local path dependencies in an enclosing directory.
 - **Survivor replay:** `--replay-survivors` accepts schema 1 JSON or JSONL reports, searches the full catalogue automatically, and composes with `--lines`, `--rule`, and `--shard`. Empty survivor sets run zero builds; stale candidate IDs fail before building with each stale candidate's original file, line, rule, and edit (pass `--allow-stale-survivors` to skip stale entries and evaluate the remaining valid candidates). Pass the original `--include` options if custom targets were included, and pass `--since` with `--undo-changes` again when replaying `pr-revert` candidates.
-- **Inline suppression:** Place `// tmt:ignore <reason>` on the mutated line or as a standalone comment on the line immediately above to suppress all rules on that line, or scope suppression to specific rules with `// tmt:ignore[comparison-boundary, integer-threshold] <reason>` (consecutive standalone directive lines above a statement are all checked). To avoid hiding killable mutants on the same line, narrow a selector by replacement (`// tmt:ignore[condition-constant:true] <reason>`, including bracketed replacements such as `// tmt:ignore[empty-array:[]] <reason>`), 1-based UTF-8 byte column matching `list`/`text`/`json` `column` (`// tmt:ignore[comparison-boundary@18] <reason>`), or both (`// tmt:ignore[comparison-boundary@18:>] <reason>`). Directives apply to mutations starting on that line (or immediately below a standalone comment line); unknown rule names, malformed brackets, and directives matching no candidates emit warnings in `stats.warnings` and text/progress/list stderr output (`pr-revert`-only directives are not flagged during non-diff scans).
+- **Inline suppression:** Place `// tmt:ignore <reason>` on the mutated line or as a standalone comment on the line immediately above to suppress all rules on that line, or scope suppression to specific rules with `// tmt:ignore[comparison-boundary, integer-threshold] <reason>` (consecutive standalone directive lines above a statement are all checked). Inline block comments (`/* tmt:ignore[string-empty] <reason> */`) placed immediately before a subexpression are also supported and are less likely to be moved to a different line by code formatters than trailing `//` comments. To avoid hiding killable mutants on the same line, narrow a selector by replacement (`// tmt:ignore[condition-constant:true] <reason>`, including bracketed replacements such as `// tmt:ignore[empty-array:[]] <reason>`), 1-based UTF-8 byte column matching `list`/`text`/`json` `column` (`// tmt:ignore[comparison-boundary@18] <reason>`), or both (`// tmt:ignore[comparison-boundary@18:>] <reason>`). Directives apply to mutations starting on that line (or immediately below a standalone comment line); unknown rule names, malformed brackets, and directives matching no candidates emit warnings in `stats.warnings` and text/progress/list stderr output (`pr-revert`-only directives are not flagged during non-diff scans). Pass `--audit-ignores` (or `audit_ignores = true` in config) to evaluate suppressed candidates and warn when a `tmt:ignore` directive also hides `killed` or `non-viable` mutations while keeping them suppressed.
 
 ### Xcode projects, workspaces, and XCUITest E2E (macOS / iOS Simulator)
 
@@ -247,12 +247,23 @@ targeted-mutation-swift analyze . --full \
   --destination 'platform=iOS Simulator,name=iPhone 17' \
   --filter AppTests/PricingTests
 
-# E2E / XCUITest: probe per-test reachability and narrow each mutant replay to reached tests
+# E2E / XCUITest: probe per-test reachability, narrow each mutant replay to reached tests,
+# and use --progress + --checkpoint since E2E trials can take minutes each
 targeted-mutation-swift analyze . \
   --xcode DemoApp.xcodeproj --scheme DemoApp \
   --destination 'platform=iOS Simulator,name=iPhone 17' \
-  --per-test-reachability --deterministic --assume-standard-integer-operators
+  --per-test-reachability --deterministic --assume-standard-integer-operators \
+  --progress --checkpoint /tmp/e2e-checkpoint.jsonl
+
+# Two-stage workflow: run fast unit tests first, then send only surviving/unreached gaps to E2E
+targeted-mutation-swift analyze . --full --format json --out unit-gaps.json
+targeted-mutation-swift analyze . --replay-survivors unit-gaps.json \
+  --xcode DemoApp.xcodeproj --scheme DemoApp \
+  --destination 'platform=iOS Simulator,name=iPhone 17' \
+  --progress --checkpoint /tmp/e2e-survivors-checkpoint.jsonl
 ```
+
+- **External state & idempotency in E2E:** E2E and UI tests run repeatedly across baseline, control, and mutated trials. Keep external state (databases, backend fixtures, Simulator state, `UserDefaults`) idempotent across failed runs—for example by using unique per-run identifiers—or pass `--after-failed-trial <CMD>` to reset shared state immediately after any failing, timed-out, or crashed trial.
 
 ### Pull requests, baselines, sharding, and CI
 
@@ -284,7 +295,7 @@ targeted-mutation-swift analyze . --full --baseline mutation-baseline.json \
 ```
 
 - **Diff & hunk reversion:** `--since <REV>` scopes candidates to added/modified lines in tracked files plus untracked matching files (when combined with `--lines`, the Git diff and `--lines` must overlap on an edited line). Adding `--undo-changes` synthesizes `pr-revert` candidates that restore each changed Git hunk in discovered present tracked Swift files to `<REV>` independently (deleted and untracked files do not emit `pr-revert` candidates).
-- **Configuration files (`tmt.toml` / `tmt.json`):** Store project defaults in `tmt.toml`, `.config/tmt.toml`, `tmt.json`, or `.config/tmt.json` at the project root (if multiple candidates exist, the tool exits with an error). CLI flags override file defaults; pass `--config <PATH>` for an explicit file or `--no-config` to disable auto-discovery. Unknown keys, control/BiDi characters, non-regular files, and files over 1 MiB are rejected.
+- **Configuration files (`tmt.toml` / `tmt.json`):** Store project defaults in `tmt.toml`, `.config/tmt.toml`, `tmt.json`, or `.config/tmt.json` at the project root (if multiple candidates exist, the tool exits with an error). Backend-specific defaults can be scoped under `[swiftpm]` and `[xcode]` tables in TOML (`"swiftpm": { ... }` / `"xcode": { ... }` objects in JSON) so one config file works across both SwiftPM unit runs and Xcode/XCUITest runs. CLI flags override file defaults; pass `--config <PATH>` for an explicit file or `--no-config` to disable auto-discovery. Config-derived keys that do not apply to the active CLI mode (such as `swift_build_system` under `--xcode`, or `source_only = true` when `--audit` is passed on the CLI) are ignored with a warning rather than failing fast (explicit conflicting CLI flags still error). Unknown keys, unknown sections, control/BiDi characters, non-regular files, and files over 1 MiB are rejected.
 
 ```toml
 # tmt.toml
@@ -293,6 +304,15 @@ jobs = 4
 include = ["Sources/Core/**/*.swift"]
 exclude_rule = ["empty-block"]
 build_cache = "../.tmt-build-cache"
+
+[swiftpm]
+swift_build_system = "native"
+
+[xcode]
+scheme = "DemoApp"
+destination = "platform=iOS Simulator,name=iPhone 17"
+timeout = 300
+after_failed_trial = "scripts/reset-e2e-state.sh"
 ```
 
 - **Migration from other Swift mutation tools:** See [docs/migration.md](docs/migration.md) for side-by-side guidance when migrating from Muter, MutantKit, SwiftMutator, or `swift-mutation-testing`.
@@ -350,6 +370,7 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | `--per-test-reachability` | Probe per-test reachability after the shared control run, record `reachedTests` on findings, and narrow shared replays to the tests that reached each site (assumes individual tests can run independently; in `--conventional` mode, surviving narrowed replays re-verify against the full suite) |
 | `--assume-standard-integer-operators` | Certify fixed-width `Swift.Int` comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`), integer-literal intervals, and scalar `Int` return values from runtime observations (and reuse semantically equivalent static `Int` comparison verdicts under `--deterministic`) |
 | `--audit` | Re-run shared-bundle verdicts as isolated source builds and check distinguishing and failing-test agreement (`audit-disagreement` on mismatch; incompatible with `--source-only`) |
+| `--audit-ignores` | Evaluate `tmt:ignore`-suppressed candidates too and emit a warning when a directive hides `killed` or `non-viable` mutations (findings remain `suppressed`; also `audit_ignores` in config) |
 
 ### Execution, Toolchains & Caching
 
@@ -365,7 +386,8 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | `--timeout <SECONDS>` | Per-test-run timeout in `(0, 86400]`s (default: adaptive `clamp(5s + 5×baseline, 10s...120s)`, `120s` for baseline; baseline timeouts report this flag) |
 | `--build-timeout <SECONDS>` | Per-build timeout in `(0, 86400]`s (default: `600`; baseline build timeouts report this flag) |
 | `--kill-grace <SECONDS>` | SIGTERM grace period in `[0, 300]`s before escalating to `SIGKILL` on timeout or interrupt (default: `0`; also `kill_grace` in config; `stats.killGraceExited` and `stats.killGraceEscalations` are always emitted in JSON/JSONL, even when `0`). Note: Swift test processes exit immediately on `SIGTERM` unless your test helper installs a signal handler for cleanup |
-| `--after-abnormal-exit <CMD>` | Shell command run via `/bin/sh -c` after a test process times out, crashes, or terminates by signal (also `after_abnormal_exit` in config; runs in the isolated lane's project directory inheriting parent environment plus `TMT_ABNORMAL_EXIT_REASON`; not run on normal test passes or assertion failures; may run concurrently across parallel source workers so keep cleanup idempotent; counted in `stats.afterAbnormalExitRuns` with failures recorded as warnings; treat auto-discovered `tmt.toml`/`tmt.json` as part of the trusted repository boundary, or pass `--no-config`) |
+| `--after-abnormal-exit <CMD>` | Shell command run via `/bin/sh -c` after a test process times out, crashes, or terminates by signal (also `after_abnormal_exit` in config; runs in the isolated lane's project directory inheriting parent environment plus `TMT_ABNORMAL_EXIT_REASON`; not run on normal test passes or assertion failures; may run concurrently across parallel source workers so keep cleanup idempotent; counted in `stats.afterAbnormalExitRuns` with failures recorded as warnings; note that container session labels derived from the parent `targeted-mutation-swift` process stay alive mid-run, so label resources with the test PID/start time if reaping mid-campaign; treat auto-discovered `tmt.toml`/`tmt.json` as part of the trusted repository boundary, or pass `--no-config`) |
+| `--after-failed-trial <CMD>` | Shell command run via `/bin/sh -c` after any non-passing test trial (`failed`, `timeout`, `crash`, `signal-<N>`, `unconfirmed`; also `after_failed_trial` in config; runs in the isolated lane's project directory inheriting parent environment plus `TMT_TRIAL_OUTCOME`, counted in `stats.afterFailedTrialRuns`, with hook failures recorded as warnings; treat auto-discovered `tmt.toml`/`tmt.json` as part of the trusted repository boundary, or pass `--no-config`) |
 | `--build-cache <PATH>` | Trusted directory disjoint from `--workspace-root` for reusing validated SwiftPM or Xcode baseline build artifacts |
 | `--build-log <PATH>` | Save full build command outputs (with phase headers) to `<PATH>` |
 

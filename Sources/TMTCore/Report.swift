@@ -69,6 +69,9 @@ public enum Reporting {
             if let hookRuns = report.stats.afterAbnormalExitRuns, hookRuns > 0 {
                 lines.append("After-abnormal-exit hook runs \(hookRuns)")
             }
+            if let failedHookRuns = report.stats.afterFailedTrialRuns, failedHookRuns > 0 {
+                lines.append("After-failed-trial hook runs \(failedHookRuns)")
+            }
             if report.stats.interrupted == true || (report.stats.unevaluated ?? 0) > 0 {
                 let uneval = report.stats.unevaluated ?? 0
                 let label = report.stats.interrupted == true ? "Interrupted" : "Incomplete checkpoint report"

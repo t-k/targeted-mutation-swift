@@ -8,7 +8,7 @@ import Glibc
 
 @main
 struct SwiftTMT {
-    static let version = "0.7.0"
+    static let version = "0.8.0"
 
     static func main() {
         Interruptions.install()
@@ -98,6 +98,7 @@ struct SwiftTMT {
             case "--per-test-reachability": try flag(); config.perTestReachability = true; cliSet.insert("per_test_reachability")
             case "--assume-standard-integer-operators": try flag(); config.assumeStandardIntegerOperators = true; cliSet.insert("assume_standard_integer_operators")
             case "--audit": try flag(); config.audit = true; cliSet.insert("audit")
+            case "--audit-ignores": try flag(); config.auditIgnores = true; cliSet.insert("audit_ignores")
             case "--resume": try flag(); config.resume = true
             case "--report-only": try flag(); config.reportOnly = true
             case "--checkpoint-reset-on-mismatch": try flag(); config.checkpointResetOnMismatch = true; cliSet.insert("checkpoint_reset_on_mismatch")
@@ -152,6 +153,8 @@ struct SwiftTMT {
                 config.killGrace = grace; cliSet.insert("kill_grace")
             case "--after-abnormal-exit":
                 config.afterAbnormalExit = try value(); cliSet.insert("after_abnormal_exit")
+            case "--after-failed-trial":
+                config.afterFailedTrial = try value(); cliSet.insert("after_failed_trial")
             case "--min-score":
                 let raw = try value()
                 guard let score = Double(raw), score.isFinite, score >= 0, score <= 100 else {
@@ -178,7 +181,9 @@ struct SwiftTMT {
         if let configPath { fileConfig = try ProjectConfig.load(from: configPath) }
         else if !noConfig { fileConfig = try ProjectConfig.discover(in: config.project) }
         else { fileConfig = nil }
-        if let fc = fileConfig {
+        if let rawFileConfig = fileConfig {
+            let isXcode = (xcode != nil) || (!cliSet.contains("xcode") && rawFileConfig.xcode != nil)
+            let fc = rawFileConfig.resolved(forXcode: isXcode)
             func resolveRel(_ path: String) -> URL {
                 URL(fileURLWithPath: path, relativeTo: fc.baseDirectory).standardizedFileURL
             }
@@ -188,30 +193,56 @@ struct SwiftTMT {
             if !cliSet.contains("per_test_reachability"), let v = fc.perTestReachability { config.perTestReachability = v }
             if !cliSet.contains("assume_standard_integer_operators"), let v = fc.assumeStandardIntegerOperators { config.assumeStandardIntegerOperators = v }
             if !cliSet.contains("audit"), let v = fc.audit { config.audit = v }
+            if !cliSet.contains("audit_ignores"), let v = fc.auditIgnores { config.auditIgnores = v }
             if !cliSet.contains("include"), let v = fc.includes { config.includes = v }
             if !cliSet.contains("exclude"), let v = fc.excludes { config.excludes = v }
             if !cliSet.contains("rule"), let v = fc.rules { config.rules = v }
             if !cliSet.contains("exclude_rule"), let v = fc.excludedRules { config.excludedRules = v }
             if !cliSet.contains("filter"), let v = fc.filter { config.filter = v }
             if !cliSet.contains("swift"), let v = fc.swift { config.swift = v }
-            if !cliSet.contains("swift_build_system"), let v = fc.swiftBuildSystem { config.swiftBuildSystem = v }
+            if !cliSet.contains("swift_build_system"), let v = fc.swiftBuildSystem {
+                if isXcode {
+                    config.initialWarnings.append("Ignoring config key 'swift_build_system' because Xcode mode is active; move SwiftPM-specific defaults under [swiftpm].")
+                } else {
+                    config.swiftBuildSystem = v
+                }
+            }
             if !cliSet.contains("workspace_root"), let v = fc.workspaceRoot { config.workspace = resolveRel(v) }
             if !cliSet.contains("jobs"), let v = fc.jobs { config.jobs = v }
             if !cliSet.contains("timeout"), let v = fc.timeout { config.timeout = v }
             if !cliSet.contains("build_timeout"), let v = fc.buildTimeout { config.buildTimeout = v }
             if !cliSet.contains("kill_grace"), let v = fc.killGrace { config.killGrace = v }
             if !cliSet.contains("after_abnormal_exit"), let v = fc.afterAbnormalExit { config.afterAbnormalExit = v }
+            if !cliSet.contains("after_failed_trial"), let v = fc.afterFailedTrial { config.afterFailedTrial = v }
             if !cliSet.contains("build_cache"), !isList, let v = fc.buildCache { config.buildCache = resolveRel(v) }
             if !cliSet.contains("baseline"), let v = fc.baseline { baseline = resolveRel(v) }
             if !cliSet.contains("checkpoint_reset_on_mismatch"), let v = fc.checkpointResetOnMismatch { config.checkpointResetOnMismatch = v }
             if !cliSet.contains("xcode"), let v = fc.xcode { xcode = v }
-            if !cliSet.contains("scheme"), let v = fc.scheme { scheme = v }
-            if !cliSet.contains("destination"), let v = fc.destination { destination = v }
+            if !cliSet.contains("scheme"), let v = fc.scheme {
+                if isXcode {
+                    scheme = v
+                } else {
+                    config.initialWarnings.append("Ignoring config key 'scheme' because --xcode is not active; move Xcode-specific defaults under [xcode].")
+                }
+            }
+            if !cliSet.contains("destination"), let v = fc.destination {
+                if isXcode {
+                    destination = v
+                } else {
+                    config.initialWarnings.append("Ignoring config key 'destination' because --xcode is not active; move Xcode-specific defaults under [xcode].")
+                }
+            }
             if format == nil, let v = fc.format, let parsed = OutputFormat(rawValue: v) { format = parsed }
             if showProgress == nil, let v = fc.progress { showProgress = v }
             if !cliSet.contains("min_score"), let v = fc.minScore { config.minScore = v }
             if !cliSet.contains("fail_on_empty"), let v = fc.failOnEmpty { config.failOnEmpty = v }
-            if cliSet.contains("source_only"), config.sourceOnly, !cliSet.contains("audit") { config.audit = false }
+            if cliSet.contains("source_only"), config.sourceOnly, !cliSet.contains("audit"), config.audit {
+                config.audit = false
+                config.initialWarnings.append("Ignoring config key 'audit' because --source-only was passed on the command line.")
+            } else if cliSet.contains("audit"), config.audit, !cliSet.contains("source_only"), config.sourceOnly {
+                config.sourceOnly = false
+                config.initialWarnings.append("Ignoring config key 'source_only' because --audit was passed on the command line.")
+            }
         }
         let resolvedFormat = format ?? .text
         let resolvedProgress = showProgress ?? false
@@ -303,7 +334,7 @@ struct SwiftTMT {
         let code: Int32
         if isList {
             let listed = try Campaign.previewWithWarnings(config)
-            for warning in listed.warnings {
+            for warning in config.initialWarnings + listed.warnings {
                 writeProgress("Warning: \(warning)")
             }
             result = try Reporting.candidates(listed.candidates, as: resolvedFormat)
@@ -415,6 +446,7 @@ struct SwiftTMT {
       --assume-standard-integer-operators
                                       Enable fixed-width Int boundary suggestions from observations
       --audit                          Cross-check shared results with exact source mutants
+      --audit-ignores                  Evaluate tmt:ignore-suppressed mutations and warn on killable ones
       --filter PATTERN                 SwiftPM regex or Xcode test identifier
                                        Xcode examples: Target/Suite/testMethod() (Swift Testing),
                                        Target/Suite/testMethod(_:) (parameterized),
@@ -430,6 +462,7 @@ struct SwiftTMT {
       --build-timeout SECONDS          Build timeout (default 600)
       --kill-grace SECONDS             SIGTERM grace period before SIGKILL on timeout/interrupt (default 0, range 0..300)
       --after-abnormal-exit CMD        Shell command to run after a test process times out, crashes, or exits by signal
+      --after-failed-trial CMD         Shell command to run after any non-passing test trial (receives TMT_TRIAL_OUTCOME)
       --build-cache PATH               Reuse isolated SwiftPM or Xcode baseline build artifacts
       --build-log PATH                 Save build command output to PATH
 
