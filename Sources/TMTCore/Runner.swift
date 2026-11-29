@@ -7,9 +7,47 @@ import Darwin
 import Glibc
 #endif
 
+private final class InterruptionTestState: @unchecked Sendable {
+    static let shared = InterruptionTestState()
+    private let lock = NSLock()
+    private var overrideValue: Bool?
+    func get() -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return overrideValue
+    }
+    func set(_ value: Bool?) {
+        lock.lock()
+        overrideValue = value
+        lock.unlock()
+    }
+}
+
 public enum Interruptions {
     public static func install() { tmt_install_interrupt_handlers() }
-    public static var requested: Bool { tmt_interrupted() != 0 }
+    public static var requested: Bool {
+        if let overrideValue = InterruptionTestState.shared.get() { return overrideValue }
+        return tmt_interrupted() != 0
+    }
+    static func setTestingOverride(_ value: Bool?) {
+        InterruptionTestState.shared.set(value)
+    }
+}
+
+final class EscalationCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var total = 0
+    func record(_ escalated: Bool) {
+        guard escalated else { return }
+        lock.lock()
+        total += 1
+        lock.unlock()
+    }
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return total
+    }
 }
 
 struct CommandResult: Sendable {
@@ -17,6 +55,14 @@ struct CommandResult: Sendable {
     let signal: Int32
     let timedOut: Bool
     let output: String
+    let sigkillEscalated: Bool
+    init(code: Int32, signal: Int32, timedOut: Bool, output: String, sigkillEscalated: Bool = false) {
+        self.code = code
+        self.signal = signal
+        self.timedOut = timedOut
+        self.output = output
+        self.sigkillEscalated = sigkillEscalated
+    }
     var success: Bool { code == 0 && signal == 0 && !timedOut }
     var brief: String { Self.summarize(output, limit: 4000) }
 
@@ -121,6 +167,8 @@ final class BuildLogWriter: @unchecked Sendable {
 
 struct ProcessRunner: Sendable {
     func run(_ executable: String, _ arguments: [String], at root: URL, timeout: Double,
+             killGrace: Double = 0,
+             escalations: EscalationCounter? = nil,
              environment extra: [String: String] = [:], heartbeat: ProcessHeartbeat? = nil,
              onErrorLog: ((_ reason: String, _ partialOutput: String) throws -> Void)? = nil) throws -> CommandResult {
         var environment = ProcessInfo.processInfo.environment
@@ -156,8 +204,10 @@ struct ProcessRunner: Sendable {
             timerState.finish()
             timer?.cancel()
         }
+        let graceMs = killGrace > 0 ? UInt64((min(killGrace, 300) * 1000).rounded(.up)) : 0
         let result = tmt_run_process(executable, args + [nil], vars + [nil], root.path, log.path,
-            UInt64((min(max(timeout, 0.001), 86_400) * 1000).rounded(.up)))
+            UInt64((min(max(timeout, 0.001), 86_400) * 1000).rounded(.up)), graceMs)
+        escalations?.record(result.sigkill_escalated != 0)
         timerState.finish()
         timer?.cancel()
         if result.output_exceeded != 0 {
@@ -182,7 +232,8 @@ struct ProcessRunner: Sendable {
         try handle.seek(toOffset: 0)
         let bytes = try handle.readToEnd() ?? Data()
         return CommandResult(code: result.code, signal: result.signal, timedOut: result.timed_out != 0,
-                             output: String(decoding: bytes, as: UTF8.self))
+                             output: String(decoding: bytes, as: UTF8.self),
+                             sigkillEscalated: result.sigkill_escalated != 0)
     }
 
     private static func readBoundedTail(from log: URL, limit: UInt64) -> String {
@@ -322,8 +373,21 @@ struct TestResult: Sendable {
             }
         }
 
+        var lastStartedTest: String?
         for line in result.output.split(whereSeparator: \.isNewline) {
             let text = line.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("Test Case '"), let closing = line.dropFirst(11).firstIndex(of: "'") {
+                let caseName = String(line[line.index(line.startIndex, offsetBy: 11)..<closing])
+                let afterQuote = line[line.index(after: closing)...]
+                if afterQuote.hasPrefix(" started.") {
+                    lastStartedTest = caseName
+                }
+            } else if line.hasPrefix("◇ Test "), let startedRange = line.range(of: " started.") {
+                let testName = String(line[line.index(line.startIndex, offsetBy: 7)..<startedRange.lowerBound])
+                if !testName.isEmpty && !testName.hasPrefix("run ") {
+                    lastStartedTest = testName
+                }
+            }
             if text.hasPrefix("Test Suite 'All tests' ") || text.hasPrefix("Test Suite 'Selected tests' ") {
                 xctestRootEnded = text.contains("' passed at ") || text.contains("' failed at ")
                 if xctestRootEnded { xcFailed = text.contains("' failed at ") }
@@ -391,8 +455,70 @@ struct TestResult: Sendable {
            inventory.allSatisfy({ $0.hasSuffix(":skipped") }) {
             let prefix = "0 runnable tests; \(inventory.count) skipped."
             detail = detail.isEmpty ? prefix : prefix + "\n" + detail
+        } else if state == .crashed || state == .timedOut || state == .unconfirmed {
+            let diag = Self.processDiagnostic(result, lastStartedTest: lastStartedTest)
+            if !diag.isEmpty {
+                detail = detail.isEmpty ? diag : diag + "\n" + detail
+            }
         }
         return TestResult(state: state, inventory: inventory.sorted(), failedTests: failures.sorted(), detail: detail)
+    }
+
+    static func extractLastStartedTest(from output: String) -> String? {
+        var lastStartedTest: String?
+        for line in output.split(whereSeparator: \.isNewline) {
+            if line.hasPrefix("Test Case '"), let closing = line.dropFirst(11).firstIndex(of: "'") {
+                let caseName = String(line[line.index(line.startIndex, offsetBy: 11)..<closing])
+                let afterQuote = line[line.index(after: closing)...]
+                if afterQuote.hasPrefix(" started.") {
+                    lastStartedTest = caseName
+                }
+            } else if line.hasPrefix("◇ Test "), let startedRange = line.range(of: " started.") {
+                let testName = String(line[line.index(line.startIndex, offsetBy: 7)..<startedRange.lowerBound])
+                if !testName.isEmpty && !testName.hasPrefix("run ") {
+                    lastStartedTest = testName
+                }
+            }
+        }
+        return lastStartedTest
+    }
+
+    static func processDiagnostic(_ result: CommandResult, lastStartedTest: String?) -> String {
+        var parts: [String] = []
+        if result.timedOut {
+            parts.append("timedOut=true")
+        }
+        if result.signal != 0 {
+            if let name = signalName(result.signal) {
+                parts.append("signal=\(result.signal) (\(name))")
+            } else {
+                parts.append("signal=\(result.signal)")
+            }
+        } else if result.code != 0 || !result.timedOut {
+            parts.append("exit=\(result.code)")
+        }
+        if result.sigkillEscalated {
+            parts.append("sigkillEscalated=true")
+        }
+        if let lastStartedTest, !lastStartedTest.isEmpty {
+            parts.append("lastTest=\(lastStartedTest)")
+        }
+        return parts.isEmpty ? "" : "process " + parts.joined(separator: " ")
+    }
+
+    private static func signalName(_ sig: Int32) -> String? {
+        switch sig {
+        case SIGINT: "SIGINT"
+        case SIGTERM: "SIGTERM"
+        case SIGKILL: "SIGKILL"
+        case SIGABRT: "SIGABRT"
+        case SIGSEGV: "SIGSEGV"
+        case SIGBUS: "SIGBUS"
+        case SIGILL: "SIGILL"
+        case SIGTRAP: "SIGTRAP"
+        case SIGPIPE: "SIGPIPE"
+        default: nil
+        }
     }
 }
 
@@ -414,12 +540,32 @@ struct Backend: Sendable {
     let filter: String?
     let buildTimeout: Double
     let testTimeout: Double
+    var killGrace: Double = 0
     let buildJobs: Int
     let swiftBuildSystem: String?
     var xcrun: String = "/usr/bin/xcrun"
     var buildLog: BuildLogWriter? = nil
     var heartbeatInterval: Double = 15.0
     let runner = ProcessRunner()
+    let escalations: EscalationCounter
+
+    init(swift: String, xcode: XcodeConfiguration?, filter: String?, buildTimeout: Double, testTimeout: Double,
+         killGrace: Double = 0, buildJobs: Int, swiftBuildSystem: String?, xcrun: String = "/usr/bin/xcrun",
+         buildLog: BuildLogWriter? = nil, heartbeatInterval: Double = 15.0,
+         escalations: EscalationCounter = EscalationCounter()) {
+        self.swift = swift
+        self.xcode = xcode
+        self.filter = filter
+        self.buildTimeout = buildTimeout
+        self.testTimeout = testTimeout
+        self.killGrace = killGrace
+        self.buildJobs = buildJobs
+        self.swiftBuildSystem = swiftBuildSystem
+        self.xcrun = xcrun
+        self.buildLog = buildLog
+        self.heartbeatInterval = heartbeatInterval
+        self.escalations = escalations
+    }
 
     private func swiftArgs(_ subcommand: String, lane: Lane) -> [String] {
         var arguments = [subcommand, "--package-path", lane.project.path, "--scratch-path", lane.build.path, "--jobs", String(buildJobs)]
@@ -442,12 +588,12 @@ struct Backend: Sendable {
                 let container = xcode.container.hasSuffix(".xcworkspace") ? "-workspace" : "-project"
                 let args = ["xcodebuild", "build-for-testing", container, xcode.container, "-scheme", xcode.scheme,
                             "-destination", xcode.destination, "-derivedDataPath", lane.build.path, "-jobs", String(buildJobs)]
-                let res = try runner.run(xcrun, args, at: lane.project, timeout: buildTimeout, heartbeat: heartbeat, onErrorLog: onErrorLog)
+                let res = try runner.run(xcrun, args, at: lane.project, timeout: buildTimeout, killGrace: killGrace, escalations: escalations, heartbeat: heartbeat, onErrorLog: onErrorLog)
                 try buildLog?.append(phase: phase, result: res)
                 return res
             }
         } else {
-            result = try runner.run(swift, swiftArgs("build", lane: lane) + ["--build-tests"], at: lane.project, timeout: buildTimeout, heartbeat: heartbeat, onErrorLog: onErrorLog)
+            result = try runner.run(swift, swiftArgs("build", lane: lane) + ["--build-tests"], at: lane.project, timeout: buildTimeout, killGrace: killGrace, escalations: escalations, heartbeat: heartbeat, onErrorLog: onErrorLog)
             try buildLog?.append(phase: phase, result: result)
         }
         return result
@@ -471,7 +617,7 @@ struct Backend: Sendable {
             } else if let filter {
                 args += ["--filter", filter]
             }
-            let cmd = try runner.run(swift, args, at: lane.project, timeout: testTimeout, environment: environment)
+            let cmd = try runner.run(swift, args, at: lane.project, timeout: testTimeout, killGrace: killGrace, escalations: escalations, environment: environment)
             let streamData: Data?
             if let handle = try? FileHandle(forReadingFrom: eventLog) {
                 defer { try? handle.close() }
@@ -528,8 +674,13 @@ struct Backend: Sendable {
             forwarded[key] = value
             if key.hasPrefix("TMT_SWIFT_RUN_") { forwarded["TEST_RUNNER_\(key)"] = value }
         }
-        let results = try runner.run(xcrun, args, at: lane.project, timeout: testTimeout, environment: forwarded)
-        if results.timedOut { return TestResult(state: .timedOut, inventory: [], failedTests: [], detail: results.brief) }
+        let results = try runner.run(xcrun, args, at: lane.project, timeout: testTimeout, killGrace: killGrace, escalations: escalations, environment: forwarded)
+        let diagPrefix = TestResult.processDiagnostic(results, lastStartedTest: TestResult.extractLastStartedTest(from: results.output))
+        func withDiag(_ text: String) -> String {
+            guard !diagPrefix.isEmpty else { return text }
+            return text.isEmpty ? diagPrefix : diagPrefix + "\n" + text
+        }
+        if results.timedOut { return TestResult(state: .timedOut, inventory: [], failedTests: [], detail: withDiag(results.brief)) }
         let trapSignals: Set<Int32> = [SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGSEGV]
         let traceWriteFailed = results.output.contains("Could not write targeted-mutation-swift trace")
         let suiteStarted = results.output.contains("Test Suite '") || results.output.contains("Test Case '") ||
@@ -544,9 +695,9 @@ struct Backend: Sendable {
                 return TestResult(state: .nonViable, inventory: [], failedTests: [], detail: results.brief)
             }
             if xcodeTrap {
-                return TestResult(state: .crashed, inventory: [], failedTests: ["runtime-trap"], detail: results.brief)
+                return TestResult(state: .crashed, inventory: [], failedTests: ["runtime-trap"], detail: withDiag(results.brief))
             }
-            var detail = results.brief
+            var detail = withDiag(results.brief)
             if zeroTests, let filter, editedFile == nil {
                 let enumerated = enumerateXcodeTests(config, lane: lane)
                 let guidance = XcodeFilterGuidance.message(filter: filter, availableTests: enumerated)

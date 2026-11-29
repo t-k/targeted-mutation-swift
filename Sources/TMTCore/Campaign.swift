@@ -36,6 +36,7 @@ public struct Configuration: Sendable {
     public var jobs = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount))
     public var timeout: Double? = nil
     public var buildTimeout: Double = 600
+    public var killGrace: Double = 0
     public var buildCache: URL?
     public var buildLog: URL? = nil
     public var baselineIDs: Set<String> = []
@@ -43,6 +44,7 @@ public struct Configuration: Sendable {
     public var checkpoint: URL?
     public var resume = false
     public var checkpointResetOnMismatch = false
+    public var reportOnly = false
     public var minScore: Double? = nil
     public var excludedOutputPaths: [URL] = []
     var xcrun: String = "/usr/bin/xcrun"
@@ -61,7 +63,19 @@ public struct Configuration: Sendable {
 
 public enum Campaign {
     public static func preview(_ config: Configuration) throws -> [Candidate] {
-        try plan(config, checkout: config.project.resolvingSymlinksInPath().standardizedFileURL).candidates
+        try previewWithWarnings(config).candidates
+    }
+
+    public static func previewWithWarnings(_ config: Configuration) throws -> (candidates: [Candidate], warnings: [String]) {
+        let planned = try plan(config, checkout: config.project.resolvingSymlinksInPath().standardizedFileURL)
+        return (planned.candidates, planned.warnings)
+    }
+
+    private static func formatSeconds(_ seconds: Double) -> String {
+        if seconds.rounded() == seconds {
+            return "\(Int(seconds))s"
+        }
+        return String(format: "%.2gs", seconds)
     }
 
     public static func run(_ config: Configuration, progress: (@Sendable (String) -> Void)? = nil) throws -> Report {
@@ -87,6 +101,7 @@ public enum Campaign {
         let candidates: [Candidate]
         let staleReplayIDs: [String]
         let emptyScopeReason: String?
+        let warnings: [String]
     }
 
     private static func plan(_ config: Configuration, checkout: URL) throws -> Plan {
@@ -157,7 +172,7 @@ public enum Campaign {
         if config.replayIDs?.isEmpty == true, config.selectedIDs.isEmpty {
             let reason = "previous report contained 0 surviving gaps to replay"
             if config.failOnEmpty { throw TMTError("No mutation candidates selected (\(reason)).") }
-            return Plan(sources: [:], candidates: [], staleReplayIDs: [], emptyScopeReason: reason)
+            return Plan(sources: [:], candidates: [], staleReplayIDs: [], emptyScopeReason: reason, warnings: [])
         }
         let inventory = config.xcode == nil ? try SwiftPMInventory.load(driver: config.swift, project: checkout) : nil
         let sources = try SourceFile.discover(project: checkout, include: config.includes,
@@ -165,6 +180,8 @@ public enum Campaign {
             allowed: inventory?.paths(includeTestTargets: !config.includes.isEmpty))
         let scope = try config.since.map { try Scope.changes(since: $0, project: config.project, sources: sources, undo: config.undoChanges) }
         var candidates: [Candidate] = []
+        var warnings: [String] = []
+        var seenWarnings: Set<String> = []
         let requested = config.selectedIDs.union(config.replayIDs ?? [])
         var available: Set<String> = []
         var scannedTotal = 0
@@ -174,8 +191,12 @@ public enum Campaign {
         for source in sources {
             if requested.isEmpty, !config.lines.isEmpty,
                !config.lines.contains(where: { $0.file == source.path }) { continue }
-            let scanned = try Scanner.scan(file: source.path, source: source.text,
+            let scannedResult = try Scanner.scanWithDiagnostics(file: source.path, source: source.text,
                 full: config.full || config.sourceOnly || config.replayIDs != nil)
+            let scanned = scannedResult.candidates
+            for w in scannedResult.warnings where seenWarnings.insert(w).inserted {
+                warnings.append(w)
+            }
             scannedTotal += scanned.count
             if !requested.isEmpty { available.formUnion(scanned.lazy.map(\.id).filter { requested.contains($0) }) }
             candidates += scanned.filter { scope?.contains($0, restricting: config.lines) ?? lineMatches($0) }
@@ -258,7 +279,8 @@ public enum Campaign {
             throw TMTError("No mutation candidates selected (\(emptyReason ?? "empty scope")).")
         }
         return Plan(sources: Dictionary(uniqueKeysWithValues: sources.map { ($0.path, $0) }),
-                    candidates: candidates, staleReplayIDs: staleReplayIDs, emptyScopeReason: emptyReason)
+                    candidates: candidates, staleReplayIDs: staleReplayIDs, emptyScopeReason: emptyReason,
+                    warnings: warnings)
     }
 
     private static func evaluate(_ config: Configuration, workspace: Workspace, started: ContinuousClock.Instant,
@@ -274,6 +296,41 @@ public enum Campaign {
             telemetry.phase("Skipping \(selection.staleReplayIDs.count) stale replay candidate(s)")
         }
         stats.emptyScopeReason = selection.emptyScopeReason
+        if !selection.warnings.isEmpty {
+            stats.warnings = selection.warnings
+            for warning in selection.warnings {
+                telemetry.phase("Warning: \(warning)")
+            }
+        }
+        if config.reportOnly {
+            guard let path = config.checkpoint else {
+                throw TMTError("--report-only requires --checkpoint")
+            }
+            let key = try Journal.identity(workspace: workspace, configuration: config, candidates: selection.candidates)
+            let restored = try Journal.loadReadOnly(url: path, key: key)
+            var unevaluated = 0
+            let findings: [Finding] = selection.candidates.map { item in
+                let raw: Finding
+                if let reason = item.suppression {
+                    raw = Finding(item, .suppressed, "directive", reason)
+                } else if let saved = restored[item.id] {
+                    stats.resumed += 1
+                    raw = saved
+                } else {
+                    unevaluated += 1
+                    raw = Finding(item, .error, "checkpoint-report", "Candidate was not evaluated in checkpoint")
+                }
+                let final = applyBaseline(raw, config: config)
+                telemetry.complete(final)
+                return final
+            }
+            if unevaluated > 0 { stats.unevaluated = unevaluated }
+            stats.timing = telemetry.snapshot()
+            let elapsed = started.duration(to: .now).components
+            return Report(findings: findings, stats: stats,
+                          elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
+                          minScore: config.minScore)
+        }
         let journal: Journal?
         if let path = config.checkpoint {
             let key = try Journal.identity(workspace: workspace, configuration: config, candidates: selection.candidates)
@@ -283,6 +340,7 @@ public enum Campaign {
             }
             journal = opened
         } else { journal = nil }
+        defer { journal?.closeJournal() }
         let buildLogWriter = try config.buildLog.map { try BuildLogWriter(url: $0) }
         var pending: [Candidate] = []
         for item in selection.candidates {
@@ -319,14 +377,18 @@ public enum Campaign {
         }
 
         let initialTimeout = config.timeout ?? 120
+        let escalations = EscalationCounter()
         var backend = Backend(swift: config.swift, xcode: config.xcode, filter: config.filter, buildTimeout: config.buildTimeout,
-                              testTimeout: initialTimeout, buildJobs: max(1, min(config.jobs, 8)), swiftBuildSystem: config.swiftBuildSystem,
-                              xcrun: config.xcrun, buildLog: buildLogWriter, heartbeatInterval: config.buildProgressInterval)
+                              testTimeout: initialTimeout, killGrace: config.killGrace,
+                              buildJobs: max(1, min(config.jobs, 8)), swiftBuildSystem: config.swiftBuildSystem,
+                              xcrun: config.xcrun, buildLog: buildLogWriter, heartbeatInterval: config.buildProgressInterval,
+                              escalations: escalations)
         var normalInventory: [String] = []
         var reusableLane: Lane?
         var cache: BaselineBuildCache?
         defer { withExtendedLifetime(cache) {} }
-        if !pending.isEmpty {
+        if !pending.isEmpty && !Interruptions.requested {
+            do {
             var cachedLane: Lane?
             var cacheKey: String?
             var cacheMetadata: [String: String] = [:]
@@ -389,7 +451,13 @@ public enum Campaign {
                 try useColdArtifacts(reason: "build-failed")
                 build = try buildBaseline()
             }
-            guard build.success else { throw TMTError("Baseline build failed: \(build.brief)") }
+            guard build.success else {
+                if Interruptions.requested { throw TMTError("Interrupted during baseline build") }
+                if build.timedOut {
+                    throw TMTError("Baseline build timed out after \(formatSeconds(config.buildTimeout)) (pass --build-timeout <SECONDS> to increase): \(build.brief)")
+                }
+                throw TMTError("Baseline build failed: \(build.brief)")
+            }
             stageBaseline()
             var suite = try testBaseline()
             if suite.state != .passed, stats.buildCache == "hit" {
@@ -397,18 +465,31 @@ public enum Campaign {
                 if suite.state == .unconfirmed, !Interruptions.requested {
                     try useColdArtifacts(reason: "test-unconfirmed")
                     let build = try buildBaseline()
-                    guard build.success else { throw TMTError("Baseline build failed: \(build.brief)") }
+                    guard build.success else {
+                        if Interruptions.requested { throw TMTError("Interrupted during baseline build") }
+                        if build.timedOut {
+                            throw TMTError("Baseline build timed out after \(formatSeconds(config.buildTimeout)) (pass --build-timeout <SECONDS> to increase): \(build.brief)")
+                        }
+                        throw TMTError("Baseline build failed: \(build.brief)")
+                    }
                     stageBaseline()
                     suite = try testBaseline()
                 }
             }
-            guard suite.state == .passed else { throw TMTError("Baseline tests did not pass or no tests executed: \(suite.detail)") }
+            guard suite.state == .passed else {
+                if Interruptions.requested { throw TMTError("Interrupted during baseline tests") }
+                if suite.state == .timedOut {
+                    throw TMTError("Baseline tests timed out after \(formatSeconds(initialTimeout)) (pass --timeout <SECONDS> to increase): \(suite.detail)")
+                }
+                throw TMTError("Baseline tests did not pass or no tests executed: \(suite.detail)")
+            }
             if config.timeout == nil {
                 let adaptive = max(10.0, min(120.0, 5.0 + 5.0 * lastBaselineTestSeconds))
                 backend = Backend(swift: backend.swift, xcode: backend.xcode, filter: backend.filter,
-                                  buildTimeout: backend.buildTimeout, testTimeout: adaptive,
+                                  buildTimeout: backend.buildTimeout, testTimeout: adaptive, killGrace: backend.killGrace,
                                   buildJobs: backend.buildJobs, swiftBuildSystem: backend.swiftBuildSystem,
-                                  xcrun: backend.xcrun, buildLog: backend.buildLog, heartbeatInterval: backend.heartbeatInterval)
+                                  xcrun: backend.xcrun, buildLog: backend.buildLog, heartbeatInterval: backend.heartbeatInterval,
+                                  escalations: escalations)
             }
             if staged {
                 do { try cache?.publish() }
@@ -537,11 +618,17 @@ public enum Campaign {
                                     if Interruptions.requested { probeOK = false; break }
                                     let probeDir = try traceDirectory(in: shared)
                                     probeDirs.append(probeDir)
-                                    let probeRun = try telemetry.measure("shared-reachability-probe") {
-                                        let env = traceEnvironment(for: probeDir)
-                                        defer { finishTraceRun() }
-                                        return try backend.test(shared, environment: env,
-                                                                onlyTests: [testID], xcodeFilterMap: xcodeFilterMap)
+                                    let probeRun: TestResult
+                                    do {
+                                        probeRun = try telemetry.measure("shared-reachability-probe") {
+                                            let env = traceEnvironment(for: probeDir)
+                                            defer { finishTraceRun() }
+                                            return try backend.test(shared, environment: env,
+                                                                    onlyTests: [testID], xcodeFilterMap: xcodeFilterMap)
+                                        }
+                                    } catch {
+                                        if Interruptions.requested { probeOK = false; break }
+                                        throw error
                                     }
                                     guard probeRun.state == .passed, probeRun.inventory == [testID] else {
                                         probeOK = false
@@ -632,8 +719,9 @@ public enum Campaign {
                                     finding = Finding(item, .inputGap, "observed", detail, reachedTests: siteReachedTests)
                                 } else if config.deterministic, !observations.events.isEmpty, !observations.reached(variant.site) {
                                     let isComparison = item.schema?.resolvedKind == .comparison
+                                    let target = isComparison ? "comparison" : "expression"
                                     finding = Finding(item, .unreached, "observed",
-                                                      isComparison ? "No test reached this comparison." : "No test reached this expression.",
+                                                      "No test reached this \(target) (observed only; not replayed). If this code runs in a child process or without trace inheritance, verify with --conventional or --audit.",
                                                       reachedTests: [])
                                 } else {
                                     var resolved: Finding? = nil
@@ -647,10 +735,19 @@ public enum Campaign {
                                         stats.mutationReplays += 1
                                         stats.narrowedReplays = (stats.narrowedReplays ?? 0) + 1
                                         var narrowWriteError = false
-                                        let narrowResult = try telemetry.measure("shared-narrow-replay") {
-                                            defer { narrowWriteError = finishTraceRun() }
-                                            return try backend.test(shared, environment: narrowEnv, onlyTests: reachedList,
-                                                                    xcodeFilterMap: xcodeFilterMap)
+                                        let narrowResult: TestResult
+                                        do {
+                                            narrowResult = try telemetry.measure("shared-narrow-replay") {
+                                                defer { narrowWriteError = finishTraceRun() }
+                                                return try backend.test(shared, environment: narrowEnv, onlyTests: reachedList,
+                                                                        xcodeFilterMap: xcodeFilterMap)
+                                            }
+                                        } catch {
+                                            if Interruptions.requested {
+                                                fallback.append(item)
+                                                continue
+                                            }
+                                            throw error
                                         }
                                         let narrowEvidence = Observations(path: narrowTrace)
                                         let narrowActivated = narrowEvidence.activated(variant.selector)
@@ -680,17 +777,25 @@ public enum Campaign {
                                         stats.mutationReplays += 1
                                         var replayWriteError = false
                                         let result: TestResult
-                                        if let direct {
-                                            stats.directReplays += 1
-                                            result = try telemetry.measure("shared-replay") {
-                                                defer { replayWriteError = finishTraceRun() }
-                                                return try direct.test(environment: environment)
+                                        do {
+                                            if let direct {
+                                                stats.directReplays += 1
+                                                result = try telemetry.measure("shared-replay") {
+                                                    defer { replayWriteError = finishTraceRun() }
+                                                    return try direct.test(environment: environment)
+                                                }
+                                            } else {
+                                                result = try telemetry.measure("shared-replay") {
+                                                    defer { replayWriteError = finishTraceRun() }
+                                                    return try backend.test(shared, environment: environment)
+                                                }
                                             }
-                                        } else {
-                                            result = try telemetry.measure("shared-replay") {
-                                                defer { replayWriteError = finishTraceRun() }
-                                                return try backend.test(shared, environment: environment)
+                                        } catch {
+                                            if Interruptions.requested {
+                                                fallback.append(item)
+                                                continue
                                             }
+                                            throw error
                                         }
                                         let evidence = Observations(path: active)
                                         let reached = observations.reached(variant.site)
@@ -745,9 +850,12 @@ public enum Campaign {
                     }
                 }
             }
+            } catch {
+                if !Interruptions.requested { throw error }
+            }
         }
 
-        if !pending.isEmpty {
+        if !pending.isEmpty && !Interruptions.requested {
             telemetry.phase("Evaluating \(pending.count) source candidates")
             let workerCount = config.xcode == nil ? min(max(config.jobs, 1), pending.count) : 1
             var lanes = reusableLane.map { [$0] } ?? []
@@ -759,18 +867,26 @@ public enum Campaign {
             let reasons = sourceReasons
             let oracleBackend = Backend(swift: backend.swift, xcode: backend.xcode, filter: backend.filter,
                                         buildTimeout: backend.buildTimeout, testTimeout: backend.testTimeout,
+                                        killGrace: backend.killGrace,
                                         buildJobs: max(1, config.jobs / workerCount), swiftBuildSystem: backend.swiftBuildSystem,
-                                        xcrun: backend.xcrun, buildLog: backend.buildLog, heartbeatInterval: backend.heartbeatInterval)
+                                        xcrun: backend.xcrun, buildLog: backend.buildLog, heartbeatInterval: backend.heartbeatInterval,
+                                        escalations: escalations)
             DispatchQueue.concurrentPerform(iterations: workers.count) { worker in
                 while let item = output.next() {
-                    guard !Interruptions.requested, let source = selection.sources[item.file] else {
-                        output.append(Finding(item, .error, "source-replay", "Interrupted or source snapshot missing"), ran: false)
+                    if Interruptions.requested {
+                        output.append(Finding(item, .error, "interrupted", "Interrupted before evaluation"), ran: false)
+                        continue
+                    }
+                    guard let source = selection.sources[item.file] else {
+                        output.append(Finding(item, .error, "source-replay", "Source snapshot missing"), ran: false)
                         continue
                     }
                     let candidateStarted = ContinuousClock.now
                     let result = sourceEdit(item, source: source, backend: oracleBackend,
                                             lane: workers[worker], inventory: inventory, telemetry: telemetry)
-                    let finding = config.audit ? reconcile(result, shared: preliminary[item.id]) : result
+                    let finding = (config.audit && result.evidence != "interrupted")
+                        ? reconcile(result, shared: preliminary[item.id])
+                        : result
                     let final = Finding(item, finding.status, finding.evidence, finding.detail,
                                         failedTests: finding.failedTests, reachedTests: finding.reachedTests,
                                         routeReason: reasons[item.id])
@@ -791,6 +907,10 @@ public enum Campaign {
             let routes = Dictionary(grouping: output.findings.compactMap(\.routeReason), by: { $0 }).mapValues(\.count)
             stats.sourceRoutes = routes.isEmpty ? nil : routes
             for finding in output.findings { byID[finding.candidate.id] = finding }
+        } else if !pending.isEmpty && Interruptions.requested {
+            for item in pending {
+                byID[item.id] = Finding(item, .error, "interrupted", "Interrupted before evaluation")
+            }
         }
         var reusedEdits = 0
         for (candidate, owner) in aliases {
@@ -802,11 +922,26 @@ public enum Campaign {
             reusedEdits += 1
         }
         if reusedEdits > 0 { stats.reusedEdits = (stats.reusedEdits ?? 0) + reusedEdits }
+        var unevaluatedCount = 0
         let findings = selection.candidates.map { item in
-            let finding = applyBaseline(byID[item.id] ?? Finding(item, .error, "campaign", "Candidate was not evaluated"), config: config)
+            let raw: Finding
+            if let existing = byID[item.id] {
+                raw = existing
+            } else if Interruptions.requested {
+                raw = Finding(item, .error, "interrupted", "Interrupted before evaluation")
+            } else {
+                raw = Finding(item, .error, "campaign", "Candidate was not evaluated")
+            }
+            if raw.status == .error && (raw.evidence == "interrupted" || raw.evidence == "campaign" || raw.evidence == "checkpoint-report") {
+                unevaluatedCount += 1
+            }
+            let finding = applyBaseline(raw, config: config)
             telemetry.complete(finding)
             return finding
         }
+        if Interruptions.requested { stats.interrupted = true }
+        if unevaluatedCount > 0 { stats.unevaluated = unevaluatedCount }
+        if escalations.count > 0 { stats.killGraceEscalations = escalations.count }
         stats.timing = telemetry.snapshot()
         let elapsed = started.duration(to: .now).components
         return Report(findings: findings, stats: stats,
@@ -888,7 +1023,11 @@ public enum Campaign {
                                  failedTests: suite.failedTests)
             }
         } catch {
-            result = Finding(item, .error, "source-replay", String(describing: error))
+            if Interruptions.requested {
+                result = Finding(item, .error, "interrupted", "Interrupted before evaluation")
+            } else {
+                result = Finding(item, .error, "source-replay", String(describing: error))
+            }
         }
         do { try source.text.write(to: file, atomically: true, encoding: .utf8) }
         catch { return Finding(item, .error, "restore-failed", String(describing: error)) }

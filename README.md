@@ -37,7 +37,7 @@ Tagged releases publish prebuilt binaries for macOS (`arm64`) and Linux (`x86_64
 
 ```sh
 # Download and install a prebuilt release tarball (example: macOS arm64)
-TAG="v0.5.0"
+TAG="v0.6.0"
 curl -fsSL "https://github.com/t-k/targeted-mutation-swift/releases/download/${TAG}/targeted-mutation-swift-${TAG}-macos-arm64.tar.gz" \
   | tar -xz -C ~/.local/bin targeted-mutation-swift
 targeted-mutation-swift --version
@@ -235,7 +235,7 @@ targeted-mutation-swift analyze . --replay-survivors before.jsonl --progress
 
 - **Line & file scoping:** Repeat `--lines` with `FILE`, `FILE:LINE`, or `FILE:START-END` relative to the project (unknown files and out-of-range line numbers fail fast with a diagnostic). Repeat `--include` and `--exclude` with project-relative globs (`*`, `**`, `?`). Unknown `--rule` / `--exclude-rule` names fail fast with spelling suggestions. Pass `--fail-on-empty` (or `fail_on_empty = true` in config) in CI to fail with exit `1` when no candidates are selected. SwiftPM source discovery uses `swift package describe --type json` in an isolated temporary scratch path (so it never contends with a parent SwiftPM `.build` lock); explicit `--include` globs can also opt test targets into mutation. Use `--workspace-root` when the package references local path dependencies in an enclosing directory.
 - **Survivor replay:** `--replay-survivors` accepts schema 1 JSON or JSONL reports, searches the full catalogue automatically, and composes with `--lines`, `--rule`, and `--shard`. Empty survivor sets run zero builds; stale candidate IDs fail before building with each stale candidate's original file, line, rule, and edit (pass `--allow-stale-survivors` to skip stale entries and evaluate the remaining valid candidates). Pass the original `--include` options if custom targets were included, and pass `--since` with `--undo-changes` again when replaying `pr-revert` candidates.
-- **Inline suppression:** Place `// tmt:ignore <reason>` on the mutated line or as a standalone comment on the line immediately above to suppress all rules on that line, or scope suppression to specific rules with `// tmt:ignore[comparison-boundary, integer-threshold] <reason>` (consecutive standalone directive lines above a statement are all checked; empty or unclosed brackets suppress nothing).
+- **Inline suppression:** Place `// tmt:ignore <reason>` on the mutated line or as a standalone comment on the line immediately above to suppress all rules on that line, or scope suppression to specific rules with `// tmt:ignore[comparison-boundary, integer-threshold] <reason>` (consecutive standalone directive lines above a statement are all checked). To avoid hiding killable mutants on the same line, narrow a selector by replacement (`// tmt:ignore[condition-constant:true] <reason>`, including bracketed replacements such as `// tmt:ignore[empty-array:[]] <reason>`), 1-based UTF-8 byte column matching `list`/`text`/`json` `column` (`// tmt:ignore[comparison-boundary@18] <reason>`), or both (`// tmt:ignore[comparison-boundary@18:>] <reason>`). Directives apply to mutations starting on that line (or immediately below a standalone comment line); unknown rule names, malformed brackets, and directives matching no candidates emit warnings in `stats.warnings` and text/progress/list stderr output (`pr-revert`-only directives are not flagged during non-diff scans).
 
 ### Xcode projects, workspaces, and XCUITest E2E (macOS / iOS Simulator)
 
@@ -270,10 +270,17 @@ targeted-mutation-swift analyze . --full --write-baseline mutation-baseline.json
 targeted-mutation-swift analyze . --full --baseline mutation-baseline.json \
   --shard 0/4 --checkpoint /tmp/mutation-shard-0.jsonl
 
-# Resume an interrupted shard (reuses completed verdicts when workspace, options, env, and toolchain match;
+# Resume an interrupted shard (reuses completed verdicts when workspace, options, env, and toolchain match,
+# and re-evaluates only unevaluated or previously incomplete candidates;
 # add --checkpoint-reset-on-mismatch to reset and start fresh if the fingerprint changed)
 targeted-mutation-swift analyze . --full --baseline mutation-baseline.json \
   --shard 0/4 --checkpoint /tmp/mutation-shard-0.jsonl --resume
+
+# Render a report directly from a saved checkpoint without building or running tests
+# (pass the same scope/shard/baseline options used when creating the checkpoint)
+targeted-mutation-swift analyze . --full --baseline mutation-baseline.json \
+  --shard 0/4 --checkpoint /tmp/mutation-shard-0.jsonl \
+  --report-only --format json --out partial-report.json
 ```
 
 - **Diff & hunk reversion:** `--since <REV>` scopes candidates to added/modified lines in tracked files plus untracked matching files (when combined with `--lines`, the Git diff and `--lines` must overlap on an edited line). Adding `--undo-changes` synthesizes `pr-revert` candidates that restore each changed Git hunk in discovered present tracked Swift files to `<REV>` independently (deleted and untracked files do not emit `pr-revert` candidates).
@@ -355,8 +362,9 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | `--swift <PATH>` | SwiftPM driver executable (overrides `TMT_SWIFT_DRIVER` and platform default) |
 | `--swift-build-system <SYSTEM>` | Pass `--build-system native` or `--build-system swiftbuild` to SwiftPM |
 | `-j, --jobs <N>` | Concurrency budget `1...64` for SwiftPM builds and isolated source workers (default: `min(4, cores)`) |
-| `--timeout <SECONDS>` | Per-test-run timeout in `(0, 86400]`s (default: adaptive `clamp(5s + 5×baseline, 10s...120s)`, `120s` for baseline) |
-| `--build-timeout <SECONDS>` | Per-build timeout in `(0, 86400]`s (default: `600`) |
+| `--timeout <SECONDS>` | Per-test-run timeout in `(0, 86400]`s (default: adaptive `clamp(5s + 5×baseline, 10s...120s)`, `120s` for baseline; baseline timeouts report this flag) |
+| `--build-timeout <SECONDS>` | Per-build timeout in `(0, 86400]`s (default: `600`; baseline build timeouts report this flag) |
+| `--kill-grace <SECONDS>` | SIGTERM grace period in `[0, 300]`s before escalating to `SIGKILL` on timeout or interrupt (default: `0`; also `kill_grace` in config; escalations are counted in `stats.killGraceEscalations`). Note: Swift test processes exit immediately on `SIGTERM` unless your test helper installs a signal handler for cleanup |
 | `--build-cache <PATH>` | Trusted directory disjoint from `--workspace-root` for reusing validated SwiftPM or Xcode baseline build artifacts |
 | `--build-log <PATH>` | Save full build command outputs (with phase headers) to `<PATH>` |
 
@@ -367,9 +375,10 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | `--baseline <PATH>` | Suppress gap findings whose candidate IDs appear in `<PATH>` (structured schema 1 baseline with optional `reason`, legacy JSON ID array, or prior JSON report) |
 | `--write-baseline <PATH>` | Atomically write current gap and baseline-suppressed candidates as a structured schema 1 baseline (`id`, `file`, `line`, `rule`, `before`, `after`, `reason` — includes source snippets `before`/`after`), preserving existing non-empty `reason` entries. When scoped (`--lines`, `--rule`, `--include`, `--since`, etc.), out-of-scope entries in an existing file are preserved by default; unscoped 0-candidate runs refuse to clear a non-empty baseline unless `--replace-baseline` is passed |
 | `--replace-baseline` | With `--write-baseline`, replace an existing baseline file entirely instead of merging out-of-scope entries |
-| `--checkpoint <PATH>` | Persist completed non-incomplete verdicts to a locked journal file (use one file per shard) |
-| `--resume` | Reuse verdicts from `--checkpoint <PATH>` when snapshot, candidates, options, env, and toolchain match |
+| `--checkpoint <PATH>` | Persist completed non-incomplete verdicts to a locked journal file (use one file per shard); interrupted runs still emit partial reports with `stats.interrupted` and `stats.unevaluated` |
+| `--resume` | Reuse completed verdicts from `--checkpoint <PATH>` when snapshot, candidates, options, env, and toolchain match, re-evaluating only unevaluated or previously incomplete candidates |
 | `--checkpoint-reset-on-mismatch` | With `--resume`, truncate and restart a valid non-hard-linked `--checkpoint` cleanly instead of exiting `1` when the campaign fingerprint no longer matches (also `checkpoint_reset_on_mismatch` in config; ignored when `--resume` is not passed via config) |
+| `--report-only` | With `--checkpoint <PATH>`, render a report from saved verdicts plus unevaluated entries without building or running tests |
 | `--format <text\|json\|jsonl\|sarif\|markdown\|html>` | Primary output format (default: `text`) |
 | `--min-score <PERCENT>` | Require `killed / (killed + unsuppressed gaps) * 100 >= PERCENT` (`0...100`) to exit `0` |
 | `--out <PATH>` | Write the primary formatted report atomically to `<PATH>` instead of stdout |

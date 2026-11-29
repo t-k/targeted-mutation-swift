@@ -28,10 +28,20 @@ public enum ProjectSupport {
             )
         }
         guard isDirectory.boolValue else {
-            throw TMTError(
-                "Project path is not a directory: \(project.path). " +
+            var message = "Project path is not a directory: \(project.path). " +
                 "Pass a directory containing Package.swift or an Xcode project or workspace."
-            )
+            if let ancestor = findAncestorSwiftPackage(from: project.deletingLastPathComponent(), includeSelf: true),
+               let rel = Workspace.relative(Workspace.canonical(project), to: Workspace.canonical(ancestor)),
+               !rel.isEmpty {
+                let parentArg = quoteForShell(ancestor.path)
+                let relArg = quoteForShell(rel)
+                if project.pathExtension == "swift" {
+                    message += " This file is inside a Swift package at \(ancestor.path); run:\n  targeted-mutation-swift analyze \(parentArg) --lines \(relArg)"
+                } else {
+                    message += " This path is inside a Swift package at \(ancestor.path); run:\n  targeted-mutation-swift analyze \(parentArg)"
+                }
+            }
+            throw TMTError(message)
         }
         let manifestURL = project.appendingPathComponent("Package.swift")
         if isRegularFile(at: manifestURL) {
@@ -46,11 +56,20 @@ public enum ProjectSupport {
     ) -> String {
         let xcodeContainers = findXcodeContainers(in: project)
         let nestedPackages = findNestedSwiftPackages(in: project)
+        let ancestorPackage = findAncestorSwiftPackage(from: project)
 
         var sentences: [String] = [
             "No Package.swift at \(project.path).",
             "targeted-mutation-swift analyzes Swift sources in SwiftPM packages and Xcode projects or workspaces."
         ]
+
+        if let ancestor = ancestorPackage,
+           let rel = Workspace.relative(Workspace.canonical(project), to: Workspace.canonical(ancestor)),
+           !rel.isEmpty {
+            let parentArg = quoteForShell(ancestor.path)
+            let globArg = quoteForShell("\(rel)/**/*.swift")
+            sentences.append("This directory is inside a Swift package at \(ancestor.path); run:\n  targeted-mutation-swift analyze \(parentArg) --include \(globArg)")
+        }
 
         if let first = xcodeContainers.first {
             if supportsXcode {
@@ -77,6 +96,22 @@ public enum ProjectSupport {
         }
 
         return sentences.joined(separator: " ")
+    }
+
+    static func findAncestorSwiftPackage(from directory: URL, includeSelf: Bool = false, maxAscent: Int = 10) -> URL? {
+        var current = Workspace.canonical(directory)
+        if includeSelf, isRegularFile(at: current.appendingPathComponent("Package.swift")) {
+            return current
+        }
+        for _ in 0..<maxAscent {
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            current = parent
+            if isRegularFile(at: current.appendingPathComponent("Package.swift")) {
+                return current
+            }
+        }
+        return nil
     }
 
     static func findXcodeContainers(in project: URL) -> [String] {

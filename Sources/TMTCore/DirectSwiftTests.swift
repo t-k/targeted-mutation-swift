@@ -9,6 +9,8 @@ struct DirectSwiftTests {
     private let invocations: [Invocation]
     private let lane: Lane
     private let timeout: Double
+    private let killGrace: Double
+    private let escalations: EscalationCounter
 
     static func validated(backend: Backend, lane: Lane, expected: [String]) throws -> DirectSwiftTests? {
         guard backend.filter == nil,
@@ -38,7 +40,8 @@ struct DirectSwiftTests {
             return runs
         }
         #endif
-        let direct = DirectSwiftTests(invocations: commands, lane: lane, timeout: backend.testTimeout)
+        let direct = DirectSwiftTests(invocations: commands, lane: lane, timeout: backend.testTimeout,
+                                      killGrace: backend.killGrace, escalations: backend.escalations)
         let control = try direct.test(environment: [:])
         return control.state == .passed && control.inventory == expected ? direct : nil
     }
@@ -61,7 +64,8 @@ struct DirectSwiftTests {
                 return TestResult(state: .timedOut, inventory: [], failedTests: [], detail: "Replay deadline exceeded")
             }
             let result = try ProcessRunner().run(command.executable, command.arguments, at: targetLane.project,
-                                                 timeout: remaining, environment: environment)
+                                                 timeout: remaining, killGrace: killGrace, escalations: escalations,
+                                                 environment: environment)
             let decoded = TestResult.parse(result)
             // A separate invocation for an unused framework or bundle can legitimately run zero tests.
             if decoded.state == .unconfirmed && result.success && decoded.inventory.isEmpty,

@@ -9,11 +9,13 @@ typedef struct {
     int signal;
     int timed_out;
     int output_exceeded;
+    int sigkill_escalated;
 } TMTProcessResult;
 
 void tmt_install_interrupt_handlers(void);
 int tmt_interrupted(void);
 int tmt_clone_file(const char *source, const char *destination);
 TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *const envp[],
-                                 const char *directory, const char *output, uint64_t timeout_ms);
+                                 const char *directory, const char *output, uint64_t timeout_ms,
+                                 uint64_t kill_grace_ms);
 #endif

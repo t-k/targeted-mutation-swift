@@ -26,6 +26,7 @@ public struct ProjectConfig: Sendable, Equatable {
     public var jobs: Int?
     public var timeout: Double?
     public var buildTimeout: Double?
+    public var killGrace: Double?
     public var buildCache: String?
     public var baseline: String?
     public var checkpointResetOnMismatch: Bool?
@@ -196,6 +197,10 @@ public struct ProjectConfig: Sendable, Equatable {
                 let t = try doubleVal(value, key)
                 guard t.isFinite, t > 0, t <= 86_400 else { throw TMTError("Config key 'build_timeout' expects seconds in (0, 86400]") }
                 config.buildTimeout = t
+            case "kill_grace":
+                let t = try doubleVal(value, key)
+                guard t.isFinite, t >= 0, t <= 300 else { throw TMTError("Config key 'kill_grace' expects seconds in [0, 300]") }
+                config.killGrace = t
             case "build_cache": config.buildCache = try string(value, key)
             case "baseline": config.baseline = try string(value, key)
             case "checkpoint_reset_on_mismatch": config.checkpointResetOnMismatch = try bool(value, key)
@@ -210,7 +215,7 @@ public struct ProjectConfig: Sendable, Equatable {
                 config.minScore = s
             case "fail_on_empty": config.failOnEmpty = try bool(value, key)
             default:
-                throw TMTError("Unknown configuration key: '\(key)'")
+                throw TMTError("Unknown configuration key: '\(key)' (targeted-mutation-swift \(TMTVersion.current))")
             }
         }
         return config

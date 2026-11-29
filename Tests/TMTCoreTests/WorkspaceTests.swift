@@ -475,6 +475,7 @@ import Testing
 
     do {
         let j1 = try Journal(url: cp, key: key1, resume: false)
+        defer { j1.closeJournal() }
         #expect(j1.resetOccurred == false)
         try j1.record(Finding(candidate, .killed, "replayed"))
     }
@@ -487,6 +488,7 @@ import Testing
     // Mismatch with reset truncates, writes new header, and records fresh verdicts.
     do {
         let j2 = try Journal(url: cp, key: key2, resume: true, resetOnMismatch: true)
+        defer { j2.closeJournal() }
         #expect(j2.resetOccurred == true)
         #expect(j2.restored.isEmpty)
         try j2.record(Finding(candidate, .inputGap, "observed"))
@@ -495,6 +497,7 @@ import Testing
     // Subsequent resume with matching new key restores the new verdict.
     do {
         let j3 = try Journal(url: cp, key: key2, resume: true, resetOnMismatch: true)
+        defer { j3.closeJournal() }
         #expect(j3.resetOccurred == false)
         #expect(j3.restored[candidate.id]?.status == .inputGap)
     }

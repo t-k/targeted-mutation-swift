@@ -3,14 +3,34 @@ internal import SwiftOperators
 internal import SwiftParser
 internal import SwiftSyntax
 
-struct IgnoreDirective {
-    let rules: Set<String>?
+struct IgnoreSelector: Hashable, Sendable {
+    let rule: String
+    let column: Int?
+    let after: String?
+
+    func matches(rule: String, column: Int, after: String) -> Bool {
+        guard self.rule == rule else { return false }
+        if let expectedColumn = self.column, expectedColumn != column {
+            return false
+        }
+        if let expectedAfter = self.after, expectedAfter != after {
+            return false
+        }
+        return true
+    }
+}
+
+struct IgnoreDirective: Sendable {
+    let id: Int
+    let line: Int
+    let selectors: [IgnoreSelector]?
     let reason: String
     let standalone: Bool
+    let warnings: [String]
 
-    func matches(_ rule: String) -> Bool {
-        guard let rules else { return true }
-        return rules.contains(rule)
+    func matches(rule: String, column: Int, after: String) -> Bool {
+        guard let selectors else { return true }
+        return selectors.contains { $0.matches(rule: rule, column: column, after: after) }
     }
 }
 
@@ -97,6 +117,10 @@ public enum Scanner {
     }
 
     public static func scan(file: String, source: String, full: Bool, excludeMessageStrings: Bool = false) throws -> [Candidate] {
+        try scanWithDiagnostics(file: file, source: source, full: full, excludeMessageStrings: excludeMessageStrings).candidates
+    }
+
+    public static func scanWithDiagnostics(file: String, source: String, full: Bool, excludeMessageStrings: Bool = false) throws -> (candidates: [Candidate], warnings: [String]) {
         let tree = Parser.parse(source: source)
         guard !tree.hasError else { throw TMTError("SwiftSyntax could not parse \(file)") }
         let visitor = Catalogue(tree: tree, file: file, source: source, full: full)
@@ -105,16 +129,18 @@ public enum Scanner {
         let sorted = visitor.candidates.sorted {
             ($0.start, $0.end, $0.rule, $0.after) < ($1.start, $1.end, $1.rule, $1.after)
         }
-        return excludeMessageStrings ? sorted.filter { !$0.isMessageString } : sorted
+        let filtered = excludeMessageStrings ? sorted.filter { !$0.isMessageString } : sorted
+        return (filtered, visitor.collectIgnoreWarnings())
     }
 
-    static func ignoreDirectives(in source: String) -> [Int: [IgnoreDirective]] {
+    static func ignoreDirectives(in source: String, file: String = "<source>") -> [Int: [IgnoreDirective]] {
         let tree = Parser.parse(source: source)
-        return ignoreDirectives(in: tree, map: SourceMap(source))
+        return ignoreDirectives(in: tree, map: SourceMap(source), file: file)
     }
 
-    static func ignoreDirectives(in tree: SourceFileSyntax, map: SourceMap) -> [Int: [IgnoreDirective]] {
+    static func ignoreDirectives(in tree: SourceFileSyntax, map: SourceMap, file: String = "<source>") -> [Int: [IgnoreDirective]] {
         var directives: [Int: [IgnoreDirective]] = [:]
+        var nextID = 0
         for token in tree.tokens(viewMode: .sourceAccurate) {
             for (trivia, start) in [(token.leadingTrivia, token.position.utf8Offset),
                                     (token.trailingTrivia, token.endPositionBeforeTrailingTrivia.utf8Offset)] {
@@ -124,37 +150,78 @@ public enum Scanner {
                     switch piece {
                     case .lineComment(let comment), .blockComment(let comment):
                         if let range = comment.range(of: "tmt:ignore") {
-                            var tail = String(comment[range.upperBound...])
-                            if tail.hasSuffix("*/") { tail.removeLast(2) }
-                            let rules: Set<String>?
-                            let rawReason: String
-                            if tail.hasPrefix("[") {
-                                if let close = tail.firstIndex(of: "]") {
-                                    let inner = tail[tail.index(after: tail.startIndex)..<close]
-                                    let parsed = inner.split(separator: ",")
-                                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                                        .filter { !$0.isEmpty }
-                                    rules = Set(parsed)
-                                    rawReason = String(tail[tail.index(after: close)...])
-                                } else {
-                                    // Unclosed rule bracket: fail safe by matching no rules.
-                                    rules = []
-                                    rawReason = ""
-                                }
-                            } else {
-                                rules = nil
-                                rawReason = tail
-                            }
-                            let reason = rawReason.trimmingCharacters(in: .whitespacesAndNewlines)
                             let startLocation = map.location(offset)
                             let endOffset = offset + length
                             let endLocation = map.location(max(offset, endOffset - 1))
+                            var tail = String(comment[range.upperBound...])
+                            if tail.hasSuffix("*/") { tail.removeLast(2) }
+                            let selectors: [IgnoreSelector]?
+                            let rawReason: String
+                            var warnings: [String] = []
+                            if tail.hasPrefix("[") {
+                                if let close = matchingBracketIndex(in: tail) {
+                                    let inner = tail[tail.index(after: tail.startIndex)..<close]
+                                    let parsedTokens = splitTopLevelCommas(inner)
+                                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                        .filter { !$0.isEmpty }
+                                    if parsedTokens.isEmpty {
+                                        warnings.append("Empty rule list in tmt:ignore at \(file):\(endLocation.line); directive suppresses nothing.")
+                                        selectors = []
+                                    } else {
+                                        var built: [IgnoreSelector] = []
+                                        for item in parsedTokens {
+                                            let colonSplit = item.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+                                            let head = String(colonSplit[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+                                            let afterValue: String? = colonSplit.count == 2
+                                                ? String(colonSplit[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+                                                : nil
+                                            let atSplit = head.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)
+                                            let ruleName = String(atSplit[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+                                            var colValue: Int? = nil
+                                            if atSplit.count == 2 {
+                                                let colRaw = String(atSplit[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+                                                guard let parsedCol = Int(colRaw), parsedCol > 0 else {
+                                                    warnings.append("Invalid column selector in tmt:ignore '\(item)' at \(file):\(endLocation.line).")
+                                                    continue
+                                                }
+                                                colValue = parsedCol
+                                            }
+                                            guard !ruleName.isEmpty else {
+                                                warnings.append("Missing rule name in tmt:ignore '\(item)' at \(file):\(endLocation.line).")
+                                                continue
+                                            }
+                                            if !knownRules.contains(ruleName) {
+                                                if let suggestion = closestRule(to: ruleName, in: knownRules) {
+                                                    warnings.append("Unknown rule '\(ruleName)' in tmt:ignore at \(file):\(endLocation.line). Did you mean '\(suggestion)'?")
+                                                } else {
+                                                    warnings.append("Unknown rule '\(ruleName)' in tmt:ignore at \(file):\(endLocation.line).")
+                                                }
+                                            }
+                                            built.append(IgnoreSelector(rule: ruleName, column: colValue, after: afterValue))
+                                        }
+                                        selectors = built
+                                    }
+                                    rawReason = String(tail[tail.index(after: close)...])
+                                } else {
+                                    // Unclosed rule bracket: fail safe by matching no rules.
+                                    warnings.append("Unclosed '[' in tmt:ignore at \(file):\(endLocation.line); directive suppresses nothing.")
+                                    selectors = []
+                                    rawReason = ""
+                                }
+                            } else {
+                                selectors = nil
+                                rawReason = tail
+                            }
+                            let reason = rawReason.trimmingCharacters(in: .whitespacesAndNewlines)
                             let beforeBlank = map.bytes[map.starts[startLocation.line - 1]..<offset].allSatisfy { $0 == 32 || $0 == 9 }
                             let lineEnd = endLocation.line < map.starts.count ? map.starts[endLocation.line] - 1 : map.bytes.count
                             let afterBlank = endOffset >= lineEnd ||
                                 map.bytes[endOffset..<lineEnd].allSatisfy { $0 == 32 || $0 == 9 || $0 == 13 }
                             let standalone = beforeBlank && afterBlank
-                            let directive = IgnoreDirective(rules: rules, reason: reason.isEmpty ? "tmt:ignore" : reason, standalone: standalone)
+                            nextID += 1
+                            let directive = IgnoreDirective(id: nextID, line: endLocation.line, selectors: selectors,
+                                                            reason: reason.isEmpty ? "tmt:ignore" : reason,
+                                                            standalone: standalone, warnings: warnings)
                             directives[endLocation.line, default: []].append(directive)
                         }
                     default: break
@@ -166,18 +233,61 @@ public enum Scanner {
         return directives
     }
 
-    static func suppression(atLine line: Int, rule: String, directives: [Int: [IgnoreDirective]]) -> String? {
-        if let sameLine = directives[line]?.first(where: { $0.matches(rule) }) {
-            return sameLine.reason
+    private static func splitTopLevelCommas(_ text: Substring) -> [String] {
+        var result: [String] = []
+        var depth = 0
+        var start = text.startIndex
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if ch == "[" || ch == "(" || ch == "{" { depth += 1 }
+            else if (ch == "]" || ch == ")" || ch == "}") && depth > 0 { depth -= 1 }
+            else if ch == "," && depth == 0 {
+                result.append(String(text[start..<idx]))
+                start = text.index(after: idx)
+            }
+            idx = text.index(after: idx)
+        }
+        result.append(String(text[start..<text.endIndex]))
+        return result
+    }
+
+    private static func matchingBracketIndex(in text: String) -> String.Index? {
+        var depth = 0
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if ch == "[" { depth += 1 }
+            else if ch == "]" {
+                depth -= 1
+                if depth == 0 { return idx }
+            }
+            idx = text.index(after: idx)
+        }
+        return nil
+    }
+
+    static func suppressionMatch(atLine line: Int, column: Int = 0,
+                                 rule: String, after: String = "",
+                                 directives: [Int: [IgnoreDirective]]) -> (id: Int, reason: String)? {
+        if let sameLine = directives[line]?.first(where: { $0.matches(rule: rule, column: column, after: after) }) {
+            return (sameLine.id, sameLine.reason)
         }
         var prev = line - 1
         while prev >= 1, let list = directives[prev], !list.isEmpty, list.allSatisfy(\.standalone) {
-            if let matched = list.first(where: { $0.matches(rule) }) {
-                return matched.reason
+            if let matched = list.first(where: { $0.matches(rule: rule, column: column, after: after) }) {
+                return (matched.id, matched.reason)
             }
             prev -= 1
         }
         return nil
+    }
+
+    static func suppression(atLine line: Int, column: Int = 0,
+                            rule: String, after: String = "",
+                            directives: [Int: [IgnoreDirective]]) -> String? {
+        suppressionMatch(atLine: line, column: column,
+                         rule: rule, after: after, directives: directives)?.reason
     }
 }
 
@@ -206,6 +316,7 @@ private final class Catalogue: SyntaxVisitor {
     private let map: SourceMap
     private let full: Bool
     private let directives: [Int: [IgnoreDirective]]
+    private var matchedDirectiveIDs: Set<Int> = []
     private var occurrences: [String: Int] = [:]
     private var supplemental: [(ParityEdit, Syntax, SchemaSite?)] = []
     private var continuationSites: [SyntaxIdentifier: Set<SyntaxIdentifier>] = [:]
@@ -215,8 +326,23 @@ private final class Catalogue: SyntaxVisitor {
         self.file = file
         map = SourceMap(source)
         self.full = full
-        self.directives = Scanner.ignoreDirectives(in: tree, map: map)
+        self.directives = Scanner.ignoreDirectives(in: tree, map: map, file: file)
         super.init(viewMode: .sourceAccurate)
+    }
+
+    func collectIgnoreWarnings() -> [String] {
+        var out: [String] = []
+        let ordered = directives.values.flatMap { $0 }.sorted { ($0.line, $0.id) < ($1.line, $1.id) }
+        for directive in ordered {
+            out.append(contentsOf: directive.warnings)
+            guard directive.warnings.isEmpty, !matchedDirectiveIDs.contains(directive.id) else { continue }
+            if let selectors = directive.selectors, !selectors.isEmpty {
+                if selectors.allSatisfy({ $0.rule == "pr-revert" }) { continue }
+                if !full, selectors.allSatisfy({ !Scanner.defaultRules.contains($0.rule) }) { continue }
+            }
+            out.append("tmt:ignore at \(file):\(directive.line) did not match any mutation candidate.")
+        }
+        return out
     }
 
     private func range(_ node: some SyntaxProtocol) -> Range<Int> {
@@ -241,7 +367,10 @@ private final class Catalogue: SyntaxVisitor {
         let key = fingerprint([file, lexicalScope(context), rule, before, after, anchor])
         let n = occurrences[key, default: 0]
         occurrences[key] = n + 1
-        let suppression = Scanner.suppression(atLine: start.line, rule: rule, directives: directives)
+        let matched = Scanner.suppressionMatch(atLine: start.line, column: start.byte,
+                                               rule: rule, after: after, directives: directives)
+        if let matched { matchedDirectiveIDs.insert(matched.id) }
+        let suppression = matched?.reason
         candidates.append(Candidate(id: fingerprint([key, String(n)]), file: file,
             line: start.line, column: start.byte, utf16Column: start.utf16,
             endLine: end.line, endUTF16Column: end.utf16, rule: rule, before: before, after: after,

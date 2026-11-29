@@ -1,5 +1,9 @@
 import Foundation
 
+public enum TMTVersion {
+    public static let current = "0.6.0"
+}
+
 public struct TMTError: Error, CustomStringConvertible, Sendable {
     public let description: String
     public init(_ description: String) { self.description = description }
@@ -228,6 +232,10 @@ public struct RunStats: Codable, Sendable {
     public internal(set) var buildCacheDetail: String?
     public internal(set) var staleReplayIDs: [String]?
     public internal(set) var emptyScopeReason: String?
+    public internal(set) var warnings: [String]?
+    public internal(set) var interrupted: Bool?
+    public internal(set) var unevaluated: Int?
+    public internal(set) var killGraceEscalations: Int?
 }
 
 public struct ReplayCandidateSummary: Equatable, Sendable {
@@ -279,7 +287,7 @@ public struct Report: Codable, Sendable {
     }
 
     public var exitCode: Int32 {
-        if findings.contains(where: { $0.status.incomplete }) { return 3 }
+        if stats.interrupted == true || findings.contains(where: { $0.status.incomplete }) { return 3 }
         if let minScore {
             if let score = mutationScore, score < minScore { return 2 }
             return 0

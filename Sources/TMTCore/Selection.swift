@@ -96,7 +96,7 @@ struct Scope {
             guard changed.contains(source.path) else { continue }
             let diff = try git(["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--unified=0", ref, "--", source.path])
             let map = SourceMap(source.text)
-            let directives = undo ? Scanner.ignoreDirectives(in: source.text) : [:]
+            let directives = undo ? Scanner.ignoreDirectives(in: source.text, file: source.path) : [:]
             let before = undo ? SourceMap(try git(["show", "\(ref):\(prefix)\(source.path)"], allowFailure: true)) : nil
             for rawBytes in diff.utf8.split(separator: 10) {
                 let trimmed = rawBytes.last == 13 ? rawBytes.dropLast() : rawBytes
@@ -114,7 +114,8 @@ struct Scope {
                 let new = map.text(newRange)
                 let start = map.location(newRange.lowerBound)
                 let end = map.location(newRange.upperBound)
-                let suppression = Scanner.suppression(atLine: start.line, rule: "pr-revert", directives: directives)
+                let suppression = Scanner.suppression(atLine: start.line, column: start.byte,
+                                                      rule: "pr-revert", after: old, directives: directives)
                 reverts.append(Candidate(id: fingerprint([source.path, "pr-revert", String(newLine), new, old]),
                     file: source.path, line: start.line, column: start.byte, utf16Column: start.utf16,
                     endLine: end.line, endUTF16Column: end.utf16, rule: "pr-revert", before: new, after: old,
@@ -143,6 +144,7 @@ struct Scope {
 final class Journal: @unchecked Sendable {
     private let handle: FileHandle
     private let lock = NSLock()
+    private var isClosed = false
     let restored: [String: Finding]
     let resetOccurred: Bool
 
@@ -161,7 +163,12 @@ final class Journal: @unchecked Sendable {
         }
         self.handle = handle
         var initialized = false
-        defer { if !initialized { try? handle.close() } }
+        defer {
+            if !initialized {
+                _ = flock(handle.fileDescriptor, LOCK_UN)
+                try? handle.close()
+            }
+        }
         let bytes = try handle.readToEnd() ?? Data()
         let header = Data(("tmt-swift-v1 " + key + "\n").utf8)
         if resume, !bytes.isEmpty {
@@ -201,6 +208,38 @@ final class Journal: @unchecked Sendable {
         initialized = true
     }
 
+    static func loadReadOnly(url: URL, key: String) throws -> [String: Finding] {
+        let descriptor = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else {
+            throw TMTError("Could not open checkpoint for --report-only: \(url.path)")
+        }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid() else {
+            close(descriptor)
+            throw TMTError("Checkpoint must be a regular file owned by the current user: \(url.path)")
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        guard flock(handle.fileDescriptor, LOCK_SH | LOCK_NB) == 0 else {
+            try? handle.close()
+            throw TMTError("Checkpoint is currently being written by another process: \(url.path)")
+        }
+        defer { _ = flock(handle.fileDescriptor, LOCK_UN); try? handle.close() }
+        let bytes = try handle.readToEnd() ?? Data()
+        let header = Data(("tmt-swift-v1 " + key + "\n").utf8)
+        guard !bytes.isEmpty else {
+            throw TMTError("Checkpoint file is empty: \(url.path)")
+        }
+        guard bytes.starts(with: header) else {
+            throw TMTError("Checkpoint does not match the workspace, toolchain, or options: \(url.path)")
+        }
+        let end = (bytes.lastIndex(of: 10) ?? 0) + 1
+        let decoded = try bytes[header.count..<end].split(separator: 10).map {
+            try JSONDecoder().decode(Finding.self, from: Data($0))
+        }
+        return Dictionary(decoded.filter { !$0.status.incomplete }.map { ($0.candidate.id, $0) },
+                          uniquingKeysWith: { _, last in last })
+    }
+
     private static func hasValidCheckpointHeader(_ bytes: Data) -> Bool {
         guard let newline = bytes.firstIndex(of: 10),
               let firstLine = String(data: bytes[..<newline], encoding: .utf8) else {
@@ -212,7 +251,18 @@ final class Journal: @unchecked Sendable {
         return key.count == 32 && key.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
-    deinit { try? handle.close() }
+    func closeJournal() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed else { return }
+        isClosed = true
+        _ = flock(handle.fileDescriptor, LOCK_UN)
+        try? handle.close()
+    }
+
+    deinit {
+        closeJournal()
+    }
 
     func record(_ finding: Finding) throws {
         guard !finding.status.incomplete else { return }

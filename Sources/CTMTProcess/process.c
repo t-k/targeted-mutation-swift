@@ -89,7 +89,7 @@ static void tracked_add(TrackedList *list, pid_t pid, const struct proc_bsdinfo 
     list->count += 1;
 }
 
-static void record_detached_descendants(pid_t parent, const struct proc_bsdinfo *parent_info, pid_t group, TrackedList *tracked) {
+static void record_descendants(pid_t parent, const struct proc_bsdinfo *parent_info, pid_t group, int include_same_group, TrackedList *tracked) {
     const int max_count = INT_MAX / (int)sizeof(pid_t);
     int count = proc_listchildpids(parent, NULL, 0);
     if (count <= 0 || count > max_count - 8) return;
@@ -103,10 +103,26 @@ static void record_detached_descendants(pid_t parent, const struct proc_bsdinfo 
         pid_t pid = children[index];
         struct proc_bsdinfo info;
         if (pid <= 0 || !process_info(pid, &info) || info.pbi_ppid != (uint32_t)parent) continue;
-        if (info.pbi_pgid != (uint32_t)group) tracked_add(tracked, pid, &info);
-        record_detached_descendants(pid, &info, group, tracked);
+        if (include_same_group || info.pbi_pgid != (uint32_t)group) tracked_add(tracked, pid, &info);
+        record_descendants(pid, &info, group, include_same_group, tracked);
     }
     free(children);
+}
+
+static void record_detached_descendants(pid_t parent, const struct proc_bsdinfo *parent_info, pid_t group, TrackedList *tracked) {
+    record_descendants(parent, parent_info, group, 0, tracked);
+}
+
+static int any_tracked_alive(const TrackedList *tracked) {
+    for (int i = 0; i < tracked->count; ++i) {
+        struct proc_bsdinfo actual;
+        if (process_info(tracked->items[i].pid, &actual) &&
+            actual.pbi_start_tvsec == tracked->items[i].start_sec &&
+            actual.pbi_start_tvusec == tracked->items[i].start_usec) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static void kill_tracked_detached(const TrackedList *tracked) {
@@ -153,7 +169,8 @@ static void kill_detached_descendants(pid_t parent, const struct proc_bsdinfo *p
 #endif
 
 TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *const envp[],
-                                 const char *directory, const char *output, uint64_t timeout_ms) {
+                                 const char *directory, const char *output, uint64_t timeout_ms,
+                                 uint64_t kill_grace_ms) {
     TMTProcessResult result = {0};
     if (interrupted) {
         result.error = EINTR;
@@ -209,6 +226,8 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
             int has_leader = process_info(child, &initial_leader);
             int poll_ticks = 0;
 #endif
+            int leader_reaped = 0;
+            int exited_during_grace = 0;
             for (;;) {
                 siginfo_t info = {0};
                 int pending = waitid(P_PID, child, &info, WEXITED | WNOHANG | WNOWAIT);
@@ -223,16 +242,78 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
                     if (exceeded) result.output_exceeded = 1;
                     else if (interrupted) result.error = EINTR;
                     else result.timed_out = 1;
+                    if (!exceeded && kill_grace_ms > 0) {
 #ifdef __APPLE__
-                    // SwiftPM can launch its test helper in a different group. Find it while the parent is still attached.
-                    kill(-child, SIGSTOP);
-                    struct proc_bsdinfo leader;
-                    if (process_info(child, &leader)) kill_detached_descendants(child, &leader, child);
-#else
-                    kill(-child, SIGTERM);
-                    struct timespec grace = {.tv_nsec = 100000000};
-                    nanosleep(&grace, NULL);
+                        if (has_leader && process_is_current(child, &initial_leader)) {
+                            record_descendants(child, &initial_leader, child, 1, &tracked);
+                        }
 #endif
+                        kill(-child, SIGTERM);
+                        uint64_t grace_start = elapsed_ms();
+                        int grace_ticks = 0;
+                        while (elapsed_ms() - grace_start < kill_grace_ms) {
+                            struct stat grace_stat;
+                            if (fstat(log, &grace_stat) == 0 && (uint64_t)grace_stat.st_size > max_output_bytes) {
+                                result.output_exceeded = 1;
+                                break;
+                            }
+                            if (!leader_reaped) {
+#ifdef __APPLE__
+                                if (has_leader && (grace_ticks % 4 == 0) && process_is_current(child, &initial_leader)) {
+                                    record_descendants(child, &initial_leader, child, 1, &tracked);
+                                }
+#endif
+                                siginfo_t grace_info = {0};
+                                int grace_pending = waitid(P_PID, child, &grace_info, WEXITED | WNOHANG | WNOWAIT);
+                                if (grace_pending == 0 && grace_info.si_pid == child) {
+#ifdef __APPLE__
+                                    if (has_leader && process_is_current(child, &initial_leader)) {
+                                        record_descendants(child, &initial_leader, child, 1, &tracked);
+                                    }
+#endif
+                                    pid_t w;
+                                    do { w = waitpid(child, &status, 0); } while (w < 0 && errno == EINTR);
+                                    if (w > 0) leader_reaped = 1;
+                                } else if (grace_pending < 0 && errno != EINTR) {
+                                    break;
+                                }
+                            }
+                            if (leader_reaped) {
+                                if (kill(-child, 0) < 0 && errno == ESRCH) {
+#ifdef __APPLE__
+                                    if (!any_tracked_alive(&tracked)) {
+                                        exited_during_grace = 1;
+                                        break;
+                                    }
+#else
+                                    exited_during_grace = 1;
+                                    break;
+#endif
+                                }
+                            }
+                            grace_ticks += 1;
+                            nanosleep(&short_wait, NULL);
+                        }
+                        if (!exited_during_grace) {
+                            result.sigkill_escalated = 1;
+                        }
+                    }
+                    if (!exited_during_grace) {
+#ifdef __APPLE__
+                        // SwiftPM can launch its test helper in a different group. Find it while the parent is still attached.
+                        if (!leader_reaped) {
+                            kill(-child, SIGSTOP);
+                            struct proc_bsdinfo leader;
+                            if (process_info(child, &leader)) kill_detached_descendants(child, &leader, child);
+                        }
+#else
+                        if (!exceeded && kill_grace_ms == 0) {
+                            kill(-child, SIGTERM);
+                            struct timespec grace = {.tv_nsec = 100000000};
+                            nanosleep(&grace, NULL);
+                        }
+#endif
+                    }
                     break;
                 }
 #ifdef __APPLE__
@@ -248,9 +329,13 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
             kill_tracked_detached(&tracked);
             free(tracked.items);
 #endif
-            kill(-child, SIGKILL);
-            pid_t waited;
-            do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+            if (!exited_during_grace) {
+                kill(-child, SIGKILL);
+            }
+            pid_t waited = leader_reaped ? child : -1;
+            if (!leader_reaped) {
+                do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+            }
             if (waited < 0 && !result.error) result.error = errno;
             if (waited > 0 && WIFEXITED(status)) result.code = WEXITSTATUS(status);
             if (waited > 0 && WIFSIGNALED(status)) result.signal = WTERMSIG(status);

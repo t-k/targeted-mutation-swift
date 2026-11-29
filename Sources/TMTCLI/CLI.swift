@@ -8,7 +8,7 @@ import Glibc
 
 @main
 struct SwiftTMT {
-    static let version = "0.5.0"
+    static let version = TMTVersion.current
 
     static func main() {
         Interruptions.install()
@@ -99,6 +99,7 @@ struct SwiftTMT {
             case "--assume-standard-integer-operators": try flag(); config.assumeStandardIntegerOperators = true; cliSet.insert("assume_standard_integer_operators")
             case "--audit": try flag(); config.audit = true; cliSet.insert("audit")
             case "--resume": try flag(); config.resume = true
+            case "--report-only": try flag(); config.reportOnly = true
             case "--checkpoint-reset-on-mismatch": try flag(); config.checkpointResetOnMismatch = true; cliSet.insert("checkpoint_reset_on_mismatch")
             case "--since": config.since = try value()
             case "--undo-changes": try flag(); config.undoChanges = true
@@ -143,6 +144,12 @@ struct SwiftTMT {
                 config.jobs = n; cliSet.insert("jobs")
             case "--timeout": config.timeout = try interval(); cliSet.insert("timeout")
             case "--build-timeout": config.buildTimeout = try interval(); cliSet.insert("build_timeout")
+            case "--kill-grace":
+                let raw = try value()
+                guard let grace = Double(raw), grace.isFinite, grace >= 0, grace <= 300 else {
+                    throw TMTError("--kill-grace expects seconds in [0, 300]")
+                }
+                config.killGrace = grace; cliSet.insert("kill_grace")
             case "--min-score":
                 let raw = try value()
                 guard let score = Double(raw), score.isFinite, score >= 0, score <= 100 else {
@@ -190,6 +197,7 @@ struct SwiftTMT {
             if !cliSet.contains("jobs"), let v = fc.jobs { config.jobs = v }
             if !cliSet.contains("timeout"), let v = fc.timeout { config.timeout = v }
             if !cliSet.contains("build_timeout"), let v = fc.buildTimeout { config.buildTimeout = v }
+            if !cliSet.contains("kill_grace"), let v = fc.killGrace { config.killGrace = v }
             if !cliSet.contains("build_cache"), !isList, let v = fc.buildCache { config.buildCache = resolveRel(v) }
             if !cliSet.contains("baseline"), let v = fc.baseline { baseline = resolveRel(v) }
             if !cliSet.contains("checkpoint_reset_on_mismatch"), let v = fc.checkpointResetOnMismatch { config.checkpointResetOnMismatch = v }
@@ -222,6 +230,14 @@ struct SwiftTMT {
             try ProjectSupport.requireSwiftPackageManifest(at: config.project)
         }
         if config.resume, config.checkpoint == nil { throw TMTError("--resume requires --checkpoint") }
+        if config.reportOnly, config.checkpoint == nil { throw TMTError("--report-only requires --checkpoint") }
+        if config.reportOnly, isList { throw TMTError("--report-only is not supported with list") }
+        if config.reportOnly, cliSet.contains("checkpoint_reset_on_mismatch") {
+            throw TMTError("--report-only cannot be combined with --checkpoint-reset-on-mismatch")
+        }
+        if config.reportOnly, writeBaseline != nil {
+            throw TMTError("--report-only cannot be combined with --write-baseline")
+        }
         if cliSet.contains("checkpoint_reset_on_mismatch"), !config.resume {
             throw TMTError("--checkpoint-reset-on-mismatch requires --resume")
         }
@@ -283,10 +299,13 @@ struct SwiftTMT {
         let result: Data
         let code: Int32
         if isList {
-            let listed = try Campaign.preview(config)
-            result = try Reporting.candidates(listed, as: resolvedFormat)
+            let listed = try Campaign.previewWithWarnings(config)
+            for warning in listed.warnings {
+                writeProgress("Warning: \(warning)")
+            }
+            result = try Reporting.candidates(listed.candidates, as: resolvedFormat)
             for extra in extraOutputs {
-                try Reporting.candidates(listed, as: extra.format).write(to: extra.path, options: .atomic)
+                try Reporting.candidates(listed.candidates, as: extra.format).write(to: extra.path, options: .atomic)
             }
             code = 0
         } else {
@@ -389,8 +408,9 @@ struct SwiftTMT {
       --swift PATH                     SwiftPM driver (or TMT_SWIFT_DRIVER)
       --swift-build-system SYSTEM      SwiftPM build system override
       --jobs N                         Total SwiftPM build concurrency
-      --timeout SECONDS                Test timeout (default 120)
+      --timeout SECONDS                Test timeout (baseline default 120s; mutant replays default adaptive 5s + 5x baseline, capped at 120s)
       --build-timeout SECONDS          Build timeout (default 600)
+      --kill-grace SECONDS             SIGTERM grace period before SIGKILL on timeout/interrupt (default 0, range 0..300)
       --build-cache PATH               Reuse isolated SwiftPM or Xcode baseline build artifacts
       --build-log PATH                 Save build command output to PATH
 
@@ -403,6 +423,7 @@ struct SwiftTMT {
       --replace-baseline               Replace an existing --write-baseline file instead of merging
       --checkpoint PATH [--resume]     Persist completed verdicts for identical inputs
       --checkpoint-reset-on-mismatch   Reset checkpoint and start fresh when fingerprint mismatches
+      --report-only                    Render a report from an existing --checkpoint without building or running tests
       --format text|json|jsonl|sarif|markdown|html
                                        Select the primary report format
       --min-score PERCENT              Require killed / (killed + gaps) >= PERCENT (0..100)

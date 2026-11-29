@@ -56,6 +56,19 @@ public enum Reporting {
                 let reasons = routes.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }
                 lines.append("Source routes  " + reasons.joined(separator: " "))
             }
+            if let escalations = report.stats.killGraceEscalations, escalations > 0 {
+                lines.append("Kill-grace SIGKILL escalations \(escalations)")
+            }
+            if report.stats.interrupted == true || (report.stats.unevaluated ?? 0) > 0 {
+                let uneval = report.stats.unevaluated ?? 0
+                let label = report.stats.interrupted == true ? "Interrupted" : "Incomplete checkpoint report"
+                lines.append("\(label): \(uneval) candidate(s) unevaluated")
+            }
+            if let warnings = report.stats.warnings, !warnings.isEmpty {
+                for warning in warnings {
+                    lines.append("Warning: \(safe(warning))")
+                }
+            }
             return Data((lines.joined(separator: "\n") + "\n").utf8)
         }
     }
