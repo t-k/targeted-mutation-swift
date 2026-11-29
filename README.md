@@ -4,7 +4,9 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Swift 6.0+](https://img.shields.io/badge/swift-6.0%2B-orange.svg)](Package.swift)
 
-**Targeted mutation testing for Swift (`targeted-mutation-swift`)**: finds the boundary inputs and assertions your XCTest and Swift Testing suites miss—across SwiftPM packages and Xcode projects. Part of the Targeted Mutation Testing family alongside the [Rust](https://github.com/t-k/targeted-mutation), [TypeScript](https://github.com/t-k/targeted-mutation-ts), [Go](https://github.com/t-k/targeted-mutation-go), and [Python](https://github.com/t-k/targeted-mutation-python) implementations.
+**Targeted mutation testing for Swift (`targeted-mutation-swift`)**: finds the boundary inputs and assertions your XCTest and Swift Testing suites miss—across SwiftPM packages and Xcode projects.
+
+> Other languages: [Rust](https://github.com/t-k/targeted-mutation) · [JavaScript and TypeScript](https://github.com/t-k/targeted-mutation-ts) · [Go](https://github.com/t-k/targeted-mutation-go) · [Kotlin](https://github.com/t-k/targeted-mutation-kotlin) · [F\* and Pulse](https://github.com/t-k/targeted-mutation-fstar) · [Python](https://github.com/t-k/targeted-mutation-python)
 
 ---
 
@@ -442,6 +444,8 @@ Targeted Mutation Testing shares a common vocabulary and workflow across languag
 - **Rust (`cargo tmt`):** [https://github.com/t-k/targeted-mutation](https://github.com/t-k/targeted-mutation)
 - **TypeScript / JavaScript (`targeted-mutation`):** [https://github.com/t-k/targeted-mutation-ts](https://github.com/t-k/targeted-mutation-ts)
 - **Go:** [https://github.com/t-k/targeted-mutation-go](https://github.com/t-k/targeted-mutation-go)
+- **Kotlin:** [https://github.com/t-k/targeted-mutation-kotlin](https://github.com/t-k/targeted-mutation-kotlin)
+- **F\* and Pulse:** [https://github.com/t-k/targeted-mutation-fstar](https://github.com/t-k/targeted-mutation-fstar)
 - **Python:** [https://github.com/t-k/targeted-mutation-python](https://github.com/t-k/targeted-mutation-python)
 
 ---
