@@ -27,6 +27,7 @@ public struct ProjectConfig: Sendable, Equatable {
     public var timeout: Double?
     public var buildTimeout: Double?
     public var killGrace: Double?
+    public var afterAbnormalExit: String?
     public var buildCache: String?
     public var baseline: String?
     public var checkpointResetOnMismatch: Bool?
@@ -201,6 +202,7 @@ public struct ProjectConfig: Sendable, Equatable {
                 let t = try doubleVal(value, key)
                 guard t.isFinite, t >= 0, t <= 300 else { throw TMTError("Config key 'kill_grace' expects seconds in [0, 300]") }
                 config.killGrace = t
+            case "after_abnormal_exit": config.afterAbnormalExit = try string(value, key)
             case "build_cache": config.buildCache = try string(value, key)
             case "baseline": config.baseline = try string(value, key)
             case "checkpoint_reset_on_mismatch": config.checkpointResetOnMismatch = try bool(value, key)

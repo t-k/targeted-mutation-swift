@@ -8,7 +8,7 @@ import Glibc
 
 @main
 struct SwiftTMT {
-    static let version = "0.6.1"
+    static let version = "0.7.0"
 
     static func main() {
         Interruptions.install()
@@ -150,6 +150,8 @@ struct SwiftTMT {
                     throw TMTError("--kill-grace expects seconds in [0, 300]")
                 }
                 config.killGrace = grace; cliSet.insert("kill_grace")
+            case "--after-abnormal-exit":
+                config.afterAbnormalExit = try value(); cliSet.insert("after_abnormal_exit")
             case "--min-score":
                 let raw = try value()
                 guard let score = Double(raw), score.isFinite, score >= 0, score <= 100 else {
@@ -198,6 +200,7 @@ struct SwiftTMT {
             if !cliSet.contains("timeout"), let v = fc.timeout { config.timeout = v }
             if !cliSet.contains("build_timeout"), let v = fc.buildTimeout { config.buildTimeout = v }
             if !cliSet.contains("kill_grace"), let v = fc.killGrace { config.killGrace = v }
+            if !cliSet.contains("after_abnormal_exit"), let v = fc.afterAbnormalExit { config.afterAbnormalExit = v }
             if !cliSet.contains("build_cache"), !isList, let v = fc.buildCache { config.buildCache = resolveRel(v) }
             if !cliSet.contains("baseline"), let v = fc.baseline { baseline = resolveRel(v) }
             if !cliSet.contains("checkpoint_reset_on_mismatch"), let v = fc.checkpointResetOnMismatch { config.checkpointResetOnMismatch = v }
@@ -309,25 +312,40 @@ struct SwiftTMT {
             }
             code = 0
         } else {
-            let report = try Campaign.run(config, progress: resolvedProgress ? writeProgress : nil)
-            result = try Reporting.report(report, as: resolvedFormat)
-            for extra in extraOutputs {
-                try Reporting.report(report, as: extra.format).write(to: extra.path, options: .atomic)
-            }
-            if let writeBaseline, !Interruptions.requested {
-                if let written = try writeBaselineWithLock(
-                    to: writeBaseline,
-                    report: report,
-                    preservingReasons: config.baselineReasons,
-                    isScoped: config.isScoped,
-                    defaultProfileOnly: !config.full && !config.sourceOnly,
-                    replace: replaceBaseline
-                ) {
-                    let summary = "Updated baseline \(writeBaseline.path): \(written.total) entries (\(written.preservedOutOfScope) out-of-scope preserved, \(written.added) added, \(written.removed) removed)"
-                    writeProgress(summary)
+            do {
+                let report = try Campaign.run(config, progress: resolvedProgress ? writeProgress : nil)
+                result = try Reporting.report(report, as: resolvedFormat)
+                for extra in extraOutputs {
+                    try Reporting.report(report, as: extra.format).write(to: extra.path, options: .atomic)
                 }
+                if let writeBaseline, !Interruptions.requested {
+                    if let written = try writeBaselineWithLock(
+                        to: writeBaseline,
+                        report: report,
+                        preservingReasons: config.baselineReasons,
+                        isScoped: config.isScoped,
+                        defaultProfileOnly: !config.full && !config.sourceOnly,
+                        replace: replaceBaseline
+                    ) {
+                        let summary = "Updated baseline \(writeBaseline.path): \(written.total) entries (\(written.preservedOutOfScope) out-of-scope preserved, \(written.added) added, \(written.removed) removed)"
+                        writeProgress(summary)
+                    }
+                }
+                code = report.exitCode
+            } catch let failure as TMTError where failure.report != nil {
+                let failureReport = failure.report!
+                writeProgress(failure.description)
+                for extra in extraOutputs {
+                    try Reporting.report(failureReport, as: extra.format).write(to: extra.path, options: .atomic)
+                }
+                if let output {
+                    try Reporting.report(failureReport, as: resolvedFormat).write(to: output, options: .atomic)
+                } else if resolvedFormat != .text {
+                    let rendered = try Reporting.report(failureReport, as: resolvedFormat)
+                    try FileHandle.standardOutput.write(contentsOf: rendered)
+                }
+                return 1
             }
-            code = report.exitCode
         }
         if let output { try result.write(to: output, options: .atomic) }
         else { try FileHandle.standardOutput.write(contentsOf: result) }
@@ -411,6 +429,7 @@ struct SwiftTMT {
       --timeout SECONDS                Test timeout (baseline default 120s; mutant replays default adaptive 5s + 5x baseline, capped at 120s)
       --build-timeout SECONDS          Build timeout (default 600)
       --kill-grace SECONDS             SIGTERM grace period before SIGKILL on timeout/interrupt (default 0, range 0..300)
+      --after-abnormal-exit CMD        Shell command to run after a test process times out, crashes, or exits by signal
       --build-cache PATH               Reuse isolated SwiftPM or Xcode baseline build artifacts
       --build-log PATH                 Save build command output to PATH
 

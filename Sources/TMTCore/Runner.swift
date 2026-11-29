@@ -36,17 +36,90 @@ public enum Interruptions {
 
 final class EscalationCounter: @unchecked Sendable {
     private let lock = NSLock()
-    private var total = 0
-    func record(_ escalated: Bool) {
-        guard escalated else { return }
+    private var escalatedTotal = 0
+    private var exitedTotal = 0
+    func record(exitedDuringGrace: Bool = false, escalated: Bool = false) {
+        guard exitedDuringGrace || escalated else { return }
         lock.lock()
-        total += 1
+        if exitedDuringGrace { exitedTotal += 1 }
+        if escalated { escalatedTotal += 1 }
         lock.unlock()
     }
     var count: Int {
         lock.lock()
         defer { lock.unlock() }
-        return total
+        return escalatedTotal
+    }
+    var exitedCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return exitedTotal
+    }
+}
+
+final class AbnormalExitHookRunner: @unchecked Sendable {
+    let command: String
+    let timeout: Double
+    private let lock = NSLock()
+    private var totalRuns = 0
+    private var recordedWarnings: [String] = []
+
+    init(command: String, timeout: Double = 30.0) {
+        self.command = command
+        self.timeout = min(60.0, max(5.0, timeout))
+    }
+
+    static func reason(command result: CommandResult, parsed: TestResult? = nil) -> String? {
+        if result.timedOut || parsed?.state == .timedOut { return "timeout" }
+        if result.signal != 0 { return "signal-\(result.signal)" }
+        if parsed?.state == .crashed { return "crash" }
+        return nil
+    }
+
+    func runIfAbnormal(command result: CommandResult, parsed: TestResult, at root: URL) {
+        guard !Interruptions.requested, let reason = Self.reason(command: result, parsed: parsed) else { return }
+        run(reason: reason, at: root)
+    }
+
+    func run(reason: String, at root: URL) {
+        guard !Interruptions.requested else { return }
+        lock.lock()
+        totalRuns += 1
+        lock.unlock()
+        do {
+            let hookResult = try ProcessRunner().run(
+                "/bin/sh", ["-c", command], at: root, timeout: timeout,
+                environment: ["TMT_ABNORMAL_EXIT_REASON": reason]
+            )
+            if !hookResult.success {
+                let detail = hookResult.brief.isEmpty ? "exit=\(hookResult.code) signal=\(hookResult.signal) timedOut=\(hookResult.timedOut)" : hookResult.brief
+                recordWarning("after_abnormal_exit hook failed (\(reason)): \(Reporting.safe(String(detail.prefix(200))))")
+            }
+        } catch {
+            if !Interruptions.requested {
+                recordWarning("after_abnormal_exit hook failed (\(reason)): \(Reporting.safe(String(describing: error)))")
+            }
+        }
+    }
+
+    private func recordWarning(_ message: String) {
+        lock.lock()
+        if !recordedWarnings.contains(message) {
+            recordedWarnings.append(message)
+        }
+        lock.unlock()
+    }
+
+    var runs: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return totalRuns
+    }
+
+    var warnings: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedWarnings
     }
 }
 
@@ -56,12 +129,15 @@ struct CommandResult: Sendable {
     let timedOut: Bool
     let output: String
     let sigkillEscalated: Bool
-    init(code: Int32, signal: Int32, timedOut: Bool, output: String, sigkillEscalated: Bool = false) {
+    let exitedDuringGrace: Bool
+    init(code: Int32, signal: Int32, timedOut: Bool, output: String,
+         sigkillEscalated: Bool = false, exitedDuringGrace: Bool = false) {
         self.code = code
         self.signal = signal
         self.timedOut = timedOut
         self.output = output
         self.sigkillEscalated = sigkillEscalated
+        self.exitedDuringGrace = exitedDuringGrace
     }
     var success: Bool { code == 0 && signal == 0 && !timedOut }
     var brief: String { Self.summarize(output, limit: 4000) }
@@ -207,7 +283,8 @@ struct ProcessRunner: Sendable {
         let graceMs = killGrace > 0 ? UInt64((min(killGrace, 300) * 1000).rounded(.up)) : 0
         let result = tmt_run_process(executable, args + [nil], vars + [nil], root.path, log.path,
             UInt64((min(max(timeout, 0.001), 86_400) * 1000).rounded(.up)), graceMs)
-        escalations?.record(result.sigkill_escalated != 0)
+        escalations?.record(exitedDuringGrace: result.exited_during_grace != 0,
+                            escalated: result.sigkill_escalated != 0)
         timerState.finish()
         timer?.cancel()
         if result.output_exceeded != 0 {
@@ -233,7 +310,8 @@ struct ProcessRunner: Sendable {
         let bytes = try handle.readToEnd() ?? Data()
         return CommandResult(code: result.code, signal: result.signal, timedOut: result.timed_out != 0,
                              output: String(decoding: bytes, as: UTF8.self),
-                             sigkillEscalated: result.sigkill_escalated != 0)
+                             sigkillEscalated: result.sigkill_escalated != 0,
+                             exitedDuringGrace: result.exited_during_grace != 0)
     }
 
     private static func readBoundedTail(from log: URL, limit: UInt64) -> String {
@@ -456,7 +534,7 @@ struct TestResult: Sendable {
             let prefix = "0 runnable tests; \(inventory.count) skipped."
             detail = detail.isEmpty ? prefix : prefix + "\n" + detail
         } else if state == .crashed || state == .timedOut || state == .unconfirmed {
-            let diag = Self.processDiagnostic(result, lastStartedTest: lastStartedTest)
+            let diag = Self.processDiagnostic(result, lastStartedTest: lastStartedTest, finishedCount: inventory.count)
             if !diag.isEmpty {
                 detail = detail.isEmpty ? diag : diag + "\n" + detail
             }
@@ -483,7 +561,7 @@ struct TestResult: Sendable {
         return lastStartedTest
     }
 
-    static func processDiagnostic(_ result: CommandResult, lastStartedTest: String?) -> String {
+    static func processDiagnostic(_ result: CommandResult, lastStartedTest: String?, finishedCount: Int = 0) -> String {
         var parts: [String] = []
         if result.timedOut {
             parts.append("timedOut=true")
@@ -497,8 +575,14 @@ struct TestResult: Sendable {
         } else if result.code != 0 || !result.timedOut {
             parts.append("exit=\(result.code)")
         }
+        if result.exitedDuringGrace {
+            parts.append("exitedDuringGrace=true")
+        }
         if result.sigkillEscalated {
             parts.append("sigkillEscalated=true")
+        }
+        if finishedCount > 0 {
+            parts.append("finishedTests=\(finishedCount)")
         }
         if let lastStartedTest, !lastStartedTest.isEmpty {
             parts.append("lastTest=\(lastStartedTest)")
@@ -548,11 +632,13 @@ struct Backend: Sendable {
     var heartbeatInterval: Double = 15.0
     let runner = ProcessRunner()
     let escalations: EscalationCounter
+    let abnormalExitHook: AbnormalExitHookRunner?
 
     init(swift: String, xcode: XcodeConfiguration?, filter: String?, buildTimeout: Double, testTimeout: Double,
          killGrace: Double = 0, buildJobs: Int, swiftBuildSystem: String?, xcrun: String = "/usr/bin/xcrun",
          buildLog: BuildLogWriter? = nil, heartbeatInterval: Double = 15.0,
-         escalations: EscalationCounter = EscalationCounter()) {
+         escalations: EscalationCounter = EscalationCounter(),
+         abnormalExitHook: AbnormalExitHookRunner? = nil) {
         self.swift = swift
         self.xcode = xcode
         self.filter = filter
@@ -565,6 +651,7 @@ struct Backend: Sendable {
         self.buildLog = buildLog
         self.heartbeatInterval = heartbeatInterval
         self.escalations = escalations
+        self.abnormalExitHook = abnormalExitHook
     }
 
     private func swiftArgs(_ subcommand: String, lane: Lane) -> [String] {
@@ -618,6 +705,12 @@ struct Backend: Sendable {
                 args += ["--filter", filter]
             }
             let cmd = try runner.run(swift, args, at: lane.project, timeout: testTimeout, killGrace: killGrace, escalations: escalations, environment: environment)
+            var abnormalReason = AbnormalExitHookRunner.reason(command: cmd)
+            defer {
+                if let abnormalReason {
+                    abnormalExitHook?.run(reason: abnormalReason, at: lane.project)
+                }
+            }
             let streamData: Data?
             if let handle = try? FileHandle(forReadingFrom: eventLog) {
                 defer { try? handle.close() }
@@ -630,7 +723,11 @@ struct Backend: Sendable {
             } else {
                 streamData = nil
             }
-            return TestResult.parse(cmd, eventStream: streamData)
+            let parsed = TestResult.parse(cmd, eventStream: streamData)
+            if abnormalReason == nil {
+                abnormalReason = AbnormalExitHookRunner.reason(command: cmd, parsed: parsed)
+            }
+            return parsed
         }
     }
 
@@ -675,12 +772,16 @@ struct Backend: Sendable {
             if key.hasPrefix("TMT_SWIFT_RUN_") { forwarded["TEST_RUNNER_\(key)"] = value }
         }
         let results = try runner.run(xcrun, args, at: lane.project, timeout: testTimeout, killGrace: killGrace, escalations: escalations, environment: forwarded)
+        func finalize(_ parsed: TestResult) -> TestResult {
+            abnormalExitHook?.runIfAbnormal(command: results, parsed: parsed, at: lane.project)
+            return parsed
+        }
         let diagPrefix = TestResult.processDiagnostic(results, lastStartedTest: TestResult.extractLastStartedTest(from: results.output))
         func withDiag(_ text: String) -> String {
             guard !diagPrefix.isEmpty else { return text }
             return text.isEmpty ? diagPrefix : diagPrefix + "\n" + text
         }
-        if results.timedOut { return TestResult(state: .timedOut, inventory: [], failedTests: [], detail: withDiag(results.brief)) }
+        if results.timedOut { return finalize(TestResult(state: .timedOut, inventory: [], failedTests: [], detail: withDiag(results.brief))) }
         let trapSignals: Set<Int32> = [SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGSEGV]
         let traceWriteFailed = results.output.contains("Could not write targeted-mutation-swift trace")
         let suiteStarted = results.output.contains("Test Suite '") || results.output.contains("Test Case '") ||
@@ -706,23 +807,23 @@ struct Backend: Sendable {
             return TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: detail)
         }
         guard results.signal == 0 else {
-            return classifyUnconfirmed()
+            return finalize(classifyUnconfirmed())
         }
         let summary = try runner.run(xcrun, ["xcresulttool", "get", "test-results", "summary", "--path", bundle.path],
                                      at: lane.project, timeout: 30)
         guard summary.success, let metrics = try? JSONDecoder().decode(XcodeSummary.self, from: Data(summary.output.utf8)) else {
-            return classifyUnconfirmed(zeroTests: false)
+            return finalize(classifyUnconfirmed(zeroTests: false))
         }
         let tested = metrics.passedTests + metrics.failedTests
         let totalReported = tested + metrics.skippedTests
         if tested == 0 && metrics.skippedTests == 0 {
-            return classifyUnconfirmed(zeroTests: true)
+            return finalize(classifyUnconfirmed(zeroTests: true))
         }
         let inventoryRun = try runner.run(xcrun, ["xcresulttool", "get", "test-results", "tests", "--path", bundle.path],
                                           at: lane.project, timeout: 30)
         guard inventoryRun.success,
               let testTree = try? JSONDecoder().decode(XcodeTestTree.self, from: Data(inventoryRun.output.utf8))
-        else { return classifyUnconfirmed() }
+        else { return finalize(classifyUnconfirmed()) }
         let cases = testTree.testNodes.flatMap(\.testCases)
         let inventory = cases.compactMap { node -> String? in
             guard let id = node.nodeIdentifier else { return nil }
@@ -732,16 +833,16 @@ struct Backend: Sendable {
         if tested == 0 && metrics.skippedTests > 0 && results.success {
             let prefix = "0 runnable tests; \(metrics.skippedTests) skipped."
             let detail = results.brief.isEmpty ? prefix : prefix + "\n" + results.brief
-            return TestResult(state: .unconfirmed, inventory: inventory, failedTests: [], detail: detail)
+            return finalize(TestResult(state: .unconfirmed, inventory: inventory, failedTests: [], detail: detail))
         }
         if tested == 0 || inventory.isEmpty || inventory.count != totalReported || Set(inventory).count != inventory.count {
-            return classifyUnconfirmed()
+            return finalize(classifyUnconfirmed())
         }
         let state: TestState = results.success && metrics.failedTests == 0 ? .passed :
             !results.success && !failures.isEmpty ? .failed :
             xcodeTrap ? .crashed : .unconfirmed
         let outFailures = state == .crashed && failures.isEmpty ? ["runtime-trap"] : failures.sorted()
-        return TestResult(state: state, inventory: inventory, failedTests: outFailures, detail: results.brief)
+        return finalize(TestResult(state: state, inventory: inventory, failedTests: outFailures, detail: results.brief))
     }
 
     func xcodeFilterMap(for lane: Lane, inventory: [String]) -> [String: String] {

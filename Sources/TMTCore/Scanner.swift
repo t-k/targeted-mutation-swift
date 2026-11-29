@@ -885,6 +885,28 @@ private final class Catalogue: SyntaxVisitor {
     }
 
     private static func isMessageStringArgument(_ node: StringLiteralExprSyntax) -> Bool {
+        // Structured logger metadata dictionary keys, e.g. logger.error("msg", metadata: ["error": ...])
+        if let dictElement = node.parent?.as(DictionaryElementSyntax.self),
+           dictElement.key.id == node.id,
+           let dictList = dictElement.parent?.as(DictionaryElementListSyntax.self),
+           let dictExpr = dictList.parent?.as(DictionaryExprSyntax.self),
+           let arg = dictExpr.parent?.as(LabeledExprSyntax.self),
+           arg.label?.text == "metadata",
+           let argList = arg.parent?.as(LabeledExprListSyntax.self),
+           let call = argList.parent?.as(FunctionCallExprSyntax.self),
+           let member = call.calledExpression.as(MemberAccessExprSyntax.self),
+           loggerMethodNames.contains(member.declName.baseName.text),
+           isLoggerReceiver(member.base) {
+            return true
+        }
+        // Structured logger subscript metadata keys, e.g. logger[metadataKey: "request_id"]
+        if let arg = node.parent?.as(LabeledExprSyntax.self),
+           arg.label?.text == "metadataKey",
+           let argList = arg.parent?.as(LabeledExprListSyntax.self),
+           let sub = argList.parent?.as(SubscriptCallExprSyntax.self),
+           isLoggerReceiver(sub.calledExpression) {
+            return true
+        }
         guard let arg = node.parent?.as(LabeledExprSyntax.self),
               let argList = arg.parent?.as(LabeledExprListSyntax.self),
               let call = argList.parent?.as(FunctionCallExprSyntax.self) else {

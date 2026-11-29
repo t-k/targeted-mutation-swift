@@ -10,6 +10,7 @@ typedef struct {
     int timed_out;
     int output_exceeded;
     int sigkill_escalated;
+    int exited_during_grace;
 } TMTProcessResult;
 
 void tmt_install_interrupt_handlers(void);

@@ -9,7 +9,8 @@ public enum Reporting {
         switch format {
         case .json: return try json(report, pretty: true)
         case .jsonl:
-            var output = try json(JSONLHeader(schema: report.schema, candidates: report.candidates, exitCode: report.exitCode,
+            var output = try json(JSONLHeader(schema: report.schema, evaluation: report.evaluation,
+                                             candidates: report.candidates, exitCode: report.exitCode,
                                              mutationScore: report.mutationScore, minScore: report.minScore,
                                              stats: report.stats, elapsedSeconds: report.elapsedSeconds, counts: report.counts))
             for item in report.findings { output.append(try json(item)) }
@@ -56,8 +57,17 @@ public enum Reporting {
                 let reasons = routes.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }
                 lines.append("Source routes  " + reasons.joined(separator: " "))
             }
-            if let escalations = report.stats.killGraceEscalations, escalations > 0 {
-                lines.append("Kill-grace SIGKILL escalations \(escalations)")
+            if let failure = report.stats.baselineFailure {
+                lines.append("Baseline failed: \(safe(failure))")
+            }
+            if report.stats.killGraceExited > 0 {
+                lines.append("Kill-grace exits \(report.stats.killGraceExited)")
+            }
+            if report.stats.killGraceEscalations > 0 {
+                lines.append("Kill-grace SIGKILL escalations \(report.stats.killGraceEscalations)")
+            }
+            if let hookRuns = report.stats.afterAbnormalExitRuns, hookRuns > 0 {
+                lines.append("After-abnormal-exit hook runs \(hookRuns)")
             }
             if report.stats.interrupted == true || (report.stats.unevaluated ?? 0) > 0 {
                 let uneval = report.stats.unevaluated ?? 0
@@ -96,6 +106,9 @@ public enum Reporting {
         let entries: [ReplayEntry]
         if let report = try? decoder.decode(ReplayReport.self, from: data) {
             guard report.schema == 1 else { throw TMTError("Unsupported mutation report schema") }
+            guard report.evaluation != "baseline-failed" else {
+                throw TMTError("Previous mutation report failed baseline validation (baseline-failed) and cannot be replayed")
+            }
             guard report.candidates == report.findings.count else {
                 throw TMTError("Previous mutation report has an inconsistent candidate count")
             }
@@ -104,7 +117,13 @@ public enum Reporting {
             let lines = data.split(separator: 10).filter { $0.contains { ![9, 13, 32].contains($0) } }
             guard let first = lines.first,
                   let header = try? decoder.decode(ReplayHeader.self, from: Data(first)),
-                  header.schema == 1, header.candidates == lines.count - 1 else {
+                  header.schema == 1 else {
+                throw TMTError("Expected a complete schema 1 JSON or JSONL mutation report")
+            }
+            guard header.evaluation != "baseline-failed", header.exitCode != 1 else {
+                throw TMTError("Previous mutation report failed baseline validation (baseline-failed) and cannot be replayed")
+            }
+            guard header.candidates == lines.count - 1 else {
                 throw TMTError("Expected a complete schema 1 JSON or JSONL mutation report")
             }
             do { entries = try lines.dropFirst().map { try decoder.decode(ReplayEntry.self, from: Data($0)) } }
@@ -127,6 +146,7 @@ public enum Reporting {
 
     private struct JSONLHeader: Encodable {
         let schema: Int
+        let evaluation: String
         let candidates: Int
         let exitCode: Int32
         let mutationScore: Double?
@@ -138,14 +158,17 @@ public enum Reporting {
 
     private struct ReplayReport: Decodable {
         let schema: Int
+        let evaluation: String?
         let candidates: Int
         let findings: [ReplayEntry]
     }
 
     private struct ReplayHeader: Decodable {
         let schema: Int
+        let evaluation: String?
         let candidates: Int
-        private enum CodingKeys: String, CodingKey { case schema, candidates, exitCode, findings }
+        let exitCode: Int32
+        private enum CodingKeys: String, CodingKey { case schema, evaluation, candidates, exitCode, findings }
 
         init(from decoder: any Decoder) throws {
             let keys = try decoder.container(keyedBy: CodingKeys.self)
@@ -153,8 +176,9 @@ public enum Reporting {
                 throw TMTError("JSONL header must not contain findings")
             }
             schema = try keys.decode(Int.self, forKey: .schema)
+            evaluation = try keys.decodeIfPresent(String.self, forKey: .evaluation)
             candidates = try keys.decode(Int.self, forKey: .candidates)
-            _ = try keys.decode(Int.self, forKey: .exitCode)
+            exitCode = try keys.decode(Int32.self, forKey: .exitCode)
         }
     }
 
@@ -392,11 +416,18 @@ public enum Reporting {
                 "partialFingerprints": ["targetedMutationId/v1": item.id]
             ]
         }
+        var invocation: [String: Any] = ["executionSuccessful": report.exitCode != 3 && report.stats.baselineFailure == nil]
+        if let failure = report.stats.baselineFailure {
+            invocation["toolExecutionNotifications"] = [[
+                "level": "error",
+                "message": ["text": "Baseline failed: \(failure)"]
+            ]]
+        }
         let run: [String: Any] = [
             "tool": ["driver": ["name": "targeted-mutation-swift", "rules": rules]],
             "originalUriBaseIds": ["%SRCROOT%": ["description": ["text": "Project root"]]],
             "columnKind": "utf16CodeUnits", "results": results,
-            "invocations": [["executionSuccessful": report.exitCode != 3]]
+            "invocations": [invocation]
         ]
         var data = try JSONSerialization.data(withJSONObject: ["version": "2.1.0",
             "$schema": "https://json.schemastore.org/sarif-2.1.0.json", "runs": [run]],
@@ -428,6 +459,7 @@ public enum Reporting {
         let gateText = report.minScore.map { String(format: " (min %.1f%%)", $0) } ?? ""
         lines.append("| Metric | Value |")
         lines.append("| --- | --- |")
+        lines.append("| Evaluation | `\(mdCell(report.evaluation))` |")
         lines.append("| Mutation score | \(scoreText)\(gateText) |")
         lines.append("| Candidates | \(report.candidates) |")
         lines.append("| Elapsed | \(String(format: "%.3f", report.elapsedSeconds))s |")
@@ -437,7 +469,11 @@ public enum Reporting {
         }
         let actionable = report.findings.filter { $0.status.gap || $0.status.incomplete }
         lines.append("")
-        if actionable.isEmpty {
+        if let failure = report.stats.baselineFailure {
+            lines.append("## Baseline Failed")
+            lines.append("")
+            lines.append(mdCell(String(failure.prefix(500))))
+        } else if actionable.isEmpty {
             lines.append("No unsuppressed test gaps or incomplete verdicts.")
         } else {
             lines.append("## Findings (\(actionable.count))")
@@ -496,8 +532,14 @@ public enum Reporting {
                 "<td><code>\(htmlEscape(c.before))</code> &rarr; <code>\(htmlEscape(c.after))</code></td>" +
                 "<td>\(htmlEscape(note))</td></tr>\n"
         }
-        let emptyDisplay = report.findings.isEmpty ? "" : " style=\"display:none\""
+        let emptyDisplay = report.findings.isEmpty && report.stats.baselineFailure == nil ? "" : " style=\"display:none\""
         let otherOption = otherCount > 0 ? "\n        <option value=\"other\">Suppressed / Other (\(otherCount))</option>" : ""
+        let failureBanner: String
+        if let failure = report.stats.baselineFailure {
+            failureBanner = "<div class=\"banner-error\" role=\"alert\"><strong>Baseline failed:</strong> \(htmlEscape(String(failure.prefix(1000))))</div>\n"
+        } else {
+            failureBanner = ""
+        }
         let doc = """
         <!DOCTYPE html>
         <html lang="en"><head><meta charset="utf-8"><title>targeted-mutation-swift report</title>
@@ -507,6 +549,7 @@ public enum Reporting {
         .card{border:1px solid #d0d7de;border-radius:8px;padding:12px 16px;min-width:140px}
         .card h3{margin:0 0 4px;font-size:12px;color:#57606a;text-transform:uppercase}
         .card p{margin:0;font-size:20px;font-weight:600}
+        .banner-error{border:1px solid #cf222e;background:#ffebe9;color:#cf222e;border-radius:8px;padding:12px 16px;margin:16px 0;white-space:pre-wrap}
         table{border-collapse:collapse;width:100%;margin-top:16px;font-size:13px}
         th,td{border:1px solid #d0d7de;padding:8px;text-align:left;vertical-align:top}
         th{background:#f6f8fa}
@@ -519,7 +562,8 @@ public enum Reporting {
         .empty{text-align:center;color:#57606a;padding:24px 8px}
         </style></head><body>
         <h1>targeted-mutation-swift</h1>
-        <div class="cards">
+        \(failureBanner)<div class="cards">
+        <div class="card"><h3>Evaluation</h3><p>\(htmlEscape(report.evaluation))</p></div>
         <div class="card"><h3>Mutation Score</h3><p>\(htmlEscape(scoreText + gateText))</p></div>
         <div class="card"><h3>Candidates</h3><p>\(report.candidates)</p></div>
         <div class="card"><h3>Elapsed</h3><p>\(String(format: "%.3f", report.elapsedSeconds))s</p></div>

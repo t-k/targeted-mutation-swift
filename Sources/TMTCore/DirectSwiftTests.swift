@@ -11,6 +11,7 @@ struct DirectSwiftTests {
     private let timeout: Double
     private let killGrace: Double
     private let escalations: EscalationCounter
+    private let abnormalExitHook: AbnormalExitHookRunner?
 
     static func validated(backend: Backend, lane: Lane, expected: [String]) throws -> DirectSwiftTests? {
         guard backend.filter == nil,
@@ -41,7 +42,8 @@ struct DirectSwiftTests {
         }
         #endif
         let direct = DirectSwiftTests(invocations: commands, lane: lane, timeout: backend.testTimeout,
-                                      killGrace: backend.killGrace, escalations: backend.escalations)
+                                      killGrace: backend.killGrace, escalations: backend.escalations,
+                                      abnormalExitHook: backend.abnormalExitHook)
         let control = try direct.test(environment: [:])
         return control.state == .passed && control.inventory == expected ? direct : nil
     }
@@ -67,6 +69,7 @@ struct DirectSwiftTests {
                                                  timeout: remaining, killGrace: killGrace, escalations: escalations,
                                                  environment: environment)
             let decoded = TestResult.parse(result)
+            abnormalExitHook?.runIfAbnormal(command: result, parsed: decoded, at: targetLane.project)
             // A separate invocation for an unused framework or bundle can legitimately run zero tests.
             if decoded.state == .unconfirmed && result.success && decoded.inventory.isEmpty,
                result.output.contains("Executed 0 tests") || result.output.contains("Test run with 0 tests") { continue }

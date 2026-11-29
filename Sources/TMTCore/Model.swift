@@ -1,12 +1,16 @@
 import Foundation
 
 public enum TMTVersion {
-    public static let current = "0.6.1"
+    public static let current = "0.7.0"
 }
 
 public struct TMTError: Error, CustomStringConvertible, Sendable {
     public let description: String
-    public init(_ description: String) { self.description = description }
+    public let report: Report?
+    public init(_ description: String, report: Report? = nil) {
+        self.description = description
+        self.report = report
+    }
 }
 
 struct SourceMap {
@@ -235,7 +239,36 @@ public struct RunStats: Codable, Sendable {
     public internal(set) var warnings: [String]?
     public internal(set) var interrupted: Bool?
     public internal(set) var unevaluated: Int?
-    public internal(set) var killGraceEscalations: Int?
+    public internal(set) var killGraceExited = 0
+    public internal(set) var killGraceEscalations = 0
+    public internal(set) var afterAbnormalExitRuns: Int?
+    public internal(set) var baselineFailure: String?
+
+    public init() {}
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        builds = try c.decodeIfPresent(Int.self, forKey: .builds) ?? 0
+        mutationReplays = try c.decodeIfPresent(Int.self, forKey: .mutationReplays) ?? 0
+        directReplays = try c.decodeIfPresent(Int.self, forKey: .directReplays) ?? 0
+        narrowedReplays = try c.decodeIfPresent(Int.self, forKey: .narrowedReplays)
+        sourceRuns = try c.decodeIfPresent(Int.self, forKey: .sourceRuns) ?? 0
+        resumed = try c.decodeIfPresent(Int.self, forKey: .resumed) ?? 0
+        timing = try c.decodeIfPresent([String: PhaseTiming].self, forKey: .timing)
+        sourceRoutes = try c.decodeIfPresent([String: Int].self, forKey: .sourceRoutes)
+        reusedEdits = try c.decodeIfPresent(Int.self, forKey: .reusedEdits)
+        buildCache = try c.decodeIfPresent(String.self, forKey: .buildCache)
+        buildCacheDetail = try c.decodeIfPresent(String.self, forKey: .buildCacheDetail)
+        staleReplayIDs = try c.decodeIfPresent([String].self, forKey: .staleReplayIDs)
+        emptyScopeReason = try c.decodeIfPresent(String.self, forKey: .emptyScopeReason)
+        warnings = try c.decodeIfPresent([String].self, forKey: .warnings)
+        interrupted = try c.decodeIfPresent(Bool.self, forKey: .interrupted)
+        unevaluated = try c.decodeIfPresent(Int.self, forKey: .unevaluated)
+        killGraceExited = try c.decodeIfPresent(Int.self, forKey: .killGraceExited) ?? 0
+        killGraceEscalations = try c.decodeIfPresent(Int.self, forKey: .killGraceEscalations) ?? 0
+        afterAbnormalExitRuns = try c.decodeIfPresent(Int.self, forKey: .afterAbnormalExitRuns)
+        baselineFailure = try c.decodeIfPresent(String.self, forKey: .baselineFailure)
+    }
 }
 
 public struct ReplayCandidateSummary: Equatable, Sendable {
@@ -264,7 +297,8 @@ public struct ReplayCandidateSummary: Equatable, Sendable {
 }
 
 public struct Report: Codable, Sendable {
-    public let schema = 1
+    public let schema: Int
+    public let evaluation: String
     public let candidates: Int
     public let counts: [String: Int]
     public let mutationScore: Double?
@@ -273,7 +307,8 @@ public struct Report: Codable, Sendable {
     public let findings: [Finding]
     public let elapsedSeconds: Double
 
-    init(findings: [Finding], stats: RunStats, elapsedSeconds: Double, minScore: Double? = nil) {
+    init(findings: [Finding], stats: RunStats, elapsedSeconds: Double, minScore: Double? = nil, evaluation: String? = nil) {
+        self.schema = 1
         candidates = findings.count
         counts = Dictionary(grouping: findings, by: { $0.status.rawValue }).mapValues(\.count)
         let killed = findings.count { $0.status == .killed }
@@ -284,9 +319,40 @@ public struct Report: Codable, Sendable {
         self.stats = stats
         self.findings = findings
         self.elapsedSeconds = elapsedSeconds
+        if let evaluation {
+            self.evaluation = evaluation
+        } else if stats.baselineFailure != nil {
+            self.evaluation = "baseline-failed"
+        } else if stats.interrupted == true || findings.contains(where: { $0.status.incomplete }) {
+            self.evaluation = "incomplete"
+        } else {
+            self.evaluation = "complete"
+        }
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schema = try c.decodeIfPresent(Int.self, forKey: .schema) ?? 1
+        candidates = try c.decode(Int.self, forKey: .candidates)
+        counts = try c.decode([String: Int].self, forKey: .counts)
+        mutationScore = try c.decodeIfPresent(Double.self, forKey: .mutationScore)
+        minScore = try c.decodeIfPresent(Double.self, forKey: .minScore)
+        stats = try c.decode(RunStats.self, forKey: .stats)
+        findings = try c.decode([Finding].self, forKey: .findings)
+        elapsedSeconds = try c.decode(Double.self, forKey: .elapsedSeconds)
+        if let decodedEval = try c.decodeIfPresent(String.self, forKey: .evaluation) {
+            evaluation = decodedEval
+        } else if stats.baselineFailure != nil {
+            evaluation = "baseline-failed"
+        } else if stats.interrupted == true || findings.contains(where: { $0.status.incomplete }) {
+            evaluation = "incomplete"
+        } else {
+            evaluation = "complete"
+        }
     }
 
     public var exitCode: Int32 {
+        if evaluation == "baseline-failed" || stats.baselineFailure != nil { return 1 }
         if stats.interrupted == true || findings.contains(where: { $0.status.incomplete }) { return 3 }
         if let minScore {
             if let score = mutationScore, score < minScore { return 2 }
@@ -297,7 +363,7 @@ public struct Report: Codable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case schema, candidates, counts, mutationScore, minScore, stats, findings, elapsedSeconds
+        case schema, evaluation, candidates, counts, mutationScore, minScore, stats, findings, elapsedSeconds
     }
 }
 

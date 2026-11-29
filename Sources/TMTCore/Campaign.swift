@@ -37,6 +37,7 @@ public struct Configuration: Sendable {
     public var timeout: Double? = nil
     public var buildTimeout: Double = 600
     public var killGrace: Double = 0
+    public var afterAbnormalExit: String? = nil
     public var buildCache: URL?
     public var buildLog: URL? = nil
     public var baselineIDs: Set<String> = []
@@ -378,11 +379,41 @@ public enum Campaign {
 
         let initialTimeout = config.timeout ?? 120
         let escalations = EscalationCounter()
+        let abnormalExitHook = config.afterAbnormalExit.map { AbnormalExitHookRunner(command: $0, timeout: min(60.0, max(10.0, initialTimeout))) }
+        func appendWarning(_ message: String) {
+            if stats.warnings == nil { stats.warnings = [] }
+            if stats.warnings?.contains(message) == false {
+                stats.warnings?.append(message)
+            }
+            telemetry.phase("Warning: \(message)")
+        }
+        func syncProcessStats() {
+            stats.killGraceExited = escalations.exitedCount
+            stats.killGraceEscalations = escalations.count
+            if let abnormalExitHook {
+                if abnormalExitHook.runs > 0 {
+                    stats.afterAbnormalExitRuns = abnormalExitHook.runs
+                }
+                for w in abnormalExitHook.warnings {
+                    appendWarning(w)
+                }
+            }
+        }
+        func makeBaselineFailure(_ message: String) -> TMTError {
+            syncProcessStats()
+            stats.baselineFailure = message
+            stats.timing = telemetry.snapshot()
+            let elapsed = started.duration(to: .now).components
+            let report = Report(findings: [], stats: stats,
+                                elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
+                                minScore: config.minScore, evaluation: "baseline-failed")
+            return TMTError(message, report: report)
+        }
         var backend = Backend(swift: config.swift, xcode: config.xcode, filter: config.filter, buildTimeout: config.buildTimeout,
                               testTimeout: initialTimeout, killGrace: config.killGrace,
                               buildJobs: max(1, min(config.jobs, 8)), swiftBuildSystem: config.swiftBuildSystem,
                               xcrun: config.xcrun, buildLog: buildLogWriter, heartbeatInterval: config.buildProgressInterval,
-                              escalations: escalations)
+                              escalations: escalations, abnormalExitHook: abnormalExitHook)
         var normalInventory: [String] = []
         var reusableLane: Lane?
         var cache: BaselineBuildCache?
@@ -419,7 +450,13 @@ public enum Campaign {
             func buildBaseline() throws -> CommandResult {
                 telemetry.phase("Building baseline")
                 stats.builds += 1
-                return try telemetry.measure("baseline-build") { try backend.build(control, phase: "Building baseline", telemetry: telemetry) }
+                do {
+                    return try telemetry.measure("baseline-build") { try backend.build(control, phase: "Building baseline", telemetry: telemetry) }
+                } catch {
+                    if Interruptions.requested { throw error }
+                    if let existing = error as? TMTError, existing.report != nil { throw existing }
+                    throw makeBaselineFailure("Baseline build failed: \(error)")
+                }
             }
             func useColdArtifacts(reason: String) throws {
                 cache?.discardImage()
@@ -439,8 +476,15 @@ public enum Campaign {
             func testBaseline() throws -> TestResult {
                 telemetry.phase(config.xcode == nil ? "Running baseline tests" : "Running Xcode baseline tests")
                 let testStart = ContinuousClock.now
-                let res = try telemetry.measure(config.xcode == nil ? "baseline-test" : "baseline-xcode") {
-                    try backend.test(control)
+                let res: TestResult
+                do {
+                    res = try telemetry.measure(config.xcode == nil ? "baseline-test" : "baseline-xcode") {
+                        try backend.test(control)
+                    }
+                } catch {
+                    if Interruptions.requested { throw error }
+                    if let existing = error as? TMTError, existing.report != nil { throw existing }
+                    throw makeBaselineFailure("Baseline tests failed: \(error)")
                 }
                 let d = testStart.duration(to: .now).components
                 lastBaselineTestSeconds = Double(d.seconds) + Double(d.attoseconds) / 1e18
@@ -454,9 +498,9 @@ public enum Campaign {
             guard build.success else {
                 if Interruptions.requested { throw TMTError("Interrupted during baseline build") }
                 if build.timedOut {
-                    throw TMTError("Baseline build timed out after \(formatSeconds(config.buildTimeout)) (pass --build-timeout <SECONDS> to increase): \(build.brief)")
+                    throw makeBaselineFailure("Baseline build timed out after \(formatSeconds(config.buildTimeout)) (pass --build-timeout <SECONDS> to increase): \(build.brief)")
                 }
-                throw TMTError("Baseline build failed: \(build.brief)")
+                throw makeBaselineFailure("Baseline build failed: \(build.brief)")
             }
             stageBaseline()
             var suite = try testBaseline()
@@ -468,9 +512,9 @@ public enum Campaign {
                     guard build.success else {
                         if Interruptions.requested { throw TMTError("Interrupted during baseline build") }
                         if build.timedOut {
-                            throw TMTError("Baseline build timed out after \(formatSeconds(config.buildTimeout)) (pass --build-timeout <SECONDS> to increase): \(build.brief)")
+                            throw makeBaselineFailure("Baseline build timed out after \(formatSeconds(config.buildTimeout)) (pass --build-timeout <SECONDS> to increase): \(build.brief)")
                         }
-                        throw TMTError("Baseline build failed: \(build.brief)")
+                        throw makeBaselineFailure("Baseline build failed: \(build.brief)")
                     }
                     stageBaseline()
                     suite = try testBaseline()
@@ -479,9 +523,9 @@ public enum Campaign {
             guard suite.state == .passed else {
                 if Interruptions.requested { throw TMTError("Interrupted during baseline tests") }
                 if suite.state == .timedOut {
-                    throw TMTError("Baseline tests timed out after \(formatSeconds(initialTimeout)) (pass --timeout <SECONDS> to increase): \(suite.detail)")
+                    throw makeBaselineFailure("Baseline tests timed out after \(formatSeconds(initialTimeout)) (pass --timeout <SECONDS> to increase): \(suite.detail)")
                 }
-                throw TMTError("Baseline tests did not pass or no tests executed: \(suite.detail)")
+                throw makeBaselineFailure("Baseline tests did not pass or no tests executed: \(suite.detail)")
             }
             if config.timeout == nil {
                 let adaptive = max(10.0, min(120.0, 5.0 + 5.0 * lastBaselineTestSeconds))
@@ -489,7 +533,7 @@ public enum Campaign {
                                   buildTimeout: backend.buildTimeout, testTimeout: adaptive, killGrace: backend.killGrace,
                                   buildJobs: backend.buildJobs, swiftBuildSystem: backend.swiftBuildSystem,
                                   xcrun: backend.xcrun, buildLog: backend.buildLog, heartbeatInterval: backend.heartbeatInterval,
-                                  escalations: escalations)
+                                  escalations: escalations, abnormalExitHook: abnormalExitHook)
             }
             if staged {
                 do { try cache?.publish() }
@@ -619,10 +663,11 @@ public enum Campaign {
                                     let probeDir = try traceDirectory(in: shared)
                                     probeDirs.append(probeDir)
                                     let probeRun: TestResult
+                                    var probeWriteError = false
                                     do {
                                         probeRun = try telemetry.measure("shared-reachability-probe") {
                                             let env = traceEnvironment(for: probeDir)
-                                            defer { finishTraceRun() }
+                                            defer { probeWriteError = finishTraceRun() }
                                             return try backend.test(shared, environment: env,
                                                                     onlyTests: [testID], xcodeFilterMap: xcodeFilterMap)
                                         }
@@ -630,8 +675,15 @@ public enum Campaign {
                                         if Interruptions.requested { probeOK = false; break }
                                         throw error
                                     }
-                                    guard probeRun.state == .passed, probeRun.inventory == [testID] else {
+                                    guard !probeWriteError, probeRun.state == .passed, probeRun.inventory == [testID] else {
                                         probeOK = false
+                                        if !Interruptions.requested {
+                                            let reason = Self.describeControlMismatch(
+                                                prefix: "Per-test reachability probe for \(testID)",
+                                                run: probeRun, expectedInventory: [testID], writeError: probeWriteError
+                                            )
+                                            appendWarning("\(reason); disabling narrowed replays.")
+                                        }
                                         break
                                     }
                                     let probeObs = Observations(path: probeDir)
@@ -650,6 +702,12 @@ public enum Campaign {
                                     reachedBySite = validatedMap
                                 }
                             }
+                        } else if !Interruptions.requested {
+                            let reason = Self.describeControlMismatch(
+                                prefix: "Shared control run",
+                                run: run, expectedInventory: normalInventory, writeError: controlWriteError
+                            )
+                            appendWarning("\(reason); falling back to isolated source edits.")
                         }
 
                         if controlPassed {
@@ -870,7 +928,7 @@ public enum Campaign {
                                         killGrace: backend.killGrace,
                                         buildJobs: max(1, config.jobs / workerCount), swiftBuildSystem: backend.swiftBuildSystem,
                                         xcrun: backend.xcrun, buildLog: backend.buildLog, heartbeatInterval: backend.heartbeatInterval,
-                                        escalations: escalations)
+                                        escalations: escalations, abnormalExitHook: abnormalExitHook)
             DispatchQueue.concurrentPerform(iterations: workers.count) { worker in
                 while let item = output.next() {
                     if Interruptions.requested {
@@ -941,12 +999,46 @@ public enum Campaign {
         }
         if Interruptions.requested { stats.interrupted = true }
         if unevaluatedCount > 0 { stats.unevaluated = unevaluatedCount }
-        if escalations.count > 0 { stats.killGraceEscalations = escalations.count }
+        syncProcessStats()
         stats.timing = telemetry.snapshot()
         let elapsed = started.duration(to: .now).components
         return Report(findings: findings, stats: stats,
                       elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
                       minScore: config.minScore)
+    }
+
+    static func describeControlMismatch(prefix: String, run: TestResult, expectedInventory: [String], writeError: Bool) -> String {
+        if writeError {
+            return "\(prefix) encountered a trace write error"
+        }
+        if run.state != .passed {
+            var details: [String] = ["state=\(run.state)"]
+            if !run.failedTests.isEmpty {
+                let sample = run.failedTests.prefix(5).joined(separator: ", ")
+                let more = run.failedTests.count > 5 ? " (+\(run.failedTests.count - 5) more)" : ""
+                details.append("failed tests: \(sample)\(more)")
+            } else if !run.detail.isEmpty {
+                let firstLine = run.detail.split(whereSeparator: \.isNewline).first.map(String.init) ?? run.detail
+                details.append(Reporting.safe(String(firstLine.prefix(160))))
+            }
+            return "\(prefix) did not pass (\(details.joined(separator: "; ")))"
+        }
+        let expectedSet = Set(expectedInventory)
+        let actualSet = Set(run.inventory)
+        let missing = expectedSet.subtracting(actualSet).sorted()
+        let extra = actualSet.subtracting(expectedSet).sorted()
+        var diffs: [String] = ["expected \(expectedInventory.count), got \(run.inventory.count)"]
+        if !missing.isEmpty {
+            let sample = missing.prefix(3).joined(separator: ", ")
+            let more = missing.count > 3 ? " (+\(missing.count - 3) more)" : ""
+            diffs.append("missing: \(sample)\(more)")
+        }
+        if !extra.isEmpty {
+            let sample = extra.prefix(3).joined(separator: ", ")
+            let more = extra.count > 3 ? " (+\(extra.count - 3) more)" : ""
+            diffs.append("extra: \(sample)\(more)")
+        }
+        return "\(prefix) inventory mismatch (\(diffs.joined(separator: "; ")))"
     }
 
     private static func assertionDetail(baseline: Set<Bool>, mutated: Set<Bool>, diverged: Bool,

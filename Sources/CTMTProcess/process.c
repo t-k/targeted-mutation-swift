@@ -294,7 +294,9 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
                             grace_ticks += 1;
                             nanosleep(&short_wait, NULL);
                         }
-                        if (!exited_during_grace) {
+                        if (exited_during_grace) {
+                            result.exited_during_grace = 1;
+                        } else {
                             result.sigkill_escalated = 1;
                         }
                     }
