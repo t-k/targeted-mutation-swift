@@ -90,6 +90,7 @@ jobs:
           name: binary-${{ matrix.target }}
           path: dist/targeted-mutation-swift
           if-no-files-found: error
+          retention-days: 1
 
   publish:
     name: Package artifact bundle, Homebrew formula, and GitHub Release
