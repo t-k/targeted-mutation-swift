@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import Testing
 @testable import TMTCore
@@ -46,12 +47,19 @@ private func waitForFile(_ url: URL, timeoutSeconds: Double = 10.0) -> Bool {
     return FileManager.default.fileExists(atPath: url.path)
 }
 
+private final class UncheckedProcessBox: @unchecked Sendable {
+    let process: Process
+    init(_ process: Process) { self.process = process }
+}
+
 private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) -> Bool {
-    let deadline = ContinuousClock.now + .milliseconds(Int(timeoutSeconds * 1000))
-    while proc.isRunning && ContinuousClock.now < deadline {
-        Thread.sleep(forTimeInterval: 0.02)
+    let done = DispatchSemaphore(value: 0)
+    let box = UncheckedProcessBox(proc)
+    DispatchQueue.global(qos: .userInitiated).async {
+        box.process.waitUntilExit()
+        done.signal()
     }
-    return !proc.isRunning
+    return done.wait(timeout: .now() + timeoutSeconds) == .success
 }
 
 @Test func cliSigtermDuringSharedReplayFlushesPartialJSONAndCleansUp() throws {
@@ -150,8 +158,8 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
 
     let stdoutFile = root.appendingPathComponent("stdout.json")
     let stderrFile = root.appendingPathComponent("stderr.log")
-    fm.createFile(atPath: stdoutFile.path, contents: nil)
-    fm.createFile(atPath: stderrFile.path, contents: nil)
+    _ = fm.createFile(atPath: stdoutFile.path, contents: nil)
+    _ = fm.createFile(atPath: stderrFile.path, contents: nil)
     let stdoutHandle = try FileHandle(forWritingTo: stdoutFile)
     let stderrHandle = try FileHandle(forWritingTo: stderrFile)
     defer {
@@ -290,8 +298,8 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
 
     let stdoutFile = root.appendingPathComponent("stdout.log")
     let stderrFile = root.appendingPathComponent("stderr.log")
-    fm.createFile(atPath: stdoutFile.path, contents: nil)
-    fm.createFile(atPath: stderrFile.path, contents: nil)
+    _ = fm.createFile(atPath: stdoutFile.path, contents: nil)
+    _ = fm.createFile(atPath: stderrFile.path, contents: nil)
     let stdoutHandle = try FileHandle(forWritingTo: stdoutFile)
     let stderrHandle = try FileHandle(forWritingTo: stderrFile)
     defer {
@@ -569,8 +577,8 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
 
     let stdoutFile = root.appendingPathComponent("stdout.json")
     let stderrFile = root.appendingPathComponent("stderr.log")
-    fm.createFile(atPath: stdoutFile.path, contents: nil)
-    fm.createFile(atPath: stderrFile.path, contents: nil)
+    _ = fm.createFile(atPath: stdoutFile.path, contents: nil)
+    _ = fm.createFile(atPath: stderrFile.path, contents: nil)
     let stdoutHandle = try FileHandle(forWritingTo: stdoutFile)
     let stderrHandle = try FileHandle(forWritingTo: stderrFile)
     defer {
