@@ -76,15 +76,18 @@ struct DirectSwiftTests {
             }
         }
         func finalize(_ finalResult: TestResult) -> TestResult {
+            let totalDuration = clock.duration(to: .now).components
+            let totalElapsed = Double(totalDuration.seconds) + Double(totalDuration.attoseconds) / 1e18
+            let timed = finalResult.elapsedSeconds == nil ? finalResult.withElapsedSeconds(totalElapsed) : finalResult
             hooksDispatched = true
             if let abnormalReason {
                 abnormalExitHook?.run(reason: abnormalReason, at: targetLane.project)
             }
-            if finalResult.state != .passed {
-                let cmd = lastFailedCommand ?? CommandResult(code: 1, signal: 0, timedOut: finalResult.state == .timedOut, output: finalResult.detail)
-                failedTrialHook?.runIfFailed(command: cmd, parsed: finalResult, at: targetLane.project)
+            if timed.state != .passed {
+                let cmd = lastFailedCommand ?? CommandResult(code: 1, signal: 0, timedOut: timed.state == .timedOut, output: timed.detail)
+                failedTrialHook?.runIfFailed(command: cmd, parsed: timed, at: targetLane.project)
             }
-            return finalResult
+            return timed
         }
         for command in invocations {
             let elapsed = clock.duration(to: .now).components

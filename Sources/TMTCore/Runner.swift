@@ -466,6 +466,19 @@ struct TestResult: Sendable {
     let inventory: [String]
     let failedTests: [String]
     let detail: String
+    let elapsedSeconds: Double?
+
+    init(state: TestState, inventory: [String], failedTests: [String], detail: String, elapsedSeconds: Double? = nil) {
+        self.state = state
+        self.inventory = inventory
+        self.failedTests = failedTests
+        self.detail = detail
+        self.elapsedSeconds = elapsedSeconds
+    }
+
+    func withElapsedSeconds(_ elapsed: Double) -> TestResult {
+        TestResult(state: state, inventory: inventory, failedTests: failedTests, detail: detail, elapsedSeconds: elapsed)
+    }
 
     private struct SwiftTestingRecord: Decodable {
         struct Message: Decodable {
@@ -717,6 +730,7 @@ struct Backend: Sendable {
     let filter: String?
     let buildTimeout: Double
     let testTimeout: Double
+    let isAdaptiveTimeout: Bool
     var killGrace: Double = 0
     let buildJobs: Int
     let swiftBuildSystem: String?
@@ -729,6 +743,7 @@ struct Backend: Sendable {
     let failedTrialHook: FailedTrialHookRunner?
 
     init(swift: String, xcode: XcodeConfiguration?, filter: String?, buildTimeout: Double, testTimeout: Double,
+         isAdaptiveTimeout: Bool = false,
          killGrace: Double = 0, buildJobs: Int, swiftBuildSystem: String?, xcrun: String = "/usr/bin/xcrun",
          buildLog: BuildLogWriter? = nil, heartbeatInterval: Double = 15.0,
          escalations: EscalationCounter = EscalationCounter(),
@@ -739,6 +754,7 @@ struct Backend: Sendable {
         self.filter = filter
         self.buildTimeout = buildTimeout
         self.testTimeout = testTimeout
+        self.isAdaptiveTimeout = isAdaptiveTimeout
         self.killGrace = killGrace
         self.buildJobs = buildJobs
         self.swiftBuildSystem = swiftBuildSystem
@@ -814,7 +830,10 @@ struct Backend: Sendable {
                 }
             }
             launched = true
+            let testStart = ContinuousClock.now
             let cmd = try runner.run(swift, args, at: lane.project, timeout: testTimeout, killGrace: killGrace, escalations: escalations, environment: environment)
+            let testDuration = testStart.duration(to: .now).components
+            let testElapsed = Double(testDuration.seconds) + Double(testDuration.attoseconds) / 1e18
             abnormalReason = AbnormalExitHookRunner.reason(command: cmd)
             failedOutcome = abnormalReason ?? "unconfirmed"
             let streamData: Data?
@@ -829,7 +848,7 @@ struct Backend: Sendable {
             } else {
                 streamData = nil
             }
-            let parsed = TestResult.parse(cmd, eventStream: streamData)
+            let parsed = TestResult.parse(cmd, eventStream: streamData).withElapsedSeconds(testElapsed)
             if abnormalReason == nil {
                 abnormalReason = AbnormalExitHookRunner.reason(command: cmd, parsed: parsed)
             }
@@ -878,20 +897,24 @@ struct Backend: Sendable {
             forwarded[key] = value
             if key.hasPrefix("TMT_SWIFT_RUN_") { forwarded["TEST_RUNNER_\(key)"] = value }
         }
+        let xcodeStart = ContinuousClock.now
         let results = try runner.run(xcrun, args, at: lane.project, timeout: testTimeout, killGrace: killGrace, escalations: escalations, environment: forwarded)
+        let xcodeDuration = xcodeStart.duration(to: .now).components
+        let xcodeElapsed = Double(xcodeDuration.seconds) + Double(xcodeDuration.attoseconds) / 1e18
         var hooksDispatched = false
         defer {
             if !hooksDispatched {
-                let fallback = TestResult(state: results.timedOut ? .timedOut : .unconfirmed, inventory: [], failedTests: [], detail: results.brief)
+                let fallback = TestResult(state: results.timedOut ? .timedOut : .unconfirmed, inventory: [], failedTests: [], detail: results.brief, elapsedSeconds: xcodeElapsed)
                 abnormalExitHook?.runIfAbnormal(command: results, parsed: fallback, at: lane.project)
                 failedTrialHook?.runIfFailed(command: results, parsed: fallback, at: lane.project)
             }
         }
         func finalize(_ parsed: TestResult) -> TestResult {
+            let timed = parsed.elapsedSeconds == nil ? parsed.withElapsedSeconds(xcodeElapsed) : parsed
             hooksDispatched = true
-            abnormalExitHook?.runIfAbnormal(command: results, parsed: parsed, at: lane.project)
-            failedTrialHook?.runIfFailed(command: results, parsed: parsed, at: lane.project)
-            return parsed
+            abnormalExitHook?.runIfAbnormal(command: results, parsed: timed, at: lane.project)
+            failedTrialHook?.runIfFailed(command: results, parsed: timed, at: lane.project)
+            return timed
         }
         let diagPrefix = TestResult.processDiagnostic(results, lastStartedTest: TestResult.extractLastStartedTest(from: results.output))
         func withDiag(_ text: String) -> String {

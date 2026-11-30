@@ -37,7 +37,7 @@ Tagged releases publish prebuilt binaries for macOS (`arm64`) and Linux (`x86_64
 
 ```sh
 # Download and install a prebuilt release tarball (example: macOS arm64)
-TAG="v0.8.1"
+TAG="v0.8.2"
 curl -fsSL "https://github.com/t-k/targeted-mutation-swift/releases/download/${TAG}/targeted-mutation-swift-${TAG}-macos-arm64.tar.gz" \
   | tar -xz -C ~/.local/bin targeted-mutation-swift
 targeted-mutation-swift --version
@@ -434,7 +434,8 @@ See [docs/design/execution.md](docs/design/execution.md) for the execution archi
 ### Operational caveats
 
 - **Checkout restoration & external state:** Each test invocation backs up the lane's checkout immediately beforehand and restores it afterward (in source builds, the mutated source file is then restored to its original snapshot), and macOS timeouts/interrupts also stop detached child processes tracked via `libproc`. Keep state outside the checkout (databases, network services, fixed ports, Simulator state) repeatable across runs, and ensure build plugins and tests tolerate directory relocation.
-- **Shared control inventory mismatches:** When the shared control run passes with a different test inventory than the baseline, `targeted-mutation-swift` warns with `missing` / `extra` test names and falls back to isolated source builds. A common cause is run-specific values (UUIDs, random hex tokens, timestamps, or generated IDs) inside Swift Testing parameterized display names or dynamically named tests—use deterministic display names so baseline and control inventories match.
+- **Shared control inventory mismatches:** When the shared control run passes with a different test inventory than the baseline, `targeted-mutation-swift` warns with `missing` / `extra` test names and falls back to isolated source builds. A common cause is run-specific values (UUIDs, random hex tokens, timestamps, or generated IDs) inside Swift Testing parameterized display names or dynamically named tests—the warning includes a masked example (such as `(e.g. .../<UUID>)`) so you can locate and stabilize those display names.
+- **Interruptions (`SIGTERM`) through wrappers and shims:** When invoking `targeted-mutation-swift` through a wrapper or shim (such as `swift package --disable-sandbox tmt`, `mint run`, `swiftly`, `asdf`, or `mise`) under `timeout -s TERM` or a CI job timeout, the wrapper may exit before the underlying `targeted-mutation-swift` process finishes flushing its partial report and cleaning up temporary workspaces—making the output file appear empty or incomplete immediately after `timeout` returns. Invoke the `targeted-mutation-swift` binary directly (or wait for the underlying process to close the output file) when scripting `SIGTERM`-bounded runs.
 - **Timing metrics:** `stats.timing` sums task durations within each phase; parallel worker phases can exceed wall-clock `elapsedSeconds`. Always compare end-to-end `elapsedSeconds` across runs.
 - **Xcode qualification:** Xcode projects separate `build-for-testing` (`baseline-build` / `shared-build` / `source-build`) from `test-without-building` (`baseline-xcode` / `shared-replay` / `source-xcode`), enabling shared-bundle replay via `TEST_RUNNER_TMT_SWIFT_RUN_*`, per-run loopback HTTP trace collection, automatic `XCUIApplication.launch()` environment forwarding, and automatic fallback to isolated source builds for unsupported sites. Bundled fixtures cover both a macOS host XCTest scheme (`--xcode-only`) and an iOS Simulator XCUITest app scheme (`--xcode-ui`); qualify physical-device schemes on representative application targets.
 

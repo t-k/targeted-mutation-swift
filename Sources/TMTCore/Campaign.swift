@@ -75,11 +75,55 @@ public enum Campaign {
         return (planned.candidates, planned.warnings)
     }
 
-    private static func formatSeconds(_ seconds: Double) -> String {
-        if seconds.rounded() == seconds {
-            return "\(Int(seconds))s"
+    static func formatLimitSeconds(_ seconds: Double) -> String {
+        let clampedMs = Int64((min(max(seconds, 0.001), 86_400) * 1000).rounded(.up))
+        let whole = clampedMs / 1000
+        let frac = clampedMs % 1000
+        if frac == 0 {
+            return "\(whole)s"
         }
-        return String(format: "%.2gs", seconds)
+        var fracText = String(format: "%03lld", frac)
+        while fracText.hasSuffix("0") {
+            fracText.removeLast()
+        }
+        return "\(whole).\(fracText)s"
+    }
+
+    static func formatElapsedSeconds(_ seconds: Double) -> String {
+        let safe = max(0.0, seconds)
+        if safe < 0.1 {
+            let ms = Int64((safe * 1000).rounded())
+            if ms == 0 { return "0s" }
+            var fracText = String(format: "%03lld", ms)
+            while fracText.hasSuffix("0") {
+                fracText.removeLast()
+            }
+            return "0.\(fracText)s"
+        }
+        let tenths = Int64((safe * 10).rounded())
+        let whole = tenths / 10
+        let frac = tenths % 10
+        return frac == 0 ? "\(whole)s" : "\(whole).\(frac)s"
+    }
+
+    enum TimeoutKind: Sendable {
+        case test
+        case build
+    }
+
+    static func formatTimeoutDetail(kind: TimeoutKind, elapsed: Double?, limit: Double,
+                                    isAdaptive: Bool, detail: String) -> String {
+        let elapsedPart = elapsed.map { " after \(formatElapsedSeconds($0))" } ?? ""
+        let header: String
+        switch kind {
+        case .test:
+            let limitLabel = isAdaptive ? "adaptive timeout limit" : "timeout limit"
+            header = "Test timed out\(elapsedPart) (\(limitLabel): \(formatLimitSeconds(limit)); pass --timeout <SECONDS> to increase)"
+        case .build:
+            header = "Build timed out\(elapsedPart) (build timeout limit: \(formatLimitSeconds(limit)); pass --build-timeout <SECONDS> to increase)"
+        }
+        let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? header : header + "\n" + trimmed
     }
 
     public static func run(_ config: Configuration, progress: (@Sendable (String) -> Void)? = nil) throws -> Report {
@@ -525,7 +569,7 @@ public enum Campaign {
             guard build.success else {
                 if Interruptions.requested { throw TMTError("Interrupted during baseline build") }
                 if build.timedOut {
-                    throw makeBaselineFailure("Baseline build timed out after \(formatSeconds(config.buildTimeout)) (pass --build-timeout <SECONDS> to increase): \(build.brief)")
+                    throw makeBaselineFailure("Baseline build timed out after \(formatLimitSeconds(config.buildTimeout)) (pass --build-timeout <SECONDS> to increase): \(build.brief)")
                 }
                 throw makeBaselineFailure("Baseline build failed: \(build.brief)")
             }
@@ -539,7 +583,7 @@ public enum Campaign {
                     guard build.success else {
                         if Interruptions.requested { throw TMTError("Interrupted during baseline build") }
                         if build.timedOut {
-                            throw makeBaselineFailure("Baseline build timed out after \(formatSeconds(config.buildTimeout)) (pass --build-timeout <SECONDS> to increase): \(build.brief)")
+                            throw makeBaselineFailure("Baseline build timed out after \(formatLimitSeconds(config.buildTimeout)) (pass --build-timeout <SECONDS> to increase): \(build.brief)")
                         }
                         throw makeBaselineFailure("Baseline build failed: \(build.brief)")
                     }
@@ -550,14 +594,15 @@ public enum Campaign {
             guard suite.state == .passed else {
                 if Interruptions.requested { throw TMTError("Interrupted during baseline tests") }
                 if suite.state == .timedOut {
-                    throw makeBaselineFailure("Baseline tests timed out after \(formatSeconds(initialTimeout)) (pass --timeout <SECONDS> to increase): \(suite.detail)")
+                    throw makeBaselineFailure("Baseline tests timed out after \(formatLimitSeconds(initialTimeout)) (pass --timeout <SECONDS> to increase): \(suite.detail)")
                 }
                 throw makeBaselineFailure("Baseline tests did not pass or no tests executed: \(suite.detail)")
             }
             if config.timeout == nil {
                 let adaptive = max(10.0, min(120.0, 5.0 + 5.0 * lastBaselineTestSeconds))
                 backend = Backend(swift: backend.swift, xcode: backend.xcode, filter: backend.filter,
-                                  buildTimeout: backend.buildTimeout, testTimeout: adaptive, killGrace: backend.killGrace,
+                                  buildTimeout: backend.buildTimeout, testTimeout: adaptive,
+                                  isAdaptiveTimeout: true, killGrace: backend.killGrace,
                                   buildJobs: backend.buildJobs, swiftBuildSystem: backend.swiftBuildSystem,
                                   xcrun: backend.xcrun, buildLog: backend.buildLog, heartbeatInterval: backend.heartbeatInterval,
                                   escalations: escalations, abnormalExitHook: abnormalExitHook, failedTrialHook: failedTrialHook)
@@ -714,7 +759,8 @@ public enum Campaign {
                                             let reason = Self.describeControlMismatch(
                                                 prefix: "Per-test reachability probe for \(testID)",
                                                 run: probeRun, expectedInventory: [testID], writeError: probeWriteError,
-                                                elapsedSeconds: probeElapsed, timeoutSeconds: backend.testTimeout
+                                                elapsedSeconds: probeElapsed, timeoutSeconds: backend.testTimeout,
+                                                isAdaptiveTimeout: backend.isAdaptiveTimeout
                                             )
                                             appendWarning("\(reason); disabling narrowed replays.")
                                         }
@@ -740,7 +786,8 @@ public enum Campaign {
                             let reason = Self.describeControlMismatch(
                                 prefix: "Shared control run",
                                 run: run, expectedInventory: normalInventory, writeError: controlWriteError,
-                                elapsedSeconds: controlElapsed, timeoutSeconds: backend.testTimeout
+                                elapsedSeconds: controlElapsed, timeoutSeconds: backend.testTimeout,
+                                isAdaptiveTimeout: backend.isAdaptiveTimeout
                             )
                             appendWarning("\(reason); falling back to isolated source edits.")
                         }
@@ -907,8 +954,8 @@ public enum Campaign {
                                                                   reachedTests: siteReachedTests)
                                             }
                                         } else {
-                                            sourceReasons[item.id] = result.state == .passed || result.state == .failed ?
-                                                "activation-unconfirmed" : "shared-replay-unconfirmed"
+                                            sourceReasons[item.id] = result.state == .timedOut ? "shared-replay-timeout" :
+                                                (result.state == .passed || result.state == .failed ? "activation-unconfirmed" : "shared-replay-unconfirmed")
                                             finding = nil
                                         }
                                     }
@@ -972,6 +1019,7 @@ public enum Campaign {
             let ownerAliases = aliasesByOwner
             let oracleBackend = Backend(swift: backend.swift, xcode: backend.xcode, filter: backend.filter,
                                         buildTimeout: backend.buildTimeout, testTimeout: backend.testTimeout,
+                                        isAdaptiveTimeout: backend.isAdaptiveTimeout,
                                         killGrace: backend.killGrace,
                                         buildJobs: max(1, config.jobs / workerCount), swiftBuildSystem: backend.swiftBuildSystem,
                                         xcrun: backend.xcrun, buildLog: backend.buildLog, heartbeatInterval: backend.heartbeatInterval,
@@ -1130,35 +1178,37 @@ public enum Campaign {
     }
 
     static func describeControlMismatch(prefix: String, run: TestResult, expectedInventory: [String], writeError: Bool,
-                                        elapsedSeconds: Double? = nil, timeoutSeconds: Double? = nil) -> String {
+                                        elapsedSeconds: Double? = nil, timeoutSeconds: Double? = nil,
+                                        isAdaptiveTimeout: Bool = false) -> String {
         if writeError {
             return "\(prefix) encountered a trace write error"
         }
         if run.state == .timedOut {
             var timingParts: [String] = []
             if let elapsedSeconds {
-                timingParts.append("after \(formatSeconds(elapsedSeconds))")
+                timingParts.append("after \(formatElapsedSeconds(elapsedSeconds))")
             }
             if let timeoutSeconds {
-                timingParts.append("limit \(formatSeconds(timeoutSeconds))")
+                let limitLabel = isAdaptiveTimeout ? "adaptive limit" : "limit"
+                timingParts.append("\(limitLabel) \(formatLimitSeconds(timeoutSeconds))")
             }
             let timing = timingParts.isEmpty ? "" : " " + timingParts.joined(separator: ", ")
             var extra = ""
             if !run.detail.isEmpty {
                 let firstLine = run.detail.split(whereSeparator: \.isNewline).first.map(String.init) ?? run.detail
-                extra = ": \(Reporting.safe(String(firstLine.prefix(160))))"
+                extra = ": \(String(Reporting.safe(firstLine).prefix(160)))"
             }
             return "\(prefix) timed out\(timing) (pass --timeout <SECONDS> to increase)\(extra)"
         }
         if run.state != .passed {
             var details: [String] = ["state=\(run.state)"]
             if !run.failedTests.isEmpty {
-                let sample = run.failedTests.prefix(5).joined(separator: ", ")
+                let sample = run.failedTests.prefix(5).map { Reporting.safe($0) }.joined(separator: ", ")
                 let more = run.failedTests.count > 5 ? " (+\(run.failedTests.count - 5) more)" : ""
                 details.append("failed tests: \(sample)\(more)")
             } else if !run.detail.isEmpty {
                 let firstLine = run.detail.split(whereSeparator: \.isNewline).first.map(String.init) ?? run.detail
-                details.append(Reporting.safe(String(firstLine.prefix(160))))
+                details.append(String(Reporting.safe(firstLine).prefix(160)))
             }
             return "\(prefix) did not pass (\(details.joined(separator: "; ")))"
         }
@@ -1168,61 +1218,134 @@ public enum Campaign {
         let extra = actualSet.subtracting(expectedSet).sorted()
         var diffs: [String] = ["expected \(expectedInventory.count), got \(run.inventory.count)"]
         if !missing.isEmpty {
-            let sample = missing.prefix(3).joined(separator: ", ")
+            let sample = missing.prefix(3).map { Reporting.safe($0) }.joined(separator: ", ")
             let more = missing.count > 3 ? " (+\(missing.count - 3) more)" : ""
             diffs.append("missing: \(sample)\(more)")
         }
         if !extra.isEmpty {
-            let sample = extra.prefix(3).joined(separator: ", ")
+            let sample = extra.prefix(3).map { Reporting.safe($0) }.joined(separator: ", ")
             let more = extra.count > 3 ? " (+\(extra.count - 3) more)" : ""
             diffs.append("extra: \(sample)\(more)")
         }
-        if !missing.isEmpty && !extra.isEmpty && Self.hasRunSpecificTestNamePattern(missing: missing, extra: extra) {
-            diffs.append("test names appear to contain run-specific values (UUID/hex/timestamp/numeric IDs); use deterministic test display names")
+        if !missing.isEmpty && !extra.isEmpty,
+           let detected = Self.detectRunSpecificTestNamePattern(missing: Array(missing.prefix(3)), extra: Array(extra.prefix(3)))
+               ?? Self.detectRunSpecificTestNamePattern(missing: missing, extra: extra) {
+            let kindsText = detected.kinds.joined(separator: "/")
+            let safeExample = Self.abbreviateMaskedExample(Reporting.safe(detected.example), limit: 160)
+            diffs.append("test names appear to contain run-specific values (\(kindsText)); use deterministic test display names (e.g. \(safeExample))")
         }
         return "\(prefix) inventory mismatch (\(diffs.joined(separator: "; ")))"
     }
 
-    private static let runSpecificTokenPatterns: [(regex: NSRegularExpression, placeholder: String)] = {
-        let specs: [(String, String)] = [
-            (#"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"#, "<UUID>"),
-            (#"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"#, "<TIMESTAMP>"),
-            (#"(?<![A-Za-z0-9_])(?:0x[0-9a-fA-F]{4,}|[0-9a-fA-F]{16,}|(?=[0-9a-fA-F]*[0-9])(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{8,})(?![A-Za-z0-9_])"#, "<HEX>"),
-            (#"(?<!\d)\d{4,}(?!\d)"#, "<NUM>")
+    private static func abbreviateMaskedExample(_ safeText: String, limit: Int) -> String {
+        guard safeText.count > limit else { return safeText }
+        let placeholders = ["<UUID>", "<TIMESTAMP>", "<HEX>", "<NUM>"]
+        let allRanges: [Range<Int>] = placeholders.flatMap { token -> [Range<Int>] in
+            var ranges: [Range<Int>] = []
+            var searchStart = safeText.startIndex
+            while let r = safeText.range(of: token, range: searchStart..<safeText.endIndex) {
+                let lo = safeText.distance(from: safeText.startIndex, to: r.lowerBound)
+                let hi = safeText.distance(from: safeText.startIndex, to: r.upperBound)
+                ranges.append(lo..<hi)
+                searchStart = r.upperBound
+            }
+            return ranges
+        }.sorted { $0.lowerBound < $1.lowerBound }
+
+        func snapEndOutOfPlaceholder(_ endOffset: Int, minStart: Int) -> Int {
+            var end = endOffset
+            for range in allRanges where range.lowerBound < end && end < range.upperBound {
+                if range.lowerBound > minStart {
+                    end = range.lowerBound
+                }
+            }
+            return end
+        }
+
+        func snapStartOutOfPlaceholder(_ startOffset: Int, maxEnd: Int) -> Int {
+            var start = startOffset
+            for range in allRanges where range.lowerBound < start && start < range.upperBound {
+                if range.upperBound < maxEnd {
+                    start = range.upperBound
+                }
+            }
+            return start
+        }
+
+        let prefixBudget = max(1, limit - 3)
+        let prefixEnd = snapEndOutOfPlaceholder(prefixBudget, minStart: 0)
+        if allRanges.contains(where: { $0.upperBound <= prefixEnd }) {
+            let endIdx = safeText.index(safeText.startIndex, offsetBy: prefixEnd)
+            return String(safeText[..<endIdx]) + "..."
+        }
+        guard let first = allRanges.first else {
+            let endIdx = safeText.index(safeText.startIndex, offsetBy: prefixBudget)
+            return String(safeText[..<endIdx]) + "..."
+        }
+        let bodyBudget = max(20, limit - 6)
+        var endOffset = min(safeText.count, max(first.upperBound + 16, bodyBudget))
+        var startOffset = max(0, min(first.lowerBound, endOffset - bodyBudget))
+        startOffset = snapStartOutOfPlaceholder(startOffset, maxEnd: first.lowerBound)
+        let trailingReserve = endOffset < safeText.count ? 3 : 0
+        let leadingReserve = startOffset > 0 ? 3 : 0
+        let maxSlice = max(1, limit - leadingReserve - trailingReserve)
+        if endOffset - startOffset > maxSlice {
+            endOffset = startOffset + maxSlice
+        }
+        endOffset = snapEndOutOfPlaceholder(endOffset, minStart: first.upperBound)
+        let startIdx = safeText.index(safeText.startIndex, offsetBy: startOffset)
+        let endIdx = safeText.index(safeText.startIndex, offsetBy: endOffset)
+        let leading = startOffset > 0 ? "..." : ""
+        let trailing = endOffset < safeText.count ? "..." : ""
+        return leading + String(safeText[startIdx..<endIdx]) + trailing
+    }
+
+    private static let runSpecificTokenPatterns: [(regex: NSRegularExpression, placeholder: String, label: String)] = {
+        let specs: [(String, String, String)] = [
+            (#"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"#, "<UUID>", "UUID"),
+            (#"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"#, "<TIMESTAMP>", "timestamp"),
+            (#"(?<![A-Za-z0-9_])(?:0x[0-9a-fA-F]{4,}|[0-9a-fA-F]{16,}|(?=[0-9a-fA-F]*[0-9])(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{8,})(?![A-Za-z0-9_])"#, "<HEX>", "hex"),
+            (#"(?<!\d)\d{4,}(?!\d)"#, "<NUM>", "numeric ID")
         ]
-        return specs.compactMap { pattern, placeholder in
-            (try? NSRegularExpression(pattern: pattern)).map { ($0, placeholder) }
+        return specs.compactMap { pattern, placeholder, label in
+            (try? NSRegularExpression(pattern: pattern)).map { ($0, placeholder, label) }
         }
     }()
 
-    private static func normalizeRunSpecificTokens(_ name: String) -> (normalized: String, replaced: Bool) {
-        var current = name
-        var replaced = false
-        for (regex, placeholder) in runSpecificTokenPatterns {
+    private static func normalizeRunSpecificTokens(_ name: String) -> (normalized: String, kinds: [String]) {
+        var current = Reporting.safe(name)
+        var kinds: [String] = []
+        for (regex, placeholder, label) in runSpecificTokenPatterns {
             let range = NSRange(current.startIndex..., in: current)
             let matches = regex.numberOfMatches(in: current, range: range)
             if matches > 0 {
-                replaced = true
+                kinds.append(label)
                 current = regex.stringByReplacingMatches(in: current, range: range, withTemplate: placeholder)
             }
         }
-        return (current, replaced)
+        return (current, kinds)
     }
 
-    private static func hasRunSpecificTestNamePattern(missing: [String], extra: [String]) -> Bool {
-        var normalizedMissing: Set<String> = []
+    private static func detectRunSpecificTestNamePattern(missing: [String], extra: [String]) -> (kinds: [String], example: String)? {
+        var normalizedMissing: [String: [String]] = [:]
         for name in missing {
             let res = normalizeRunSpecificTokens(name)
-            if res.replaced { normalizedMissing.insert(res.normalized) }
-        }
-        guard !normalizedMissing.isEmpty else { return false }
-        for name in extra {
-            let res = normalizeRunSpecificTokens(name)
-            if res.replaced && normalizedMissing.contains(res.normalized) {
-                return true
+            if !res.kinds.isEmpty, normalizedMissing[res.normalized] == nil {
+                normalizedMissing[res.normalized] = res.kinds
             }
         }
-        return false
+        guard !normalizedMissing.isEmpty else { return nil }
+        for name in extra {
+            let res = normalizeRunSpecificTokens(name)
+            if !res.kinds.isEmpty, let missingKinds = normalizedMissing[res.normalized] {
+                var mergedKinds = missingKinds
+                for kind in res.kinds where !mergedKinds.contains(kind) {
+                    mergedKinds.append(kind)
+                }
+                return (mergedKinds, res.normalized)
+            }
+        }
+        return nil
     }
 
     private static func assertionDetail(baseline: Set<Bool>, mutated: Set<Bool>, diverged: Bool,
@@ -1296,15 +1419,34 @@ public enum Campaign {
             guard current == source.text else { throw TMTError("Source checkout changed between mutants") }
             let mutated = try item.applying(to: source.text)
             try mutated.write(to: file, atomically: true, encoding: .utf8)
+            let buildStart = ContinuousClock.now
             let build = try telemetry.measure("source-build") { try backend.build(lane, phase: "Building source mutant \(item.file):\(item.line)", telemetry: telemetry) }
+            let buildDuration = buildStart.duration(to: .now).components
+            let buildElapsed = Double(buildDuration.seconds) + Double(buildDuration.attoseconds) / 1e18
             if !build.success {
-                result = Finding(item, BuildClassifier.verdict(build, file: item.file, projectRoot: lane.project), "source-build", build.brief)
+                let buildVerdict = BuildClassifier.verdict(build, file: item.file, projectRoot: lane.project)
+                let buildDetail = buildVerdict == .timeout
+                    ? Self.formatTimeoutDetail(kind: .build, elapsed: buildElapsed, limit: backend.buildTimeout, isAdaptive: false, detail: build.brief)
+                    : build.brief
+                result = Finding(item, buildVerdict, "source-build", buildDetail)
             } else {
                 let suite = try telemetry.measure(backend.xcode == nil ? "source-test" : "source-xcode") {
                     try backend.test(lane, editedFile: item.file)
                 }
                 let verdict = Assessment.source(suite, baseline: inventory)
-                result = Finding(item, verdict, "source-replay", verdict.incomplete ? suite.detail : nil,
+                let detail: String?
+                if verdict == .timeout {
+                    detail = Self.formatTimeoutDetail(
+                        kind: .test,
+                        elapsed: suite.elapsedSeconds,
+                        limit: backend.testTimeout,
+                        isAdaptive: backend.isAdaptiveTimeout,
+                        detail: suite.detail
+                    )
+                } else {
+                    detail = verdict.incomplete ? suite.detail : nil
+                }
+                result = Finding(item, verdict, "source-replay", detail,
                                  failedTests: suite.failedTests)
             }
         } catch {
