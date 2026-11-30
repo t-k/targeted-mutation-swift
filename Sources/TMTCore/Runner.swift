@@ -29,6 +29,27 @@ public enum Interruptions {
         if let overrideValue = InterruptionTestState.shared.get() { return overrideValue }
         return tmt_interrupted() != 0
     }
+    public static var signal: Int32 {
+        if InterruptionTestState.shared.get() != nil { return 0 }
+        return tmt_interrupt_signal()
+    }
+    public static func exitCode(forSignal sig: Int32) -> Int32 {
+        sig > 0 ? 128 + sig : 130
+    }
+    public static func signalName(forSignal sig: Int32) -> String? {
+        switch sig {
+        case 0: return nil
+        case SIGINT: return "SIGINT"
+        case SIGTERM: return "SIGTERM"
+        default: return "signal \(sig)"
+        }
+    }
+    public static var exitCode: Int32 {
+        exitCode(forSignal: signal)
+    }
+    public static var signalName: String? {
+        signalName(forSignal: signal)
+    }
     static func setTestingOverride(_ value: Bool?) {
         InterruptionTestState.shared.set(value)
     }

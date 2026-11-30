@@ -372,20 +372,23 @@ public enum Campaign {
 
         telemetry.selected(selection.candidates.count, resumed: stats.resumed)
         for item in selection.candidates {
-            if let finding = byID[item.id] { telemetry.complete(applyBaseline(finding, config: config)) }
+            if let finding = byID[item.id] { telemetry.complete(progressFinding(finding, config: config)) }
         }
         let sharesBinary = !config.sourceOnly
         var owners: [ReplayEdit: String] = [:]
         var aliases: [(candidate: Candidate, owner: String)] = []
+        var aliasesByOwner: [String: [Candidate]] = [:]
         pending = pending.filter { candidate in
             let key = ReplayEdit(candidate, usesSchema: sharesBinary, observesIntegers: config.assumeStandardIntegerOperators)
             if let owner = owners[key] {
                 aliases.append((candidate, owner))
+                aliasesByOwner[owner, default: []].append(candidate)
                 return false
             }
             owners[key] = candidate.id
             return true
         }
+        var reusedEdits = 0
         var sourceReasons: [String: String] = [:]
         for item in pending {
             sourceReasons[item.id] = config.sourceOnly ? "source-only-requested" :
@@ -920,7 +923,18 @@ public enum Campaign {
                                         fallback.append(item)
                                     } else {
                                         try journal?.record(finding)
-                                        telemetry.complete(applyBaseline(finding, config: config), since: candidateStarted)
+                                        telemetry.complete(progressFinding(finding, config: config), since: candidateStarted)
+                                        if let ownedAliases = aliasesByOwner[item.id] {
+                                            for alias in ownedAliases {
+                                                let replay = Finding(alias, finding.status, finding.evidence, finding.detail,
+                                                                     failedTests: finding.failedTests, reachedTests: finding.reachedTests,
+                                                                     routeReason: finding.routeReason, reusedFrom: item.id)
+                                                byID[alias.id] = replay
+                                                try journal?.record(replay)
+                                                telemetry.complete(progressFinding(replay, config: config))
+                                                reusedEdits += 1
+                                            }
+                                        }
                                     }
                                 } else { fallback.append(item) }
                             }
@@ -955,6 +969,7 @@ public enum Campaign {
             let workers = lanes
             let preliminary = byID
             let reasons = sourceReasons
+            let ownerAliases = aliasesByOwner
             let oracleBackend = Backend(swift: backend.swift, xcode: backend.xcode, filter: backend.filter,
                                         buildTimeout: backend.buildTimeout, testTimeout: backend.testTimeout,
                                         killGrace: backend.killGrace,
@@ -983,7 +998,17 @@ public enum Campaign {
                     output.append(final, ran: true)
                     do {
                         try journal?.record(final)
-                        telemetry.complete(applyBaseline(final, config: config), since: candidateStarted)
+                        telemetry.complete(progressFinding(final, config: config), since: candidateStarted)
+                        if let ownedAliases = ownerAliases[item.id] {
+                            for alias in ownedAliases {
+                                let replay = Finding(alias, final.status, final.evidence, final.detail,
+                                                     failedTests: final.failedTests, reachedTests: final.reachedTests,
+                                                     routeReason: final.routeReason, reusedFrom: item.id)
+                                output.appendAlias(replay)
+                                try journal?.record(replay)
+                                telemetry.complete(progressFinding(replay, config: config))
+                            }
+                        }
                     } catch {
                         output.recordError(String(describing: error))
                         break
@@ -997,13 +1022,16 @@ public enum Campaign {
             let routes = Dictionary(grouping: output.findings.compactMap(\.routeReason), by: { $0 }).mapValues(\.count)
             stats.sourceRoutes = routes.isEmpty ? nil : routes
             for finding in output.findings { byID[finding.candidate.id] = finding }
+            for aliasFinding in output.aliasFindings {
+                byID[aliasFinding.candidate.id] = aliasFinding
+                reusedEdits += 1
+            }
         } else if !pending.isEmpty && Interruptions.requested {
             for item in pending {
                 byID[item.id] = Finding(item, .error, "interrupted", "Interrupted before evaluation")
             }
         }
-        var reusedEdits = 0
-        for (candidate, owner) in aliases {
+        for (candidate, owner) in aliases where byID[candidate.id] == nil {
             guard let result = byID[owner] else { continue }
             let replay = Finding(candidate, result.status, result.evidence, result.detail, failedTests: result.failedTests,
                                  reachedTests: result.reachedTests, routeReason: result.routeReason, reusedFrom: owner)
@@ -1012,6 +1040,10 @@ public enum Campaign {
             reusedEdits += 1
         }
         if reusedEdits > 0 { stats.reusedEdits = (stats.reusedEdits ?? 0) + reusedEdits }
+        if Interruptions.requested {
+            let sigLabel = Interruptions.signalName ?? "interrupt signal"
+            telemetry.phase("Received \(sigLabel), flushing partial results")
+        }
         let finalized = Self.finalizeFindings(
             candidates: selection.candidates,
             byID: byID,
@@ -1145,7 +1177,52 @@ public enum Campaign {
             let more = extra.count > 3 ? " (+\(extra.count - 3) more)" : ""
             diffs.append("extra: \(sample)\(more)")
         }
+        if !missing.isEmpty && !extra.isEmpty && Self.hasRunSpecificTestNamePattern(missing: missing, extra: extra) {
+            diffs.append("test names appear to contain run-specific values (UUID/hex/timestamp/numeric IDs); use deterministic test display names")
+        }
         return "\(prefix) inventory mismatch (\(diffs.joined(separator: "; ")))"
+    }
+
+    private static let runSpecificTokenPatterns: [(regex: NSRegularExpression, placeholder: String)] = {
+        let specs: [(String, String)] = [
+            (#"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"#, "<UUID>"),
+            (#"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"#, "<TIMESTAMP>"),
+            (#"(?<![A-Za-z0-9_])(?:0x[0-9a-fA-F]{4,}|[0-9a-fA-F]{16,}|(?=[0-9a-fA-F]*[0-9])(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{8,})(?![A-Za-z0-9_])"#, "<HEX>"),
+            (#"(?<!\d)\d{4,}(?!\d)"#, "<NUM>")
+        ]
+        return specs.compactMap { pattern, placeholder in
+            (try? NSRegularExpression(pattern: pattern)).map { ($0, placeholder) }
+        }
+    }()
+
+    private static func normalizeRunSpecificTokens(_ name: String) -> (normalized: String, replaced: Bool) {
+        var current = name
+        var replaced = false
+        for (regex, placeholder) in runSpecificTokenPatterns {
+            let range = NSRange(current.startIndex..., in: current)
+            let matches = regex.numberOfMatches(in: current, range: range)
+            if matches > 0 {
+                replaced = true
+                current = regex.stringByReplacingMatches(in: current, range: range, withTemplate: placeholder)
+            }
+        }
+        return (current, replaced)
+    }
+
+    private static func hasRunSpecificTestNamePattern(missing: [String], extra: [String]) -> Bool {
+        var normalizedMissing: Set<String> = []
+        for name in missing {
+            let res = normalizeRunSpecificTokens(name)
+            if res.replaced { normalizedMissing.insert(res.normalized) }
+        }
+        guard !normalizedMissing.isEmpty else { return false }
+        for name in extra {
+            let res = normalizeRunSpecificTokens(name)
+            if res.replaced && normalizedMissing.contains(res.normalized) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func assertionDetail(baseline: Set<Bool>, mutated: Set<Bool>, diverged: Bool,
@@ -1166,6 +1243,15 @@ public enum Campaign {
             return "The mutated comparison diverged from the original result during execution while all tests still passed. " + scope
         }
         return "The set of observed comparison results changed. " + scope
+    }
+
+    private static func progressFinding(_ finding: Finding, config: Configuration) -> Finding {
+        if config.auditIgnores, let reason = finding.candidate.suppression, !finding.status.incomplete {
+            return Finding(finding.candidate, .suppressed, "directive", reason,
+                           failedTests: finding.failedTests, reachedTests: finding.reachedTests,
+                           routeReason: finding.routeReason, reusedFrom: finding.reusedFrom)
+        }
+        return applyBaseline(finding, config: config)
     }
 
     private static func applyBaseline(_ finding: Finding, config: Configuration) -> Finding {
@@ -1257,6 +1343,7 @@ private final class WorkResults: @unchecked Sendable {
     private let items: [Candidate]
     private var index = 0
     private(set) var findings: [Finding] = []
+    private(set) var aliasFindings: [Finding] = []
     private(set) var runs = 0
     private(set) var journalError: String?
 
@@ -1281,5 +1368,11 @@ private final class WorkResults: @unchecked Sendable {
         defer { lock.unlock() }
         findings.append(finding)
         if ran { runs += 1 }
+    }
+
+    func appendAlias(_ finding: Finding) {
+        lock.lock()
+        defer { lock.unlock() }
+        aliasFindings.append(finding)
     }
 }

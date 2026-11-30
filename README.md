@@ -37,7 +37,7 @@ Tagged releases publish prebuilt binaries for macOS (`arm64`) and Linux (`x86_64
 
 ```sh
 # Download and install a prebuilt release tarball (example: macOS arm64)
-TAG="v0.8.0"
+TAG="v0.8.1"
 curl -fsSL "https://github.com/t-k/targeted-mutation-swift/releases/download/${TAG}/targeted-mutation-swift-${TAG}-macos-arm64.tar.gz" \
   | tar -xz -C ~/.local/bin targeted-mutation-swift
 targeted-mutation-swift --version
@@ -325,7 +325,7 @@ after_failed_trial = "scripts/reset-e2e-state.sh"
 | `1` | Invalid CLI usage, workspace/baseline error, or unmodified baseline build/tests failed |
 | `2` | Analysis completed with unsuppressed test gaps (or below `--min-score`) and zero incomplete verdicts |
 | `3` | Incomplete campaign (`timeout`, `unstable`, `build-error`, `error`, or `audit-disagreement`; takes precedence over exit `2`) |
-| `130` | Interrupted (`SIGINT` / `SIGTERM`) |
+| `130` / `143` | Interrupted (`SIGINT` exits `130`, `SIGTERM` exits `143`; when interrupted during execution after candidate discovery/checkpoint setup and before report finalization, flushes a partial report with `stats.interrupted: true` and cleans up temporary workspaces) |
 
 - **`text` (default):** For `analyze`, prints unsuppressed gaps and incomplete findings with candidate IDs, source-route reasons, suggestions, summary counts, and phase timings (sanitizing terminal escape sequences, control characters, and BiDi overrides). For `list`, prints one candidate line per entry.
 - **`json` & `jsonl`:** For `analyze`, uses schema version `1` with top-level `evaluation` (`"complete"`, `"incomplete"`, or `"baseline-failed"`). `jsonl` emits a summary header object on line 1 followed by one `Finding` record per line; deduplicated candidates retain their own ID and reference the evaluated owner via `reusedFrom` (`stats.sourceRoutes` counts unique source-worker evaluations excluding reused aliases). When the baseline build or test suite fails, structured output formats (`--format json|jsonl|sarif|markdown|html` or `--out` / `--<format>-out`) still write a valid `"baseline-failed"` report before exiting `1`. For `list`, `json` emits a `Candidate` array and `jsonl` emits one `Candidate` per line without a header.
@@ -434,6 +434,7 @@ See [docs/design/execution.md](docs/design/execution.md) for the execution archi
 ### Operational caveats
 
 - **Checkout restoration & external state:** Each test invocation backs up the lane's checkout immediately beforehand and restores it afterward (in source builds, the mutated source file is then restored to its original snapshot), and macOS timeouts/interrupts also stop detached child processes tracked via `libproc`. Keep state outside the checkout (databases, network services, fixed ports, Simulator state) repeatable across runs, and ensure build plugins and tests tolerate directory relocation.
+- **Shared control inventory mismatches:** When the shared control run passes with a different test inventory than the baseline, `targeted-mutation-swift` warns with `missing` / `extra` test names and falls back to isolated source builds. A common cause is run-specific values (UUIDs, random hex tokens, timestamps, or generated IDs) inside Swift Testing parameterized display names or dynamically named tests—use deterministic display names so baseline and control inventories match.
 - **Timing metrics:** `stats.timing` sums task durations within each phase; parallel worker phases can exceed wall-clock `elapsedSeconds`. Always compare end-to-end `elapsedSeconds` across runs.
 - **Xcode qualification:** Xcode projects separate `build-for-testing` (`baseline-build` / `shared-build` / `source-build`) from `test-without-building` (`baseline-xcode` / `shared-replay` / `source-xcode`), enabling shared-bundle replay via `TEST_RUNNER_TMT_SWIFT_RUN_*`, per-run loopback HTTP trace collection, automatic `XCUIApplication.launch()` environment forwarding, and automatic fallback to isolated source builds for unsupported sites. Bundled fixtures cover both a macOS host XCTest scheme (`--xcode-only`) and an iOS Simulator XCUITest app scheme (`--xcode-ui`); qualify physical-device schemes on representative application targets.
 

@@ -27,6 +27,7 @@ void tmt_install_interrupt_handlers(void) {
 }
 
 int tmt_interrupted(void) { return interrupted != 0; }
+int tmt_interrupt_signal(void) { return (int)interrupted; }
 
 int tmt_clone_file(const char *source, const char *destination) {
 #ifdef __APPLE__

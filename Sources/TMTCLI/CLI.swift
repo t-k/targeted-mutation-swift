@@ -8,17 +8,17 @@ import Glibc
 
 @main
 struct SwiftTMT {
-    static let version = "0.8.0"
+    static let version = "0.8.1"
 
     static func main() {
         Interruptions.install()
         do {
             let result = try invoke(Array(CommandLine.arguments.dropFirst()))
-            exit(Interruptions.requested ? 130 : result)
+            exit(Interruptions.requested ? Interruptions.exitCode : result)
         } catch {
             let message = "targeted-mutation-swift: \(Reporting.safe(String(describing: error)))\n"
             FileHandle.standardError.write(Data(message.utf8))
-            exit(Interruptions.requested ? 130 : 1)
+            exit(Interruptions.requested ? Interruptions.exitCode : 1)
         }
     }
 

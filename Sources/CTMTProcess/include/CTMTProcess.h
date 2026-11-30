@@ -15,6 +15,7 @@ typedef struct {
 
 void tmt_install_interrupt_handlers(void);
 int tmt_interrupted(void);
+int tmt_interrupt_signal(void);
 int tmt_clone_file(const char *source, const char *destination);
 TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *const envp[],
                                  const char *directory, const char *output, uint64_t timeout_ms,
