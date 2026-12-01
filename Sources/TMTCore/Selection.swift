@@ -313,7 +313,9 @@ final class Journal: @unchecked Sendable {
                              configuration.afterAbnormalExit ?? "", configuration.afterFailedTrial ?? "",
                              String(configuration.deterministic), String(configuration.perTestReachability),
                              String(configuration.assumeStandardIntegerOperators),
-                             configuration.timeout.map { "explicit:\($0)" } ?? "adaptive", String(configuration.buildTimeout)]
+                             configuration.timeout.map { "explicit:\($0)" } ?? "adaptive",
+                             String(configuration.timeoutAsKilled),
+                             String(configuration.buildTimeout)]
         }
         var hashes = [executableHash] + optionHashes
         var toolchainHashes: [String] = []

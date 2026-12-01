@@ -26,6 +26,7 @@ public struct ProjectConfig: Sendable, Equatable {
     public var destination: String?
     public var jobs: Int?
     public var timeout: Double?
+    public var timeoutAsKilled: Bool?
     public var buildTimeout: Double?
     public var killGrace: Double?
     public var afterAbnormalExit: String?
@@ -86,6 +87,7 @@ public struct ProjectConfig: Sendable, Equatable {
         if let v = overlay.destination { merged.destination = v }
         if let v = overlay.jobs { merged.jobs = v }
         if let v = overlay.timeout { merged.timeout = v }
+        if let v = overlay.timeoutAsKilled { merged.timeoutAsKilled = v }
         if let v = overlay.buildTimeout { merged.buildTimeout = v }
         if let v = overlay.killGrace { merged.killGrace = v }
         if let v = overlay.afterAbnormalExit { merged.afterAbnormalExit = v }
@@ -285,6 +287,7 @@ public struct ProjectConfig: Sendable, Equatable {
                 let t = try doubleVal(value, key)
                 guard t.isFinite, t > 0, t <= 86_400 else { throw TMTError("Config key 'timeout' expects seconds in (0, 86400]") }
                 config.timeout = t
+            case "timeout_as_killed": config.timeoutAsKilled = try bool(value, key)
             case "build_timeout":
                 let t = try doubleVal(value, key)
                 guard t.isFinite, t > 0, t <= 86_400 else { throw TMTError("Config key 'build_timeout' expects seconds in (0, 86400]") }

@@ -8,7 +8,7 @@ import Glibc
 
 @main
 struct SwiftTMT {
-    static let version = "0.9.1"
+    static let version = "0.9.2"
 
     static func main() {
         Interruptions.install()
@@ -155,6 +155,7 @@ struct SwiftTMT {
                 guard let n = Int(try value()), (1...64).contains(n) else { throw TMTError("Set --jobs between 1 and 64") }
                 config.jobs = n; cliSet.insert("jobs")
             case "--timeout": config.timeout = try interval(); cliSet.insert("timeout")
+            case "--timeout-as-killed": try flag(); config.timeoutAsKilled = true; cliSet.insert("timeout_as_killed")
             case "--build-timeout": config.buildTimeout = try interval(); cliSet.insert("build_timeout")
             case "--kill-grace":
                 let raw = try value()
@@ -225,6 +226,7 @@ struct SwiftTMT {
             if !cliSet.contains("workspace_root"), let v = fc.workspaceRoot { config.workspace = resolveRel(v) }
             if !cliSet.contains("jobs"), let v = fc.jobs { config.jobs = v }
             if !cliSet.contains("timeout"), let v = fc.timeout { config.timeout = v }
+            if !cliSet.contains("timeout_as_killed"), let v = fc.timeoutAsKilled { config.timeoutAsKilled = v }
             if !cliSet.contains("build_timeout"), let v = fc.buildTimeout { config.buildTimeout = v }
             if !cliSet.contains("kill_grace"), let v = fc.killGrace { config.killGrace = v }
             if !cliSet.contains("after_abnormal_exit"), let v = fc.afterAbnormalExit { config.afterAbnormalExit = v }
@@ -359,9 +361,12 @@ struct SwiftTMT {
         let result: Data
         let code: Int32
         if isList {
-            let listed = try Campaign.previewWithWarnings(config)
+            let listed = try Campaign.previewDetails(config)
             for warning in config.initialWarnings + listed.warnings {
                 writeProgress("Warning: \(warning)")
+            }
+            if listed.candidates.isEmpty, let reason = listed.emptyScopeReason {
+                writeProgress("No candidates selected: \(reason)")
             }
             result = try Reporting.candidates(listed.candidates, as: resolvedFormat)
             for extra in extraOutputs {
@@ -472,7 +477,7 @@ struct SwiftTMT {
         "--filter", "--test", "--swift", "--swift-build-system", "--workspace-root", "--checkpoint",
         "--baseline", "--write-baseline", "--replace-baseline", "--format", "--out", "--emit-todos",
         "--verbose", "-v", "--markdown-summary", "--ignore-likely-equivalent", "--text-out", "--json-out", "--jsonl-out", "--sarif-out", "--markdown-out",
-        "--html-out", "--jobs", "-j", "--timeout", "--build-timeout", "--kill-grace",
+        "--html-out", "--jobs", "-j", "--timeout", "--timeout-as-killed", "--build-timeout", "--kill-grace",
         "--after-abnormal-exit", "--after-failed-trial", "--min-score", "--build-cache", "--build-log",
         "--shard", "--xcode", "--scheme", "--destination"
     ]
@@ -587,6 +592,7 @@ struct SwiftTMT {
       --swift-build-system SYSTEM      SwiftPM build system override
       --jobs N                         Total SwiftPM build concurrency
       --timeout SECONDS                Test timeout (baseline default 120s; mutant replays default adaptive 5s + 5x baseline, capped at 120s)
+      --timeout-as-killed              Count mutant test timeouts as killed instead of incomplete (build/baseline timeouts stay unaffected)
       --build-timeout SECONDS          Build timeout (default 600)
       --kill-grace SECONDS             SIGTERM grace period before SIGKILL on timeout/interrupt (default 0, range 0..300)
       --after-abnormal-exit CMD        Shell command to run after a test process times out, crashes, or exits by signal

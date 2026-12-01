@@ -502,8 +502,13 @@ private final class Catalogue: SyntaxVisitor {
             let right = elements[slot + 1]
             let symbol = op.operator.text
             if let complement = Self.complements[symbol] {
-                let shape = elements.count == 3 ? schema(for: node, left: left, right: right, symbol: symbol) : nil
                 let originalOperator = range(op.operator)
+                let shape: SchemaSite?
+                if elements.count == 3 {
+                    shape = schema(for: node, left: left, right: right, symbol: symbol)
+                } else {
+                    shape = foldedComparisonSchema(for: node, operatorRange: originalOperator, symbol: symbol)
+                }
                 let boundaryValue = integer(right)
                 let comparisonExpr: String?
                 if elements.count == 3 {
@@ -535,10 +540,14 @@ private final class Catalogue: SyntaxVisitor {
                     }
                 } else if elements.count > 3, let boundaryValue, Self.boundaries[symbol] != nil,
                           foldedRightOperandMatches(node: node, operatorRange: originalOperator, rightRange: range(right)) {
+                    let rightRange = range(right)
+                    let thresholdSchema = shape.flatMap { site in
+                        site.start <= rightRange.lowerBound && rightRange.upperBound <= site.end ? site : nil
+                    }
                     for step in [-1, 1] {
                         let (shifted, overflow) = boundaryValue.addingReportingOverflow(Int64(step))
                         guard !overflow else { continue }
-                        add(range(right), rule: "integer-threshold", after: String(shifted), schema: nil,
+                        add(rightRange, rule: "integer-threshold", after: String(shifted), schema: thresholdSchema,
                             suggestion: nil, expression: comparisonExpr, context: Syntax(node))
                     }
                 } else if elements.count == 3, boundaryValue == nil, Self.boundaries[symbol] != nil,
@@ -860,17 +869,49 @@ private final class Catalogue: SyntaxVisitor {
         return nil
     }
 
-    private func schema(for node: SequenceExprSyntax, left: ExprSyntax, right: ExprSyntax, symbol: String) -> SchemaSite? {
-        let completeCondition = node.parent?.is(ConditionElementSyntax.self) == true
-        let returned = node.parent?.is(ReturnStmtSyntax.self) == true
-        let function = enclosingFunction(node)
+    private func isGuaranteedBoolContext(for node: Syntax) -> Bool {
+        var current = node
+        while let parent = current.parent {
+            if let labeled = parent.as(LabeledExprSyntax.self),
+               labeled.label == nil,
+               let list = labeled.parent?.as(LabeledExprListSyntax.self),
+               list.count == 1,
+               let tuple = list.parent?.as(TupleExprSyntax.self) {
+                current = Syntax(tuple)
+                continue
+            }
+            break
+        }
+        guard let parent = current.parent else { return false }
+        if parent.is(ConditionElementSyntax.self) { return true }
+        if let ternary = parent.as(TernaryExprSyntax.self), ternary.condition.id == current.id { return true }
+        if let exprList = parent.as(ExprListSyntax.self),
+           let seq = exprList.parent?.as(SequenceExprSyntax.self) {
+            let elements = Array(seq.elements)
+            if elements.count >= 3, elements[0].id == current.id, elements[1].is(UnresolvedTernaryExprSyntax.self) {
+                return true
+            }
+        }
+        let function = enclosingFunction(current)
         let boolReturn = ["Bool", "Swift.Bool"].contains(function?.signature.returnClause?.type.trimmedDescription ?? "")
-        let implicitReturn = boolReturn && node.parent?.is(CodeBlockItemSyntax.self) == true &&
-            function?.body?.statements.count == 1 && function?.body?.statements.first?.item.id == node.id
-        guard completeCondition || ((returned || implicitReturn) && boolReturn) else { return nil }
-        guard safeOperand(left), safeOperand(right) || integer(right) != nil else { return nil }
+        guard boolReturn else { return false }
+        if parent.is(ReturnStmtSyntax.self) { return true }
+        if parent.is(CodeBlockItemSyntax.self),
+           function?.body?.statements.count == 1,
+           function?.body?.statements.first?.item.id == current.id {
+            return true
+        }
+        return false
+    }
+
+    private func schema(for node: SequenceExprSyntax, left: ExprSyntax, right: ExprSyntax, symbol: String) -> SchemaSite? {
+        guard isGuaranteedBoolContext(for: Syntax(node)) else { return nil }
+        guard isClosureSafeExpr(left), isClosureSafeExpr(right) else { return nil }
         guard !hasDisallowedAncestor(Syntax(node)) else { return nil }
         let position = range(node)
+        let raw = map.text(position)
+        guard !raw.contains(where: \.isNewline), !raw.contains("//"), !raw.contains("/*") else { return nil }
+        let function = enclosingFunction(node)
         let leftName = left.as(DeclReferenceExprSyntax.self)?.baseName.text
         let pureLeft = leftName.map { isPureLocalOrParameter($0, before: left.position, in: function) } ?? false
         let hasLiteralThreshold = integer(right) != nil
@@ -878,6 +919,7 @@ private final class Catalogue: SyntaxVisitor {
         let pureRightVar = rightVarName.map { isPureLocalOrParameter($0, before: right.position, in: function) } ?? false
         let observeInteger = pureLeft && (hasLiteralThreshold || pureRightVar)
         let staticInt = observeInteger && hasLiteralThreshold &&
+            !shadowsStandardIntegerType &&
             function?.genericParameterClause == nil &&
             leftName.map { isExplicitIntParameter($0, in: function) } == true
         return SchemaSite(start: position.lowerBound, end: position.upperBound,
@@ -886,6 +928,27 @@ private final class Catalogue: SyntaxVisitor {
                           rightOperand: observeInteger && !hasLiteralThreshold ? rightVarName : nil,
                           kind: .comparison,
                           staticIntComparison: staticInt ? true : nil)
+    }
+
+    private func foldedComparisonSchema(for node: SequenceExprSyntax, operatorRange: Range<Int>, symbol: String) -> SchemaSite? {
+        guard isGuaranteedBoolContext(for: Syntax(node)),
+              !hasDisallowedAncestor(Syntax(node)),
+              let folded = try? OperatorTable.standardOperators.foldSingle(node),
+              folded.description == node.description,
+              let rootInfix = folded.as(InfixOperatorExprSyntax.self),
+              let op = rootInfix.operator.as(BinaryOperatorExprSyntax.self) else { return nil }
+        let offset = node.position.utf8Offset - folded.position.utf8Offset
+        let opStart = op.operator.positionAfterSkippingLeadingTrivia.utf8Offset + offset
+        let opEnd = op.operator.endPositionBeforeTrailingTrivia.utf8Offset + offset
+        guard opStart..<opEnd == operatorRange else { return nil }
+        guard isClosureSafeExpr(rootInfix.leftOperand), isClosureSafeExpr(rootInfix.rightOperand) else { return nil }
+        let position = range(node)
+        guard position.lowerBound <= operatorRange.lowerBound, operatorRange.upperBound <= position.upperBound else { return nil }
+        let raw = map.text(position)
+        guard !raw.contains(where: \.isNewline), !raw.contains("//"), !raw.contains("/*") else { return nil }
+        return SchemaSite(start: position.lowerBound, end: position.upperBound,
+                          comparisonOperator: symbol, integerParameter: nil, threshold: nil,
+                          kind: .comparison)
     }
 
     private func conditionLogicalSchema(for node: SequenceExprSyntax, elements: [ExprSyntax]) -> SchemaSite? {

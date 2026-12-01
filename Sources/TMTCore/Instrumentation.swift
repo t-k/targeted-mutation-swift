@@ -439,7 +439,7 @@ enum Instrumentation {
                     let type = kind == .scalarInt ? "Int" : "Bool"
                     let record = kind == .scalarInt ? "recordInteger" : "record"
                     let trackBoolDivergence = kind != .scalarInt && (
-                        site.integerParameter != nil ||
+                        site.staticIntComparison == true ||
                         (kind == .booleanCondition && site.pureLeft == true) ||
                         (kind == .logical && site.pureLeft == true && site.pureRight == true)
                     )
@@ -873,7 +873,9 @@ enum Assessment {
             return reached ? nil : .unreached
         case .failed, .crashed:
             return activated ? source(result, baseline: baseline) : nil
-        case .nonViable, .timedOut, .unconfirmed:
+        case .timedOut:
+            return activated ? .timeout : nil
+        case .nonViable, .unconfirmed:
             return nil
         }
     }

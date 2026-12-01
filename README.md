@@ -37,7 +37,7 @@ Tagged releases publish prebuilt binaries for macOS (`arm64`) and Linux (`x86_64
 
 ```sh
 # Download and install a prebuilt release tarball (example: macOS arm64)
-TAG="v0.9.1"
+TAG="v0.9.2"
 curl -fsSL "https://github.com/t-k/targeted-mutation-swift/releases/download/${TAG}/targeted-mutation-swift-${TAG}-macos-arm64.tar.gz" \
   | tar -xz -C ~/.local/bin targeted-mutation-swift
 targeted-mutation-swift --version
@@ -384,6 +384,7 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | `--swift-build-system <SYSTEM>` | Pass `--build-system native` or `--build-system swiftbuild` to SwiftPM |
 | `-j, --jobs <N>` | Concurrency budget `1...64` for SwiftPM builds and isolated source workers (default: `min(4, cores)`) |
 | `--timeout <SECONDS>` | Per-test-run timeout in `(0, 86400]`s (default: adaptive `clamp(5s + 5×baseline, 10s...120s)`, `120s` for baseline; baseline timeouts report this flag) |
+| `--timeout-as-killed` | Count mutant test timeouts (activated shared-replay or source-replay) as `killed` (`failedTests: ["timeout"]`) instead of `incomplete`; build and baseline timeouts remain unaffected |
 | `--build-timeout <SECONDS>` | Per-build timeout in `(0, 86400]`s (default: `600`; baseline build timeouts report this flag) |
 | `--kill-grace <SECONDS>` | SIGTERM grace period in `[0, 300]`s before escalating to `SIGKILL` on timeout or interrupt (default: `0`; also `kill_grace` in config; `stats.killGraceExited` and `stats.killGraceEscalations` are always emitted in JSON/JSONL, even when `0`). Note: Swift test processes exit immediately on `SIGTERM` unless your test helper installs a signal handler for cleanup |
 | `--after-abnormal-exit <CMD>` | Shell command run via `/bin/sh -c` after a test process times out, crashes, or terminates by signal (also `after_abnormal_exit` in config; runs in the isolated lane's project directory inheriting parent environment plus `TMT_ABNORMAL_EXIT_REASON`; not run on normal test passes or assertion failures; may run concurrently across parallel source workers so keep cleanup idempotent; counted in `stats.afterAbnormalExitRuns` with failures recorded as warnings; note that container session labels derived from the parent `targeted-mutation-swift` process stay alive mid-run, so label resources with the test PID/start time if reaping mid-campaign; treat auto-discovered `tmt.toml`/`tmt.json` as part of the trusted repository boundary, or pass `--no-config`) |

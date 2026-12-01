@@ -36,6 +36,7 @@ public struct Configuration: Sendable {
     public var shardCount = 1
     public var jobs = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount))
     public var timeout: Double? = nil
+    public var timeoutAsKilled = false
     public var buildTimeout: Double = 600
     public var killGrace: Double = 0
     public var afterAbnormalExit: String? = nil
@@ -72,8 +73,13 @@ public enum Campaign {
     }
 
     public static func previewWithWarnings(_ config: Configuration) throws -> (candidates: [Candidate], warnings: [String]) {
+        let detailed = try previewDetails(config)
+        return (detailed.candidates, detailed.warnings)
+    }
+
+    public static func previewDetails(_ config: Configuration) throws -> (candidates: [Candidate], warnings: [String], emptyScopeReason: String?) {
         let planned = try plan(config, checkout: config.project.resolvingSymlinksInPath().standardizedFileURL)
-        return (planned.candidates, planned.warnings)
+        return (planned.candidates, planned.warnings, planned.emptyScopeReason)
     }
 
     static func formatLimitSeconds(_ seconds: Double) -> String {
@@ -906,6 +912,22 @@ public enum Campaign {
                                                 resolved = Finding(item, .killed, "replayed", nil,
                                                                    failedTests: narrowResult.failedTests,
                                                                    reachedTests: reachedList)
+                                            } else if narrowVerdict == .timeout {
+                                                let detail = Self.formatTimeoutDetail(
+                                                    kind: .test,
+                                                    elapsed: narrowResult.elapsedSeconds,
+                                                    limit: backend.testTimeout,
+                                                    isAdaptive: backend.isAdaptiveTimeout,
+                                                    detail: narrowResult.detail
+                                                )
+                                                if config.timeoutAsKilled {
+                                                    resolved = Finding(item, .killed, "replayed", detail,
+                                                                       failedTests: ["timeout"],
+                                                                       reachedTests: reachedList)
+                                                } else {
+                                                    resolved = Finding(item, .timeout, "replayed", detail,
+                                                                       reachedTests: reachedList)
+                                                }
                                             } else if narrowVerdict == .survivor, config.deterministic {
                                                 resolved = classifySurvivor(item, variant: variant, evidence: narrowEvidence,
                                                                             inventory: narrowResult.inventory,
@@ -955,6 +977,22 @@ public enum Campaign {
                                                 finding = classifySurvivor(item, variant: variant, evidence: evidence,
                                                                            inventory: result.inventory,
                                                                            reachedTests: siteReachedTests)
+                                            } else if verdict == .timeout {
+                                                let detail = Self.formatTimeoutDetail(
+                                                    kind: .test,
+                                                    elapsed: result.elapsedSeconds,
+                                                    limit: backend.testTimeout,
+                                                    isAdaptive: backend.isAdaptiveTimeout,
+                                                    detail: result.detail
+                                                )
+                                                if config.timeoutAsKilled {
+                                                    finding = Finding(item, .killed, "replayed", detail,
+                                                                      failedTests: ["timeout"],
+                                                                      reachedTests: siteReachedTests)
+                                                } else {
+                                                    finding = Finding(item, .timeout, "replayed", detail,
+                                                                      reachedTests: siteReachedTests)
+                                                }
                                             } else {
                                                 let detail: String? = verdict.incomplete ? result.detail : nil
                                                 finding = Finding(item, verdict, "replayed", detail,
@@ -1063,7 +1101,8 @@ public enum Campaign {
                     }
                     let candidateStarted = ContinuousClock.now
                     let result = sourceEdit(item, source: source, backend: oracleBackend,
-                                            lane: workers[worker], inventory: inventory, telemetry: telemetry)
+                                            lane: workers[worker], inventory: inventory,
+                                            timeoutAsKilled: config.timeoutAsKilled, telemetry: telemetry)
                     let finding = (config.audit && result.evidence != "interrupted")
                         ? reconcile(result, shared: preliminary[item.id])
                         : result
@@ -1419,6 +1458,11 @@ public enum Campaign {
 
     private static func reconcile(_ source: Finding, shared: Finding?) -> Finding {
         guard let shared else { return source }
+        if shared.status == .timeout, source.status == .timeout, source.evidence == "source-replay" {
+            return Finding(shared.candidate, .timeout, shared.evidence + "+source-audit",
+                           shared.detail ?? source.detail, failedTests: shared.failedTests,
+                           reachedTests: shared.reachedTests)
+        }
         if source.status.incomplete || shared.status.incomplete || source.status == .nonViable ||
             shared.status.distinguishing != source.status.distinguishing {
             return Finding(source.candidate, .auditDisagreement, "audit",
@@ -1441,7 +1485,7 @@ public enum Campaign {
     }
 
     private static func sourceEdit(_ item: Candidate, source: SourceFile, backend: Backend, lane: Lane,
-                                   inventory: [String], telemetry: Telemetry) -> Finding {
+                                   inventory: [String], timeoutAsKilled: Bool, telemetry: Telemetry) -> Finding {
         let file = lane.source(item.file)
         let result: Finding
         do {
@@ -1464,20 +1508,24 @@ public enum Campaign {
                     try backend.test(lane, editedFile: item.file)
                 }
                 let verdict = Assessment.source(suite, baseline: inventory)
-                let detail: String?
                 if verdict == .timeout {
-                    detail = Self.formatTimeoutDetail(
+                    let detail = Self.formatTimeoutDetail(
                         kind: .test,
                         elapsed: suite.elapsedSeconds,
                         limit: backend.testTimeout,
                         isAdaptive: backend.isAdaptiveTimeout,
                         detail: suite.detail
                     )
+                    if timeoutAsKilled {
+                        result = Finding(item, .killed, "source-replay", detail, failedTests: ["timeout"])
+                    } else {
+                        result = Finding(item, .timeout, "source-replay", detail, failedTests: suite.failedTests)
+                    }
                 } else {
-                    detail = verdict.incomplete ? suite.detail : nil
+                    let detail: String? = verdict.incomplete ? suite.detail : nil
+                    result = Finding(item, verdict, "source-replay", detail,
+                                     failedTests: suite.failedTests)
                 }
-                result = Finding(item, verdict, "source-replay", detail,
-                                 failedTests: suite.failedTests)
             }
         } catch {
             if Interruptions.requested {
