@@ -1,7 +1,7 @@
 import Foundation
 
 public enum TMTVersion {
-    public static let current = "0.9.0"
+    public static let current = "0.9.1"
 }
 
 public struct TMTError: Error, CustomStringConvertible, Sendable {
@@ -289,6 +289,7 @@ public struct RunStats: Codable, Sendable {
     public internal(set) var afterAbnormalExitRuns: Int?
     public internal(set) var afterFailedTrialRuns: Int?
     public internal(set) var baselineFailure: String?
+    public internal(set) var baselineSkippedReason: String?
 
     public init() {}
 
@@ -315,6 +316,7 @@ public struct RunStats: Codable, Sendable {
         afterAbnormalExitRuns = try c.decodeIfPresent(Int.self, forKey: .afterAbnormalExitRuns)
         afterFailedTrialRuns = try c.decodeIfPresent(Int.self, forKey: .afterFailedTrialRuns)
         baselineFailure = try c.decodeIfPresent(String.self, forKey: .baselineFailure)
+        baselineSkippedReason = try c.decodeIfPresent(String.self, forKey: .baselineSkippedReason)
     }
 }
 
@@ -350,11 +352,13 @@ public struct Report: Codable, Sendable {
     public let counts: [String: Int]
     public let mutationScore: Double?
     public let minScore: Double?
+    public let ignoreLikelyEquivalent: Bool?
     public let stats: RunStats
     public let findings: [Finding]
     public let elapsedSeconds: Double
 
-    init(findings: [Finding], stats: RunStats, elapsedSeconds: Double, minScore: Double? = nil, evaluation: String? = nil) {
+    init(findings: [Finding], stats: RunStats, elapsedSeconds: Double, minScore: Double? = nil,
+         evaluation: String? = nil, ignoreLikelyEquivalent: Bool = false) {
         self.schema = 1
         candidates = findings.count
         counts = Dictionary(grouping: findings, by: { $0.status.rawValue }).mapValues(\.count)
@@ -363,6 +367,7 @@ public struct Report: Codable, Sendable {
         let denom = killed + gaps
         mutationScore = denom > 0 ? (Double(killed) / Double(denom)) * 100.0 : nil
         self.minScore = minScore
+        self.ignoreLikelyEquivalent = ignoreLikelyEquivalent ? true : nil
         self.stats = stats
         self.findings = findings
         self.elapsedSeconds = elapsedSeconds
@@ -384,6 +389,7 @@ public struct Report: Codable, Sendable {
         counts = try c.decode([String: Int].self, forKey: .counts)
         mutationScore = try c.decodeIfPresent(Double.self, forKey: .mutationScore)
         minScore = try c.decodeIfPresent(Double.self, forKey: .minScore)
+        ignoreLikelyEquivalent = try c.decodeIfPresent(Bool.self, forKey: .ignoreLikelyEquivalent)
         stats = try c.decode(RunStats.self, forKey: .stats)
         findings = try c.decode([Finding].self, forKey: .findings)
         elapsedSeconds = try c.decode(Double.self, forKey: .elapsedSeconds)
@@ -398,19 +404,47 @@ public struct Report: Codable, Sendable {
         }
     }
 
+    public var likelyEquivalentGaps: Int {
+        findings.count { finding in
+            finding.status.gap && (finding.candidate.likelyEquivalent?.isEmpty == false)
+        }
+    }
+
+    public var gatedMutationScore: Double? {
+        let ignoreEquiv = ignoreLikelyEquivalent == true
+        let killed = findings.count { $0.status == .killed }
+        let gatedGaps = findings.count { finding in
+            guard finding.status.gap else { return false }
+            if ignoreEquiv, let equiv = finding.candidate.likelyEquivalent, !equiv.isEmpty {
+                return false
+            }
+            return true
+        }
+        let denom = killed + gatedGaps
+        return denom > 0 ? (Double(killed) / Double(denom)) * 100.0 : nil
+    }
+
     public var exitCode: Int32 {
         if evaluation == "baseline-failed" || stats.baselineFailure != nil { return 1 }
         if stats.interrupted == true || findings.contains(where: { $0.status.incomplete }) { return 3 }
         if let minScore {
-            if let score = mutationScore, score < minScore { return 2 }
+            if let score = gatedMutationScore, score < minScore { return 2 }
             return 0
         }
-        if findings.contains(where: { $0.status.gap }) { return 2 }
+        let ignoreEquiv = ignoreLikelyEquivalent == true
+        let hasGatedGap = findings.contains { finding in
+            guard finding.status.gap else { return false }
+            if ignoreEquiv, let equiv = finding.candidate.likelyEquivalent, !equiv.isEmpty {
+                return false
+            }
+            return true
+        }
+        if hasGatedGap { return 2 }
         return 0
     }
 
     enum CodingKeys: String, CodingKey {
-        case schema, evaluation, candidates, counts, mutationScore, minScore, stats, findings, elapsedSeconds
+        case schema, evaluation, candidates, counts, mutationScore, minScore, ignoreLikelyEquivalent, stats, findings, elapsedSeconds
     }
 }
 

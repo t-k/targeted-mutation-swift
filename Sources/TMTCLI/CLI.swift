@@ -8,7 +8,7 @@ import Glibc
 
 @main
 struct SwiftTMT {
-    static let version = "0.9.0"
+    static let version = "0.9.1"
 
     static func main() {
         Interruptions.install()
@@ -48,6 +48,7 @@ struct SwiftTMT {
         var config = Configuration(project: cwd, swift: ProcessInfo.processInfo.environment["TMT_SWIFT_DRIVER"] ?? swift)
         var format: OutputFormat?
         var verbose = false
+        var markdownSummary: Bool?
         var project: String?
         var output: URL?
         var emitTodos: URL?
@@ -142,6 +143,8 @@ struct SwiftTMT {
             case "--out": output = location(try value())
             case "--emit-todos": emitTodos = location(try value())
             case "--verbose", "-v": try flag(); verbose = true
+            case "--markdown-summary": try flag(); markdownSummary = true; cliSet.insert("markdown_summary")
+            case "--ignore-likely-equivalent": try flag(); config.ignoreLikelyEquivalent = true; cliSet.insert("ignore_likely_equivalent")
             case "--text-out": extraOutputs.append((.text, location(try value())))
             case "--json-out": extraOutputs.append((.json, location(try value())))
             case "--jsonl-out": extraOutputs.append((.jsonl, location(try value())))
@@ -247,6 +250,8 @@ struct SwiftTMT {
             if format == nil, let v = fc.format, let parsed = OutputFormat(rawValue: v) { format = parsed }
             if showProgress == nil, let v = fc.progress { showProgress = v }
             if !cliSet.contains("min_score"), let v = fc.minScore { config.minScore = v }
+            if !cliSet.contains("ignore_likely_equivalent"), let v = fc.ignoreLikelyEquivalent { config.ignoreLikelyEquivalent = v }
+            if !cliSet.contains("markdown_summary"), let v = fc.markdownSummary { markdownSummary = v }
             if !cliSet.contains("fail_on_empty"), let v = fc.failOnEmpty { config.failOnEmpty = v }
             if cliSet.contains("source_only"), config.sourceOnly, !cliSet.contains("audit"), config.audit {
                 config.audit = false
@@ -257,6 +262,7 @@ struct SwiftTMT {
             }
         }
         let resolvedFormat = format ?? .text
+        let resolvedMarkdownSummary = markdownSummary ?? false
         let resolvedProgress = showProgress ?? false
         let resolvedDestination = destination ?? "platform=macOS"
         if let xcode {
@@ -365,9 +371,9 @@ struct SwiftTMT {
         } else {
             do {
                 let report = try Campaign.run(config, progress: resolvedProgress ? writeProgress : nil)
-                result = try Reporting.report(report, as: resolvedFormat, verbose: verbose)
+                result = try Reporting.report(report, as: resolvedFormat, verbose: verbose, markdownSummary: resolvedMarkdownSummary)
                 for extra in extraOutputs {
-                    try Reporting.report(report, as: extra.format, verbose: verbose).write(to: extra.path, options: .atomic)
+                    try Reporting.report(report, as: extra.format, verbose: verbose, markdownSummary: resolvedMarkdownSummary).write(to: extra.path, options: .atomic)
                 }
                 if let emitTodos, !Interruptions.requested {
                     let count = try Reporting.emitTodos(from: report, to: emitTodos)
@@ -395,12 +401,12 @@ struct SwiftTMT {
                 let failureReport = failure.report!
                 writeProgress(failure.description)
                 for extra in extraOutputs {
-                    try Reporting.report(failureReport, as: extra.format).write(to: extra.path, options: .atomic)
+                    try Reporting.report(failureReport, as: extra.format, markdownSummary: resolvedMarkdownSummary).write(to: extra.path, options: .atomic)
                 }
                 if let output {
-                    try Reporting.report(failureReport, as: resolvedFormat).write(to: output, options: .atomic)
+                    try Reporting.report(failureReport, as: resolvedFormat, markdownSummary: resolvedMarkdownSummary).write(to: output, options: .atomic)
                 } else if resolvedFormat != .text {
-                    let rendered = try Reporting.report(failureReport, as: resolvedFormat)
+                    let rendered = try Reporting.report(failureReport, as: resolvedFormat, markdownSummary: resolvedMarkdownSummary)
                     try FileHandle.standardOutput.write(contentsOf: rendered)
                 }
                 return 1
@@ -465,7 +471,7 @@ struct SwiftTMT {
         "--lines", "--replay-survivors", "--allow-stale-survivors", "--fail-on-empty", "--progress",
         "--filter", "--test", "--swift", "--swift-build-system", "--workspace-root", "--checkpoint",
         "--baseline", "--write-baseline", "--replace-baseline", "--format", "--out", "--emit-todos",
-        "--verbose", "-v", "--text-out", "--json-out", "--jsonl-out", "--sarif-out", "--markdown-out",
+        "--verbose", "-v", "--markdown-summary", "--ignore-likely-equivalent", "--text-out", "--json-out", "--jsonl-out", "--sarif-out", "--markdown-out",
         "--html-out", "--jobs", "-j", "--timeout", "--build-timeout", "--kill-grace",
         "--after-abnormal-exit", "--after-failed-trial", "--min-score", "--build-cache", "--build-log",
         "--shard", "--xcode", "--scheme", "--destination"
@@ -601,6 +607,8 @@ struct SwiftTMT {
       --format text|json|jsonl|sarif|markdown|html
                                        Select the primary report format
       --min-score PERCENT              Require killed / (killed + gaps) >= PERCENT (0..100)
+      --ignore-likely-equivalent       Exclude likely-equivalent gaps from exit code gating (keeps score & tally)
+      --markdown-summary               Collapse Markdown per-file and findings tables in <details> blocks
       --out PATH                       Write the primary report atomically
       --emit-todos PATH                Write XCTest todo stubs for unsuppressed gaps (refuses overwrite; skips if 0 gaps)
       --verbose, -v                    Include suppressed findings and expand unreached files in text output

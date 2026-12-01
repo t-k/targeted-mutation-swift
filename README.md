@@ -37,7 +37,7 @@ Tagged releases publish prebuilt binaries for macOS (`arm64`) and Linux (`x86_64
 
 ```sh
 # Download and install a prebuilt release tarball (example: macOS arm64)
-TAG="v0.9.0"
+TAG="v0.9.1"
 curl -fsSL "https://github.com/t-k/targeted-mutation-swift/releases/download/${TAG}/targeted-mutation-swift-${TAG}-macos-arm64.tar.gz" \
   | tar -xz -C ~/.local/bin targeted-mutation-swift
 targeted-mutation-swift --version
@@ -330,8 +330,8 @@ after_failed_trial = "scripts/reset-e2e-state.sh"
 - **`text` (default):** For `analyze`, prints unsuppressed gaps and incomplete findings with candidate IDs, source-route reasons, suggestions, summary counts, and phase timings (sanitizing terminal escape sequences, control characters, and BiDi overrides). For `list`, prints one candidate line per entry.
 - **`json` & `jsonl`:** For `analyze`, uses schema version `1` with top-level `evaluation` (`"complete"`, `"incomplete"`, or `"baseline-failed"`). `jsonl` emits a summary header object on line 1 followed by one `Finding` record per line; deduplicated candidates retain their own ID and reference the evaluated owner via `reusedFrom` (`stats.sourceRoutes` counts unique source-worker evaluations excluding reused aliases). When the baseline build or test suite fails, structured output formats (`--format json|jsonl|sarif|markdown|html` or `--out` / `--<format>-out`) still write a valid `"baseline-failed"` report before exiting `1`. For `list`, `json` emits a `Candidate` array and `jsonl` emits one `Candidate` per line without a header.
 - **`sarif` (`analyze` only):** SARIF 2.1.0 with `utf16CodeUnits` columns, percent-encoded `%SRCROOT%`-relative URIs (upload with the project directory as the SARIF source root), and `targetedMutationId/v1` partial fingerprints (`list --format sarif` exits `1`).
-- **`markdown` & `html` (`analyze` only):** `--format markdown` emits a GitHub Step Summary / PR-comment summary table and findings list; `--format html` emits a self-contained single-file HTML report with interactive status filtering and HTML-escaped content.
-- **Migration score gate (`--min-score`):** By default, any unsuppressed gap exits `2`. Passing `--min-score <0..100>` (or `min_score` in config) computes `killed / (killed + unsuppressed gaps) * 100` (excluding `non-viable`, `suppressed`, and `incomplete`) and exits `0` when the score meets the threshold (`incomplete` still exits `3`).
+- **`markdown` & `html` (`analyze` only):** `--format markdown` emits a GitHub Step Summary / PR-comment summary table and findings list with copy-pasteable finding IDs (pass `--markdown-summary` or `markdown_summary = true` to collapse per-file and findings tables in `<details>` blocks); `--format html` emits a self-contained single-file HTML report with interactive status filtering, likely-equivalent guidance, and HTML-escaped content.
+- **Migration score gate (`--min-score` & `--ignore-likely-equivalent`):** By default, any unsuppressed gap (including likely-equivalent gaps) exits `2`. Passing `--min-score <0..100>` (or `min_score` in config) computes `killed / (killed + unsuppressed gaps) * 100` (excluding `non-viable`, `suppressed`, and `incomplete`) and exits `0` when the score meets the threshold (`incomplete` still exits `3`). Passing `--ignore-likely-equivalent` (or `ignore_likely_equivalent = true` in config) excludes likely-equivalent gaps from exit-code gating only while keeping the reported mutation score and distinct `(N likely-equivalent)` tally intact (never excludes `incomplete` verdicts).
 
 ---
 
@@ -404,6 +404,8 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 | `--report-only` | With `--checkpoint <PATH>`, render a report from saved verdicts plus unevaluated entries without building or running tests |
 | `--format <text\|json\|jsonl\|sarif\|markdown\|html>` | Primary output format (default: `text`) |
 | `--min-score <PERCENT>` | Require `killed / (killed + unsuppressed gaps) * 100 >= PERCENT` (`0...100`) to exit `0` |
+| `--ignore-likely-equivalent` | Exclude likely-equivalent gaps from exit-code gating only (keeps reported mutation score and distinct tally; never excludes `incomplete`) |
+| `--markdown-summary` | Collapse Markdown per-file and findings tables in `<details>` blocks for compact PR summaries |
 | `--out <PATH>` | Write the primary formatted report atomically to `<PATH>` instead of stdout |
 | `--<format>-out <PATH>` | Also write `text`, `json`, `jsonl`, `sarif`, `markdown`, or `html` to `<PATH>` from the same run (e.g. `--json-out report.json --html-out report.html`) |
 | `--progress` | Print phase transitions, periodic long-build activity/elapsed/timeout heartbeats, and throttled candidate completion progress to stderr |

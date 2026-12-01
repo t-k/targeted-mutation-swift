@@ -49,6 +49,7 @@ public struct Configuration: Sendable {
     public var checkpointResetOnMismatch = false
     public var reportOnly = false
     public var minScore: Double? = nil
+    public var ignoreLikelyEquivalent = false
     public var excludedOutputPaths: [URL] = []
     public var initialWarnings: [String] = []
     var xcrun: String = "/usr/bin/xcrun"
@@ -385,11 +386,12 @@ public enum Campaign {
                 }
                 telemetry.phase("Warning: \(warning)")
             }
+            stats.baselineSkippedReason = "report-only"
             stats.timing = telemetry.snapshot()
             let elapsed = started.duration(to: .now).components
             return Report(findings: finalized.findings, stats: stats,
                           elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
-                          minScore: config.minScore)
+                          minScore: config.minScore, ignoreLikelyEquivalent: config.ignoreLikelyEquivalent)
         }
         let journal: Journal?
         if let path = config.checkpoint {
@@ -480,7 +482,8 @@ public enum Campaign {
             let elapsed = started.duration(to: .now).components
             let report = Report(findings: [], stats: stats,
                                 elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
-                                minScore: config.minScore, evaluation: "baseline-failed")
+                                minScore: config.minScore, evaluation: "baseline-failed",
+                                ignoreLikelyEquivalent: config.ignoreLikelyEquivalent)
             return TMTError(message, report: report)
         }
         var backend = Backend(swift: config.swift, xcode: config.xcode, filter: config.filter, buildTimeout: config.buildTimeout,
@@ -1009,6 +1012,24 @@ public enum Campaign {
             } catch {
                 if !Interruptions.requested { throw error }
             }
+        } else {
+            if pending.isEmpty {
+                if selection.candidates.isEmpty {
+                    stats.baselineSkippedReason = "no-candidates"
+                } else {
+                    let hasResumed = stats.resumed > 0
+                    let hasSuppressed = byID.values.contains { $0.status == .suppressed }
+                    if hasResumed && hasSuppressed {
+                        stats.baselineSkippedReason = "checkpoint+suppressed"
+                    } else if hasResumed {
+                        stats.baselineSkippedReason = "checkpoint"
+                    } else if hasSuppressed {
+                        stats.baselineSkippedReason = "suppressed"
+                    }
+                }
+            } else if Interruptions.requested {
+                stats.baselineSkippedReason = "interrupted"
+            }
         }
 
         if !pending.isEmpty && !Interruptions.requested {
@@ -1115,7 +1136,7 @@ public enum Campaign {
         let elapsed = started.duration(to: .now).components
         return Report(findings: finalized.findings, stats: stats,
                       elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
-                      minScore: config.minScore)
+                      minScore: config.minScore, ignoreLikelyEquivalent: config.ignoreLikelyEquivalent)
     }
 
     private struct FinalizedFindings {

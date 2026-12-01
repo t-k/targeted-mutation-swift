@@ -36,6 +36,8 @@ public struct ProjectConfig: Sendable, Equatable {
     public var format: String?
     public var progress: Bool?
     public var minScore: Double?
+    public var ignoreLikelyEquivalent: Bool?
+    public var markdownSummary: Bool?
     public var failOnEmpty: Bool?
     public var swiftpmSection: ProjectConfig? {
         get { _swiftpmSection?.value }
@@ -94,6 +96,8 @@ public struct ProjectConfig: Sendable, Equatable {
         if let v = overlay.format { merged.format = v }
         if let v = overlay.progress { merged.progress = v }
         if let v = overlay.minScore { merged.minScore = v }
+        if let v = overlay.ignoreLikelyEquivalent { merged.ignoreLikelyEquivalent = v }
+        if let v = overlay.markdownSummary { merged.markdownSummary = v }
         if let v = overlay.failOnEmpty { merged.failOnEmpty = v }
         return merged
     }
@@ -303,6 +307,8 @@ public struct ProjectConfig: Sendable, Equatable {
                 let s = try doubleVal(value, key)
                 guard s.isFinite, s >= 0, s <= 100 else { throw TMTError("Config key 'min_score' expects a number in [0, 100]") }
                 config.minScore = s
+            case "ignore_likely_equivalent": config.ignoreLikelyEquivalent = try bool(value, key)
+            case "markdown_summary": config.markdownSummary = try bool(value, key)
             case "fail_on_empty": config.failOnEmpty = try bool(value, key)
             default:
                 throw TMTError("Unknown configuration key: '\(key)' (targeted-mutation-swift \(TMTVersion.current))")
