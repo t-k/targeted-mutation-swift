@@ -402,6 +402,7 @@ public enum Campaign {
         } else { journal = nil }
         defer { journal?.closeJournal() }
         let buildLogWriter = try config.buildLog.map { try BuildLogWriter(url: $0) }
+        defer { buildLogWriter?.closeLog() }
         var pending: [Candidate] = []
         for item in selection.candidates {
             if let reason = item.suppression, !config.auditIgnores {
@@ -416,7 +417,9 @@ public enum Campaign {
 
         telemetry.selected(selection.candidates.count, resumed: stats.resumed)
         for item in selection.candidates {
-            if let finding = byID[item.id] { telemetry.complete(progressFinding(finding, config: config)) }
+            if let finding = byID[item.id] {
+                telemetry.complete(progressFinding(finding, config: config), countedForETA: false)
+            }
         }
         let sharesBinary = !config.sourceOnly
         var owners: [ReplayEdit: String] = [:]
@@ -797,6 +800,7 @@ public enum Campaign {
                                 try DirectSwiftTests.validated(backend: backend, lane: shared, expected: normalInventory)
                             }) : nil
                             telemetry.phase("Evaluating shared candidates")
+                            telemetry.beginEvaluation()
                             var fallback: [Candidate] = []
                             var semanticCache: [CanonicalComparison: (ownerID: String, finding: Finding)] = [:]
                             var semanticReused = 0
@@ -823,7 +827,8 @@ public enum Campaign {
                                                              mutated: evidence.results(variant.site),
                                                              diverged: evidence.diverged(variant.site),
                                                              inventory: inventory,
-                                                             reachedTests: reachedTests)
+                                                             reachedTests: reachedTests,
+                                                             omitAssertionAdvice: item.likelyEquivalent != nil)
                                 } else if status == .inputGap {
                                     detail = replayGapDetail ?? "No baseline test exercised the distinguishing input."
                                 } else {
@@ -1008,6 +1013,7 @@ public enum Campaign {
 
         if !pending.isEmpty && !Interruptions.requested {
             telemetry.phase("Evaluating \(pending.count) source candidates")
+            telemetry.beginEvaluation()
             let workerCount = config.xcode == nil ? min(max(config.jobs, 1), pending.count) : 1
             var lanes = reusableLane.map { [$0] } ?? []
             for index in lanes.count..<workerCount { lanes.append(try workspace.makeLane("source-\(index)")) }
@@ -1144,7 +1150,7 @@ public enum Campaign {
             if config.auditIgnores, let reason = item.suppression {
                 if raw.status.incomplete {
                     let finding = applyBaseline(raw, config: config)
-                    telemetry.complete(finding)
+                    telemetry.complete(finding, countedForETA: false)
                     return finding
                 }
                 if raw.status.distinguishing {
@@ -1154,11 +1160,11 @@ public enum Campaign {
                 let suppressed = Finding(item, .suppressed, "directive", reason,
                                          failedTests: raw.failedTests, reachedTests: raw.reachedTests,
                                          routeReason: raw.routeReason, reusedFrom: raw.reusedFrom)
-                telemetry.complete(suppressed)
+                telemetry.complete(suppressed, countedForETA: false)
                 return suppressed
             }
             let finding = applyBaseline(raw, config: config)
-            telemetry.complete(finding)
+            telemetry.complete(finding, countedForETA: false)
             return finding
         }
         var auditWarnings: [String] = []
@@ -1349,23 +1355,26 @@ public enum Campaign {
     }
 
     private static func assertionDetail(baseline: Set<Bool>, mutated: Set<Bool>, diverged: Bool,
-                                        inventory: [String], reachedTests: [String]? = nil) -> String {
+                                        inventory: [String], reachedTests: [String]? = nil,
+                                        omitAssertionAdvice: Bool = false) -> String {
         let targets = (reachedTests?.isEmpty == false ? reachedTests! : inventory)
         let scope: String
-        if targets.count == 1 {
-            scope = "In \(targets[0]), assert the affected output."
+        if omitAssertionAdvice {
+            scope = ""
+        } else if targets.count == 1 {
+            scope = " In \(targets[0]), assert the affected output."
         } else if let reachedTests, !reachedTests.isEmpty, reachedTests.count <= 3 {
-            scope = "In \(reachedTests.joined(separator: ", ")), assert the affected output."
+            scope = " In \(reachedTests.joined(separator: ", ")), assert the affected output."
         } else {
-            scope = "Assert the affected output in the selected suite."
+            scope = " Assert the affected output in the selected suite."
         }
         if baseline.count == 1, mutated.count == 1, let original = baseline.first, let replacement = mutated.first, original != replacement {
-            return "The instrumented comparison observed only \(original) on the baseline and only \(replacement) after mutation. " + scope
+            return "The instrumented comparison observed only \(original) on the baseline and only \(replacement) after mutation." + scope
         }
         if diverged {
-            return "The mutated comparison diverged from the original result during execution while all tests still passed. " + scope
+            return "The mutated comparison diverged from the original result during execution while all tests still passed." + scope
         }
-        return "The set of observed comparison results changed. " + scope
+        return "The set of observed comparison results changed." + scope
     }
 
     private static func progressFinding(_ finding: Finding, config: Configuration) -> Finding {

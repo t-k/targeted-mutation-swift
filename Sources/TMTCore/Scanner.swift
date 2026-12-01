@@ -8,15 +8,63 @@ struct IgnoreSelector: Hashable, Sendable {
     let column: Int?
     let after: String?
 
-    func matches(rule: String, column: Int, after: String) -> Bool {
+    func matches(rule: String, column: Int, before: String = "", after: String) -> Bool {
         guard self.rule == rule else { return false }
         if let expectedColumn = self.column, expectedColumn != column {
             return false
         }
-        if let expectedAfter = self.after, expectedAfter != after {
-            return false
+        if let expectedAfter = self.after {
+            return Self.matchesAfter(expected: expectedAfter, before: before, after: after, rule: rule)
         }
         return true
+    }
+
+    static func matchesAfter(expected: String, before: String, after: String, rule: String) -> Bool {
+        if matchesSingleAfter(expected: expected, after: after, rule: rule) { return true }
+        // Accept diff notation copied from reports: "before → after" or "before -> after"
+        for arrow in ["→", "->"] {
+            if let range = expected.range(of: arrow) {
+                let expBefore = expected[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+                let expAfter = expected[range.upperBound...].trimmingCharacters(in: .whitespaces)
+                if !expBefore.isEmpty && !expAfter.isEmpty && expBefore == before {
+                    if matchesSingleAfter(expected: expAfter, after: after, rule: rule) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func matchesSingleAfter(expected: String, after: String, rule: String) -> Bool {
+        if expected == after { return true }
+        // Accept unparenthesized form for parenthesized replacements like "(lhs)" or "(rhs - 1)"
+        if Self.matchesUnparenthesized(expected: expected, after: after) {
+            return true
+        }
+        // Accept ".ceil" or "ceil()" for method-alternative "ceil"
+        if rule == "method-alternative" {
+            var normalized = expected
+            if normalized.hasPrefix(".") { normalized.removeFirst() }
+            if normalized.hasSuffix("()") { normalized.removeLast(2) }
+            if !normalized.isEmpty && normalized == after { return true }
+        }
+        return false
+    }
+
+    private static func matchesUnparenthesized(expected: String, after: String) -> Bool {
+        guard after.count >= 2, after.hasPrefix("("), after.hasSuffix(")") else { return false }
+        let inner = String(after.dropFirst().dropLast())
+        guard expected == inner else { return false }
+        var depth = 0
+        for ch in inner {
+            if ch == "(" { depth += 1 }
+            else if ch == ")" {
+                depth -= 1
+                if depth < 0 { return false }
+            }
+        }
+        return depth == 0
     }
 }
 
@@ -28,9 +76,9 @@ struct IgnoreDirective: Sendable {
     let standalone: Bool
     let warnings: [String]
 
-    func matches(rule: String, column: Int, after: String) -> Bool {
+    func matches(rule: String, column: Int, before: String = "", after: String) -> Bool {
         guard let selectors else { return true }
-        return selectors.contains { $0.matches(rule: rule, column: column, after: after) }
+        return selectors.contains { $0.matches(rule: rule, column: column, before: before, after: after) }
     }
 }
 
@@ -268,14 +316,14 @@ public enum Scanner {
     }
 
     static func suppressionMatch(atLine line: Int, column: Int = 0,
-                                 rule: String, after: String = "",
+                                 rule: String, before: String = "", after: String = "",
                                  directives: [Int: [IgnoreDirective]]) -> (id: Int, line: Int, reason: String)? {
-        if let sameLine = directives[line]?.first(where: { $0.matches(rule: rule, column: column, after: after) }) {
+        if let sameLine = directives[line]?.first(where: { $0.matches(rule: rule, column: column, before: before, after: after) }) {
             return (sameLine.id, sameLine.line, sameLine.reason)
         }
         var prev = line - 1
         while prev >= 1, let list = directives[prev], !list.isEmpty, list.allSatisfy(\.standalone) {
-            if let matched = list.first(where: { $0.matches(rule: rule, column: column, after: after) }) {
+            if let matched = list.first(where: { $0.matches(rule: rule, column: column, before: before, after: after) }) {
                 return (matched.id, matched.line, matched.reason)
             }
             prev -= 1
@@ -284,10 +332,10 @@ public enum Scanner {
     }
 
     static func suppression(atLine line: Int, column: Int = 0,
-                            rule: String, after: String = "",
+                            rule: String, before: String = "", after: String = "",
                             directives: [Int: [IgnoreDirective]]) -> String? {
         suppressionMatch(atLine: line, column: column,
-                         rule: rule, after: after, directives: directives)?.reason
+                         rule: rule, before: before, after: after, directives: directives)?.reason
     }
 }
 
@@ -316,6 +364,7 @@ private final class Catalogue: SyntaxVisitor {
     private let map: SourceMap
     private let full: Bool
     private let directives: [Int: [IgnoreDirective]]
+    private let shadowsStandardIntegerType: Bool
     private var matchedDirectiveIDs: Set<Int> = []
     private var occurrences: [String: Int] = [:]
     private var supplemental: [(ParityEdit, Syntax, SchemaSite?)] = []
@@ -327,11 +376,15 @@ private final class Catalogue: SyntaxVisitor {
         map = SourceMap(source)
         self.full = full
         self.directives = Scanner.ignoreDirectives(in: tree, map: map, file: file)
+        let typeChecker = StandardIntegerShadowChecker(names: Self.standardIntegerTypeNames)
+        typeChecker.walk(tree)
+        self.shadowsStandardIntegerType = typeChecker.shadowed
         super.init(viewMode: .sourceAccurate)
     }
 
     func collectIgnoreWarnings() -> [String] {
         var out: [String] = []
+        let candidatesByLine = Dictionary(grouping: candidates, by: \.line)
         let ordered = directives.values.flatMap { $0 }.sorted { ($0.line, $0.id) < ($1.line, $1.id) }
         for directive in ordered {
             out.append(contentsOf: directive.warnings)
@@ -340,7 +393,20 @@ private final class Catalogue: SyntaxVisitor {
                 if selectors.allSatisfy({ $0.rule == "pr-revert" }) { continue }
                 if !full, selectors.allSatisfy({ !Scanner.defaultRules.contains($0.rule) }) { continue }
             }
-            out.append("tmt:ignore at \(file):\(directive.line) did not match any mutation candidate.")
+            var targetLine = directive.line
+            if directive.standalone {
+                targetLine = directive.line + 1
+                while let nextList = directives[targetLine], !nextList.isEmpty, nextList.allSatisfy(\.standalone) {
+                    targetLine += 1
+                }
+            }
+            if let available = candidatesByLine[targetLine], !available.isEmpty {
+                let sample = available.prefix(6).map { "\($0.rule)@\($0.column):\($0.after)" }.joined(separator: ", ")
+                let more = available.count > 6 ? ", +\(available.count - 6) more" : ""
+                out.append("tmt:ignore at \(file):\(directive.line) did not match any mutation candidate (available on line \(targetLine): \(sample)\(more)).")
+            } else {
+                out.append("tmt:ignore at \(file):\(directive.line) did not match any mutation candidate.")
+            }
         }
         return out
     }
@@ -350,13 +416,17 @@ private final class Catalogue: SyntaxVisitor {
     }
 
     private func append(_ node: some SyntaxProtocol, rule: String, after: String,
-                        schema: SchemaSite? = nil, suggestion: String? = nil, isMessageString: Bool = false) {
+                        schema: SchemaSite? = nil, suggestion: String? = nil,
+                        expression: String? = nil, likelyEquivalent: String? = nil,
+                        isMessageString: Bool = false) {
         add(range(node), rule: rule, after: after, schema: schema, suggestion: suggestion,
+            expression: expression, likelyEquivalent: likelyEquivalent,
             isMessageString: isMessageString, context: Syntax(node))
     }
 
     private func add(_ edit: Range<Int>, rule: String, after: String,
                      schema: SchemaSite? = nil, suggestion: String? = nil,
+                     expression: String? = nil, likelyEquivalent: String? = nil,
                      isMessageString: Bool = false, context: Syntax) {
         guard !edit.isEmpty else { return }
         let before = map.text(edit)
@@ -368,13 +438,14 @@ private final class Catalogue: SyntaxVisitor {
         let n = occurrences[key, default: 0]
         occurrences[key] = n + 1
         let matched = Scanner.suppressionMatch(atLine: start.line, column: start.byte,
-                                               rule: rule, after: after, directives: directives)
+                                               rule: rule, before: before, after: after, directives: directives)
         if let matched { matchedDirectiveIDs.insert(matched.id) }
         let suppression = matched?.reason
         candidates.append(Candidate(id: fingerprint([key, String(n)]), file: file,
             line: start.line, column: start.byte, utf16Column: start.utf16,
             endLine: end.line, endUTF16Column: end.utf16, rule: rule, before: before, after: after,
-            suggestion: suggestion, suppression: suppression, start: edit.lowerBound, end: edit.upperBound,
+            suggestion: suggestion, suppression: suppression, expression: expression,
+            likelyEquivalent: likelyEquivalent, start: edit.lowerBound, end: edit.upperBound,
             schema: schema, isMessageString: isMessageString, suppressionLine: matched?.line))
     }
 
@@ -434,13 +505,23 @@ private final class Catalogue: SyntaxVisitor {
                 let shape = elements.count == 3 ? schema(for: node, left: left, right: right, symbol: symbol) : nil
                 let originalOperator = range(op.operator)
                 let boundaryValue = integer(right)
+                let comparisonExpr: String?
+                if elements.count == 3 {
+                    comparisonExpr = "\(left.trimmedDescription) \(symbol) \(right.trimmedDescription)"
+                } else {
+                    comparisonExpr = foldedComparisonExpression(node: node, operatorRange: originalOperator, symbol: symbol)
+                }
                 let boundarySuggestion = elements.count == 3 ? witness(for: node, left: left, value: boundaryValue,
                                                   expected: symbol == ">=" || symbol == "<=") : nil
                 if let boundary = Self.boundaries[symbol] {
+                    let equiv = likelyEquivalentBoundaryReason(node: node, elements: elements, slot: slot,
+                                                               left: left, right: right, symbol: symbol)
                     add(originalOperator, rule: "comparison-boundary", after: boundary, schema: shape,
-                        suggestion: boundarySuggestion, context: Syntax(node))
+                        suggestion: equiv == nil ? boundarySuggestion : nil,
+                        expression: comparisonExpr, likelyEquivalent: equiv, context: Syntax(node))
                 }
-                add(originalOperator, rule: "comparison-negation", after: complement, schema: shape, context: Syntax(node))
+                add(originalOperator, rule: "comparison-negation", after: complement, schema: shape,
+                    expression: comparisonExpr, context: Syntax(node))
                 if elements.count == 3, let boundaryValue, Self.boundaries[symbol] != nil {
                     for step in [-1, 1] {
                         let (shifted, overflow) = boundaryValue.addingReportingOverflow(Int64(step))
@@ -449,7 +530,8 @@ private final class Catalogue: SyntaxVisitor {
                         add(range(right), rule: "integer-threshold", after: String(shifted), schema: shape,
                             suggestion: witness(for: node, left: left, value: input,
                                 expected: symbol == "<" ? input < boundaryValue : symbol == ">" ? input > boundaryValue :
-                                    symbol == "<=" ? input <= boundaryValue : input >= boundaryValue), context: Syntax(node))
+                                    symbol == "<=" ? input <= boundaryValue : input >= boundaryValue),
+                            expression: comparisonExpr, context: Syntax(node))
                     }
                 } else if elements.count > 3, let boundaryValue, Self.boundaries[symbol] != nil,
                           foldedRightOperandMatches(node: node, operatorRange: originalOperator, rightRange: range(right)) {
@@ -457,18 +539,21 @@ private final class Catalogue: SyntaxVisitor {
                         let (shifted, overflow) = boundaryValue.addingReportingOverflow(Int64(step))
                         guard !overflow else { continue }
                         add(range(right), rule: "integer-threshold", after: String(shifted), schema: nil,
-                            suggestion: nil, context: Syntax(node))
+                            suggestion: nil, expression: comparisonExpr, context: Syntax(node))
                     }
                 } else if elements.count == 3, boundaryValue == nil, Self.boundaries[symbol] != nil,
                           shape?.rightOperand != nil {
                     let rhsText = right.trimmedDescription
-                    add(range(right), rule: "comparison-margin", after: "(\(rhsText) - 1)", schema: shape, context: Syntax(node))
-                    add(range(right), rule: "comparison-margin", after: "(\(rhsText) + 1)", schema: shape, context: Syntax(node))
+                    add(range(right), rule: "comparison-margin", after: "(\(rhsText) - 1)", schema: shape,
+                        expression: comparisonExpr, context: Syntax(node))
+                    add(range(right), rule: "comparison-margin", after: "(\(rhsText) + 1)", schema: shape,
+                        expression: comparisonExpr, context: Syntax(node))
                 }
                 if full, Self.boundaries[symbol] != nil {
                     for other in ["<", "<=", ">", ">=", "==", "!="]
                     where other != symbol && other != complement && other != Self.boundaries[symbol] {
-                        add(originalOperator, rule: "comparison-operator", after: other, schema: shape, context: Syntax(node))
+                        add(originalOperator, rule: "comparison-operator", after: other, schema: shape,
+                            expression: comparisonExpr, context: Syntax(node))
                     }
                 }
             }
@@ -509,6 +594,251 @@ private final class Catalogue: SyntaxVisitor {
         let spelling = node.trimmedDescription
         guard spelling.utf8.allSatisfy({ $0 == 45 || $0 == 95 || (48...57).contains($0) }) else { return nil }
         return Int64(spelling.replacingOccurrences(of: "_", with: ""))
+    }
+
+    private static let standardIntegerTypeNames: Set<String> = [
+        "Int", "Int8", "Int16", "Int32", "Int64",
+        "UInt", "UInt8", "UInt16", "UInt32", "UInt64"
+    ]
+
+    private func isStandardIntegerTypeSpelling(_ spelling: String) -> Bool {
+        let stripped = spelling.hasPrefix("Swift.") ? String(spelling.dropFirst("Swift.".count)) : spelling
+        return Self.standardIntegerTypeNames.contains(stripped)
+    }
+
+    private func isPureStandardIntegerOperand(_ node: ExprSyntax, in function: FunctionDeclSyntax) -> Bool {
+        if shadowsStandardIntegerType { return false }
+        if integer(node) != nil { return true }
+        guard let ref = node.as(DeclReferenceExprSyntax.self) else { return false }
+        let name = ref.baseName.text
+        guard isPureLocalOrParameter(name, before: node.position, in: function) else { return false }
+        if let body = function.body {
+            // Reject if any inner block, conditional binding, or loop shadows `name`
+            let shadowChecker = NestedNameShadowChecker(name: name, topLevelStatements: body.statements)
+            shadowChecker.walk(body)
+            if shadowChecker.shadowed { return false }
+            var topLevelMatches: [PatternBindingSyntax] = []
+            for item in body.statements where item.position < node.position {
+                if let decl = item.item.as(VariableDeclSyntax.self), decl.bindingSpecifier.text == "let" {
+                    for binding in decl.bindings {
+                        if binding.pattern.as(IdentifierPatternSyntax.self)?.identifier.text == name,
+                           binding.accessorBlock == nil {
+                            topLevelMatches.append(binding)
+                        }
+                    }
+                }
+            }
+            if let binding = topLevelMatches.last {
+                if let ann = binding.typeAnnotation?.type.trimmedDescription {
+                    return isStandardIntegerTypeSpelling(ann)
+                }
+                if let initVal = binding.initializer?.value, integer(initVal) != nil {
+                    return true
+                }
+                return false
+            }
+        }
+        return function.signature.parameterClause.parameters.contains {
+            ($0.secondName ?? $0.firstName).text == name &&
+            !$0.type.is(AttributedTypeSyntax.self) &&
+            isStandardIntegerTypeSpelling($0.type.trimmedDescription)
+        }
+    }
+
+    private func foldedComparisonExpression(node: SequenceExprSyntax, operatorRange: Range<Int>, symbol: String) -> String? {
+        guard let folded = try? OperatorTable.standardOperators.foldSingle(node),
+              folded.description == node.description else { return nil }
+        let offset = node.position.utf8Offset - folded.position.utf8Offset
+        let matcher = FoldedComparisonExpressionFinder(offset: offset, operatorRange: operatorRange)
+        matcher.walk(folded)
+        guard let lhs = matcher.leftText, let rhs = matcher.rightText else { return nil }
+        return "\(lhs) \(symbol) \(rhs)"
+    }
+
+    private func likelyEquivalentBoundaryReason(node: SequenceExprSyntax, elements: [ExprSyntax], slot: Int,
+                                                left: ExprSyntax, right: ExprSyntax, symbol: String) -> String? {
+        guard Self.boundaries[symbol] != nil,
+              let function = enclosingFunction(node),
+              function.genericParameterClause == nil,
+              isPureStandardIntegerOperand(left, in: function),
+              isPureStandardIntegerOperand(right, in: function) else { return nil }
+        let lhsText = left.trimmedDescription
+        let rhsText = right.trimmedDescription
+
+        func unwrapParens(_ expr: ExprSyntax) -> ExprSyntax {
+            var current = expr
+            while let tuple = current.as(TupleExprSyntax.self),
+                  tuple.elements.count == 1,
+                  let inner = tuple.elements.first, inner.label == nil {
+                current = inner.expression
+            }
+            return current
+        }
+
+        func isZeroLiteral(_ expr: ExprSyntax) -> Bool {
+            let text = unwrapParens(expr).trimmedDescription.replacingOccurrences(of: "_", with: "")
+            return text == "0"
+        }
+
+        func isDifferenceOfOperands(_ expr: ExprSyntax) -> Bool {
+            let unwrapped = unwrapParens(expr)
+            if let seq = unwrapped.as(SequenceExprSyntax.self) {
+                let parts = Array(seq.elements)
+                guard parts.count == 3,
+                      let op = parts[1].as(BinaryOperatorExprSyntax.self), op.operator.text == "-" else { return false }
+                let a = unwrapParens(parts[0]).trimmedDescription
+                let b = unwrapParens(parts[2]).trimmedDescription
+                return (a == lhsText && b == rhsText) || (a == rhsText && b == lhsText)
+            }
+            if let infix = unwrapped.as(InfixOperatorExprSyntax.self),
+               let op = infix.operator.as(BinaryOperatorExprSyntax.self), op.operator.text == "-" {
+                let a = unwrapParens(infix.leftOperand).trimmedDescription
+                let b = unwrapParens(infix.rightOperand).trimmedDescription
+                return (a == lhsText && b == rhsText) || (a == rhsText && b == lhsText)
+            }
+            return false
+        }
+
+        func isDifferenceSlice(_ slice: ArraySlice<ExprSyntax>) -> Bool {
+            if slice.count == 1, let only = slice.first {
+                return isDifferenceOfOperands(only)
+            }
+            guard slice.count == 3 else { return false }
+            let arr = Array(slice)
+            guard let op = arr[1].as(BinaryOperatorExprSyntax.self), op.operator.text == "-" else { return false }
+            let a = unwrapParens(arr[0]).trimmedDescription
+            let b = unwrapParens(arr[2]).trimmedDescription
+            return (a == lhsText && b == rhsText) || (a == rhsText && b == lhsText)
+        }
+
+        func branchText(_ slice: ArraySlice<ExprSyntax>) -> String? {
+            guard slice.count == 1, let only = slice.first else { return nil }
+            return unwrapParens(only).trimmedDescription
+        }
+
+        // Pattern A1: Unfolded ternary in SequenceExprSyntax: `lhs >= rhs ? 0 : rhs - lhs` or `x < 0 ? 0 : x`
+        if slot == 1, elements.count >= 5,
+           let ternary = elements[3].as(UnresolvedTernaryExprSyntax.self) {
+            let thenExpr = ternary.thenExpression
+            let elseSlice = elements[4...]
+            let thenText = unwrapParens(thenExpr).trimmedDescription
+            if let elseText = branchText(elseSlice),
+               (thenText == lhsText && elseText == rhsText) || (thenText == rhsText && elseText == lhsText) {
+                return "Boundary clamp: when \(lhsText) == \(rhsText), both branches evaluate to \(rhsText)"
+            }
+            if (isZeroLiteral(thenExpr) && isDifferenceSlice(elseSlice)) ||
+                (elseSlice.count == 1 && isZeroLiteral(elseSlice[elseSlice.startIndex]) && isDifferenceOfOperands(thenExpr)) {
+                return "Zero-difference boundary: when \(lhsText) == \(rhsText), both branches evaluate to 0"
+            }
+        }
+
+        // Pattern A2: Folded TernaryExprSyntax or parenthesized condition `(lhs >= rhs) ? then : else`
+        if elements.count == 3 {
+            var condRoot: Syntax = Syntax(node)
+            while let parent = condRoot.parent {
+                if parent.is(LabeledExprSyntax.self) || parent.is(LabeledExprListSyntax.self) || parent.is(TupleExprSyntax.self) {
+                    condRoot = parent
+                    continue
+                }
+                break
+            }
+            if let ternary = condRoot.parent?.as(TernaryExprSyntax.self), ternary.condition.id == condRoot.id {
+                let thenExpr = ternary.thenExpression
+                let elseExpr = ternary.elseExpression
+                let thenText = unwrapParens(thenExpr).trimmedDescription
+                let elseText = unwrapParens(elseExpr).trimmedDescription
+                if (thenText == lhsText && elseText == rhsText) || (thenText == rhsText && elseText == lhsText) {
+                    return "Boundary clamp: when \(lhsText) == \(rhsText), both branches evaluate to \(rhsText)"
+                }
+                if (isZeroLiteral(thenExpr) && isDifferenceOfOperands(elseExpr)) ||
+                    (isZeroLiteral(elseExpr) && isDifferenceOfOperands(thenExpr)) {
+                    return "Zero-difference boundary: when \(lhsText) == \(rhsText), both branches evaluate to 0"
+                }
+            } else if let seq = condRoot.parent?.as(ExprListSyntax.self)?.parent?.as(SequenceExprSyntax.self) {
+                let seqElems = Array(seq.elements)
+                if seqElems.count >= 3, seqElems[0].id == condRoot.id,
+                   let ternary = seqElems[1].as(UnresolvedTernaryExprSyntax.self) {
+                    let thenExpr = ternary.thenExpression
+                    let elseSlice = seqElems[2...]
+                    let thenText = unwrapParens(thenExpr).trimmedDescription
+                    if let elseText = branchText(elseSlice),
+                       (thenText == lhsText && elseText == rhsText) || (thenText == rhsText && elseText == lhsText) {
+                        return "Boundary clamp: when \(lhsText) == \(rhsText), both branches evaluate to \(rhsText)"
+                    }
+                    if (isZeroLiteral(thenExpr) && isDifferenceSlice(elseSlice)) ||
+                        (elseSlice.count == 1 && isZeroLiteral(elseSlice[elseSlice.startIndex]) && isDifferenceOfOperands(thenExpr)) {
+                        return "Zero-difference boundary: when \(lhsText) == \(rhsText), both branches evaluate to 0"
+                    }
+                }
+            }
+        }
+
+        // Pattern B: Early-return `if` / `guard` clamp followed by matching return or zero-diff binding+return
+        if elements.count == 3,
+           let condElem = node.parent?.as(ConditionElementSyntax.self),
+           let condList = condElem.parent?.as(ConditionElementListSyntax.self),
+           condList.count == 1 {
+            let earlyReturnExpr: ExprSyntax?
+            let stmtNode: Syntax?
+            if let ifExpr = condList.parent?.as(IfExprSyntax.self),
+               ifExpr.elseBody == nil,
+               ifExpr.body.statements.count == 1,
+               let ret = ifExpr.body.statements.first?.item.as(ReturnStmtSyntax.self),
+               let retExpr = ret.expression {
+                earlyReturnExpr = retExpr
+                stmtNode = ifExpr.parent?.is(ExpressionStmtSyntax.self) == true ? ifExpr.parent?.parent : ifExpr.parent
+            } else if let guardStmt = condList.parent?.as(GuardStmtSyntax.self),
+                      guardStmt.body.statements.count == 1,
+                      let ret = guardStmt.body.statements.first?.item.as(ReturnStmtSyntax.self),
+                      let retExpr = ret.expression {
+                earlyReturnExpr = retExpr
+                stmtNode = guardStmt.parent
+            } else {
+                earlyReturnExpr = nil
+                stmtNode = nil
+            }
+            if let earlyReturnExpr,
+               let blockItem = stmtNode?.as(CodeBlockItemSyntax.self),
+               let blockList = blockItem.parent?.as(CodeBlockItemListSyntax.self) {
+                let items = Array(blockList)
+                if let idx = items.firstIndex(where: { $0.id == blockItem.id }), idx + 1 < items.count {
+                    let isFunctionBody = blockList.parent?.as(CodeBlockSyntax.self)?.id == function.body?.id
+                    let nextItem = items[idx + 1].item
+                    let earlyText = unwrapParens(earlyReturnExpr).trimmedDescription
+                    // Case B1: immediate `return <expr>` (or implicit last-statement expr ONLY at function body level)
+                    let nextReturnExpr: ExprSyntax? = nextItem.as(ReturnStmtSyntax.self)?.expression ??
+                        (isFunctionBody && idx + 1 == items.count - 1 ? nextItem.as(ExprSyntax.self) : nil)
+                    if let nextReturnExpr {
+                        let nextText = unwrapParens(nextReturnExpr).trimmedDescription
+                        if (earlyText == lhsText && nextText == rhsText) || (earlyText == rhsText && nextText == lhsText) {
+                            return "Boundary clamp: when \(lhsText) == \(rhsText), both paths return \(rhsText)"
+                        }
+                        if isZeroLiteral(earlyReturnExpr) && isDifferenceOfOperands(nextReturnExpr) {
+                            return "Zero-difference boundary: when \(lhsText) == \(rhsText), both paths return 0"
+                        }
+                    }
+                    // Case B2: `let d = lhs - rhs` followed immediately by `return d` (no non-zero offset!)
+                    if isZeroLiteral(earlyReturnExpr),
+                       idx + 2 < items.count,
+                       let varDecl = nextItem.as(VariableDeclSyntax.self),
+                       varDecl.bindingSpecifier.text == "let",
+                       varDecl.bindings.count == 1,
+                       let binding = varDecl.bindings.first,
+                       let bindingName = binding.pattern.as(IdentifierPatternSyntax.self)?.identifier.text,
+                       let initExpr = binding.initializer?.value,
+                       isDifferenceOfOperands(initExpr) {
+                        let afterItem = items[idx + 2].item
+                        let afterRetExpr: ExprSyntax? = afterItem.as(ReturnStmtSyntax.self)?.expression ??
+                            (isFunctionBody && idx + 2 == items.count - 1 ? afterItem.as(ExprSyntax.self) : nil)
+                        if let afterRetExpr, unwrapParens(afterRetExpr).trimmedDescription == bindingName {
+                            return "Zero-difference boundary: when \(lhsText) == \(rhsText), \(bindingName) is 0 and both paths return 0"
+                        }
+                    }
+                }
+            }
+        }
+
+        return nil
     }
 
     private func foldedRightOperandMatches(node: SequenceExprSyntax, operatorRange: Range<Int>, rightRange: Range<Int>) -> Bool {
@@ -1171,4 +1501,105 @@ private final class FoldedComparisonMatcher: SyntaxVisitor {
         }
         return .visitChildren
     }
+}
+
+private final class FoldedComparisonExpressionFinder: SyntaxVisitor {
+    let offset: Int
+    let operatorRange: Range<Int>
+    var leftText: String?
+    var rightText: String?
+
+    init(offset: Int, operatorRange: Range<Int>) {
+        self.offset = offset
+        self.operatorRange = operatorRange
+        super.init(viewMode: .sourceAccurate)
+    }
+
+    override func visit(_ node: InfixOperatorExprSyntax) -> SyntaxVisitorContinueKind {
+        guard leftText == nil else { return .skipChildren }
+        if let op = node.operator.as(BinaryOperatorExprSyntax.self) {
+            let opStart = op.operator.positionAfterSkippingLeadingTrivia.utf8Offset + offset
+            let opEnd = op.operator.endPositionBeforeTrailingTrivia.utf8Offset + offset
+            if opStart..<opEnd == operatorRange {
+                leftText = node.leftOperand.trimmedDescription
+                rightText = node.rightOperand.trimmedDescription
+                return .skipChildren
+            }
+        }
+        return .visitChildren
+    }
+}
+
+private final class StandardIntegerShadowChecker: SyntaxVisitor {
+    let names: Set<String>
+    var shadowed = false
+
+    init(names: Set<String>) {
+        self.names = names
+        super.init(viewMode: .sourceAccurate)
+    }
+
+    override func visit(_ node: TypeAliasDeclSyntax) -> SyntaxVisitorContinueKind {
+        if names.contains(node.name.text) { shadowed = true; return .skipChildren }
+        return .visitChildren
+    }
+    override func visit(_ node: StructDeclSyntax) -> SyntaxVisitorContinueKind {
+        if names.contains(node.name.text) { shadowed = true; return .skipChildren }
+        return .visitChildren
+    }
+    override func visit(_ node: ClassDeclSyntax) -> SyntaxVisitorContinueKind {
+        if names.contains(node.name.text) { shadowed = true; return .skipChildren }
+        return .visitChildren
+    }
+    override func visit(_ node: EnumDeclSyntax) -> SyntaxVisitorContinueKind {
+        if names.contains(node.name.text) { shadowed = true; return .skipChildren }
+        return .visitChildren
+    }
+    override func visit(_ node: ActorDeclSyntax) -> SyntaxVisitorContinueKind {
+        if names.contains(node.name.text) { shadowed = true; return .skipChildren }
+        return .visitChildren
+    }
+}
+
+private final class NestedNameShadowChecker: SyntaxVisitor {
+    let name: String
+    let topLevelIDs: Set<SyntaxIdentifier>
+    var shadowed = false
+
+    init(name: String, topLevelStatements: CodeBlockItemListSyntax) {
+        self.name = name
+        self.topLevelIDs = Set(topLevelStatements.map(\.item.id))
+        super.init(viewMode: .sourceAccurate)
+    }
+
+    override func visit(_ node: VariableDeclSyntax) -> SyntaxVisitorContinueKind {
+        if !topLevelIDs.contains(node.id) {
+            for binding in node.bindings {
+                if binding.pattern.as(IdentifierPatternSyntax.self)?.identifier.text == name {
+                    shadowed = true
+                    return .skipChildren
+                }
+            }
+        }
+        return .visitChildren
+    }
+
+    override func visit(_ node: OptionalBindingConditionSyntax) -> SyntaxVisitorContinueKind {
+        if node.pattern.as(IdentifierPatternSyntax.self)?.identifier.text == name {
+            shadowed = true
+            return .skipChildren
+        }
+        return .visitChildren
+    }
+
+    override func visit(_ node: ForStmtSyntax) -> SyntaxVisitorContinueKind {
+        if node.pattern.as(IdentifierPatternSyntax.self)?.identifier.text == name {
+            shadowed = true
+            return .skipChildren
+        }
+        return .visitChildren
+    }
+
+    override func visit(_ node: FunctionDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+    override func visit(_ node: ClosureExprSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
 }

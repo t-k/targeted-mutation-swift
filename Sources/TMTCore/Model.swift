@@ -1,7 +1,7 @@
 import Foundation
 
 public enum TMTVersion {
-    public static let current = "0.8.2"
+    public static let current = "0.9.0"
 }
 
 public struct TMTError: Error, CustomStringConvertible, Sendable {
@@ -74,6 +74,8 @@ public struct Candidate: Codable, Hashable, Sendable {
     public let after: String
     public let suggestion: String?
     public let suppression: String?
+    public let expression: String?
+    public let likelyEquivalent: String?
     let start: Int
     let end: Int
     let schema: SchemaSite?
@@ -81,7 +83,7 @@ public struct Candidate: Codable, Hashable, Sendable {
     var suppressionLine: Int? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case id, file, line, column, utf16Column, endLine, endUTF16Column, rule, before, after, suggestion, suppression, start, end, schema
+        case id, file, line, column, utf16Column, endLine, endUTF16Column, rule, before, after, suggestion, suppression, expression, likelyEquivalent, start, end, schema
     }
 
     public static func == (lhs: Candidate, rhs: Candidate) -> Bool {
@@ -89,6 +91,7 @@ public struct Candidate: Codable, Hashable, Sendable {
         lhs.utf16Column == rhs.utf16Column && lhs.endLine == rhs.endLine && lhs.endUTF16Column == rhs.endUTF16Column &&
         lhs.rule == rhs.rule && lhs.before == rhs.before && lhs.after == rhs.after &&
         lhs.suggestion == rhs.suggestion && lhs.suppression == rhs.suppression &&
+        lhs.expression == rhs.expression && lhs.likelyEquivalent == rhs.likelyEquivalent &&
         lhs.start == rhs.start && lhs.end == rhs.end && lhs.schema == rhs.schema
     }
 
@@ -105,6 +108,8 @@ public struct Candidate: Codable, Hashable, Sendable {
         hasher.combine(after)
         hasher.combine(suggestion)
         hasher.combine(suppression)
+        hasher.combine(expression)
+        hasher.combine(likelyEquivalent)
         hasher.combine(start)
         hasher.combine(end)
         hasher.combine(schema)
@@ -114,10 +119,49 @@ public struct Candidate: Codable, Hashable, Sendable {
         try replacing(in: source, range: start..<end, expected: before, with: after)
     }
 
+    public func ignoreComment(reason: String? = nil) -> String? {
+        guard Self.isSafeSelectorAfter(after) else { return nil }
+        let rawNote = (reason ?? likelyEquivalent ?? "equivalent")
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let suffix = rawNote.isEmpty ? "" : " \(rawNote)"
+        return "// tmt:ignore[\(rule)@\(column):\(after)]\(suffix)"
+    }
+
+    private static func isSafeSelectorAfter(_ text: String) -> Bool {
+        guard !text.isEmpty, !text.contains(where: \.isNewline) else { return false }
+        var bracketDepth = 0
+        var parenDepth = 0
+        var braceDepth = 0
+        for ch in text {
+            switch ch {
+            case "[": bracketDepth += 1
+            case "]":
+                bracketDepth -= 1
+                if bracketDepth < 0 { return false }
+            case "(": parenDepth += 1
+            case ")":
+                parenDepth -= 1
+                if parenDepth < 0 { return false }
+            case "{": braceDepth += 1
+            case "}":
+                braceDepth -= 1
+                if braceDepth < 0 { return false }
+            case ",":
+                if bracketDepth == 0 && parenDepth == 0 && braceDepth == 0 { return false }
+            default: break
+            }
+        }
+        return bracketDepth == 0 && parenDepth == 0 && braceDepth == 0
+    }
+
     func changingSuppression(_ reason: String?, line: Int? = nil) -> Candidate {
         Candidate(id: id, file: file, line: self.line, column: column, utf16Column: utf16Column,
                   endLine: endLine, endUTF16Column: endUTF16Column, rule: rule, before: before,
-                  after: after, suggestion: suggestion, suppression: reason, start: start, end: end,
+                  after: after, suggestion: suggestion, suppression: reason, expression: expression,
+                  likelyEquivalent: likelyEquivalent, start: start, end: end,
                   schema: schema, isMessageString: isMessageString, suppressionLine: line)
     }
 }
@@ -378,8 +422,9 @@ public struct BaselineEntry: Codable, Equatable, Sendable {
     public let before: String
     public let after: String
     public let reason: String
+    public let comparison: String?
 
-    public init(id: String, file: String, line: Int, rule: String, before: String, after: String, reason: String = "") {
+    public init(id: String, file: String, line: Int, rule: String, before: String, after: String, reason: String = "", comparison: String? = nil) {
         self.id = id
         self.file = file
         self.line = line
@@ -387,6 +432,7 @@ public struct BaselineEntry: Codable, Equatable, Sendable {
         self.before = before
         self.after = after
         self.reason = reason
+        self.comparison = comparison
     }
 }
 

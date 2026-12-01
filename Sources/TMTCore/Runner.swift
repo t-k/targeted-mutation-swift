@@ -286,6 +286,7 @@ final class BuildLogWriter: @unchecked Sendable {
     private let url: URL
     private let handle: FileHandle
     private let lock = NSLock()
+    private var isClosed = false
 
     init(url: URL) throws {
         self.url = url
@@ -307,7 +308,16 @@ final class BuildLogWriter: @unchecked Sendable {
         self.handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
     }
 
-    deinit { try? handle.close() }
+    func closeLog() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed else { return }
+        isClosed = true
+        _ = flock(handle.fileDescriptor, LOCK_UN)
+        try? handle.close()
+    }
+
+    deinit { closeLog() }
 
     func append(phase: String, result: CommandResult) throws {
         let header = "=== [\(phase)] exit=\(result.code) signal=\(result.signal) timedOut=\(result.timedOut) ===\n"

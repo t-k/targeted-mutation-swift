@@ -115,12 +115,16 @@ struct Scope {
                 let start = map.location(newRange.lowerBound)
                 let end = map.location(newRange.upperBound)
                 let matched = Scanner.suppressionMatch(atLine: start.line, column: start.byte,
-                                                       rule: "pr-revert", after: old, directives: directives)
+                                                       rule: "pr-revert", before: new, after: old, directives: directives)
+                let revertSuggestion = old.isEmpty
+                    ? "Add a regression test that fails when this newly added hunk is removed."
+                    : "Add a regression test that fails with this hunk restored to its reference-commit state."
                 reverts.append(Candidate(id: fingerprint([source.path, "pr-revert", String(newLine), new, old]),
                     file: source.path, line: start.line, column: start.byte, utf16Column: start.utf16,
                     endLine: end.line, endUTF16Column: end.utf16, rule: "pr-revert", before: new, after: old,
-                    suggestion: "Add a regression test that fails with this hunk restored to its reference-commit state.",
-                    suppression: matched?.reason, start: newRange.lowerBound, end: newRange.upperBound, schema: nil,
+                    suggestion: revertSuggestion,
+                    suppression: matched?.reason, expression: nil, likelyEquivalent: nil,
+                    start: newRange.lowerBound, end: newRange.upperBound, schema: nil,
                     suppressionLine: matched?.line))
             }
         }

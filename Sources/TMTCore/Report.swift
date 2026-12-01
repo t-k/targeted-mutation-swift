@@ -1,11 +1,16 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 public enum OutputFormat: String, Sendable {
     case text, json, jsonl, sarif, markdown, html
 }
 
 public enum Reporting {
-    public static func report(_ report: Report, as format: OutputFormat) throws -> Data {
+    public static func report(_ report: Report, as format: OutputFormat, verbose: Bool = false) throws -> Data {
         switch format {
         case .json: return try json(report, pretty: true)
         case .jsonl:
@@ -20,12 +25,53 @@ public enum Reporting {
         case .html: return html(report)
         case .text:
             var lines: [String] = []
-            for finding in report.findings where finding.status.gap || finding.status.incomplete {
+            let byFile = Dictionary(grouping: report.findings, by: \.candidate.file)
+            let aggregatedUnreachedFiles: Set<String>
+            if !verbose {
+                aggregatedUnreachedFiles = Set(byFile.compactMap { file, items in
+                    (items.count >= 2 && items.allSatisfy { $0.status == .unreached }) ? file : nil
+                })
+            } else {
+                aggregatedUnreachedFiles = []
+            }
+            var emittedAggregated: Set<String> = []
+            for finding in report.findings {
                 let item = finding.candidate
-                lines.append("\(safe(item.file)):\(item.line):\(item.column) \(finding.status.rawValue) [\(finding.evidence)] \(item.rule) \(safe(item.before)) → \(safe(item.after)) [\(item.id)]")
+                if aggregatedUnreachedFiles.contains(item.file) {
+                    if emittedAggregated.insert(item.file).inserted {
+                        let count = byFile[item.file]?.count ?? 0
+                        lines.append("Unreached file: \(safe(item.file)) (\(count) unreached edits; consider --exclude)")
+                    }
+                    continue
+                }
+                guard finding.status.gap || finding.status.incomplete || (verbose && finding.status == .suppressed) else {
+                    continue
+                }
+                lines.append("\(safe(item.file)):\(item.line):\(item.column) \(finding.status.rawValue) [\(finding.evidence)] \(item.rule) \(snippet(item.before)) → \(snippet(item.after)) [\(item.id)]")
+                if let expr = item.expression, !expr.isEmpty {
+                    lines.append("  Expression  \(safe(expr))")
+                }
                 if let route = finding.routeReason { lines.append("  Source route  \(safe(route))") }
                 if let detail = finding.detail, !detail.isEmpty { lines.append("  \(safe(String(detail.prefix(500))))") }
-                if finding.status.gap, let suggestion = item.suggestion { lines.append("  Suggested test  \(safe(suggestion))") }
+                if finding.status.gap, let equiv = item.likelyEquivalent, !equiv.isEmpty {
+                    lines.append("  Likely equivalent  \(safe(equiv))")
+                    if let hint = item.ignoreComment() {
+                        lines.append("  Ignore hint  \(safe(hint))")
+                    }
+                } else if finding.status.gap, let suggestion = item.suggestion {
+                    lines.append("  Suggested test  \(safe(suggestion))")
+                }
+            }
+            if byFile.count >= 2 {
+                lines.append("Per-file summary:")
+                for file in byFile.keys.sorted() {
+                    let items = byFile[file] ?? []
+                    let killed = items.count { $0.status == .killed }
+                    let gaps = items.count { $0.status.gap }
+                    let incomplete = items.count { $0.status.incomplete }
+                    let suppressed = items.count { $0.status == .suppressed }
+                    lines.append("  \(safe(file))  total=\(items.count) killed=\(killed) gaps=\(gaps) incomplete=\(incomplete) suppressed=\(suppressed)")
+                }
             }
             let counts = report.counts.keys.sorted().map { "\($0)=\(report.counts[$0, default: 0])" }.joined(separator: " ")
             var summaryLine = "\(report.candidates) candidates in \(String(format: "%.3f", report.elapsedSeconds))s  \(counts)"
@@ -89,15 +135,37 @@ public enum Reporting {
     public static func candidates(_ candidates: [Candidate], as format: OutputFormat) throws -> Data {
         switch format {
         case .text:
-            let entries = candidates.map { "\(safe($0.file)):\($0.line):\($0.column) \($0.rule) \(safe($0.before)) → \(safe($0.after)) [\($0.id)]" }
+            let entries = candidates.map { "\(safe($0.file)):\($0.line):\($0.column) \($0.rule) \(snippet($0.before)) → \(snippet($0.after)) [\($0.id)]" }
             return Data((entries.joined(separator: "\n") + (entries.isEmpty ? "" : "\n")).utf8)
         case .json: return try json(candidates, pretty: true)
         case .jsonl:
             var output = Data()
             for item in candidates { output.append(try json(item)) }
             return output
-        case .sarif, .markdown, .html: throw TMTError("\(format.rawValue.uppercased()) requires evaluated findings")
+        case .markdown:
+            var lines: [String] = ["# Mutation Candidates (\(candidates.count))", ""]
+            if candidates.isEmpty {
+                lines.append("No mutation candidates selected.")
+            } else {
+                lines.append("| Location | Rule | Edit | Expression | ID |")
+                lines.append("| --- | --- | --- | --- | --- |")
+                for c in candidates {
+                    let loc = mdCode("\(c.file):\(c.line):\(c.column)")
+                    let edit = "\(mdCode(snippet(c.before))) → \(mdCode(snippet(c.after)))"
+                    let expr = c.expression.map { mdCode($0) } ?? ""
+                    lines.append("| \(loc) | \(mdCode(c.rule)) | \(edit) | \(expr) | \(mdCode(c.id)) |")
+                }
+            }
+            return Data((lines.joined(separator: "\n") + "\n").utf8)
+        case .sarif, .html: throw TMTError("\(format.rawValue.uppercased()) requires evaluated findings")
         }
+    }
+
+    static func snippet(_ text: String, maxChars: Int = 80) -> String {
+        let cleaned = safe(text).trimmingCharacters(in: .whitespaces)
+        guard cleaned.count > maxChars else { return cleaned }
+        let limit = max(1, maxChars - 3)
+        return String(cleaned.prefix(limit)) + "..."
     }
 
     public static func replayIDs(_ data: Data) throws -> Set<String> {
@@ -248,6 +316,7 @@ public enum Reporting {
         let before: String
         let after: String
         let reason: String?
+        let comparison: String?
     }
 
     private struct BaselineDocumentInput: Decodable {
@@ -290,7 +359,8 @@ public enum Reporting {
                 let reason = (entry.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if byID[entry.id] == nil || (byID[entry.id]?.reason.isEmpty == true && !reason.isEmpty) {
                     byID[entry.id] = BaselineEntry(id: entry.id, file: entry.file, line: entry.line,
-                                                   rule: entry.rule, before: entry.before, after: entry.after, reason: reason)
+                                                   rule: entry.rule, before: entry.before, after: entry.after,
+                                                   reason: reason, comparison: entry.comparison)
                 }
             }
             return byID.values.sorted { ($0.file, $0.line, $0.rule, $0.id) < ($1.file, $1.line, $1.rule, $1.id) }
@@ -311,7 +381,7 @@ public enum Reporting {
         for finding in decoded.findings where finding.status.gap || finding.evidence == "baseline" {
             let c = finding.candidate
             byID[c.id] = BaselineEntry(id: c.id, file: c.file, line: c.line, rule: c.rule,
-                                       before: c.before, after: c.after, reason: "")
+                                       before: c.before, after: c.after, reason: "", comparison: c.expression)
         }
         return byID.values.sorted { ($0.file, $0.line, $0.rule, $0.id) < ($1.file, $1.line, $1.rule, $1.id) }
     }
@@ -342,7 +412,8 @@ public enum Reporting {
                 if keepIncomplete || keepScoped || keepOtherProfile {
                     let reason = reasons[entry.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? entry.reason
                     byID[entry.id] = BaselineEntry(id: entry.id, file: entry.file, line: entry.line,
-                                                   rule: entry.rule, before: entry.before, after: entry.after, reason: reason)
+                                                   rule: entry.rule, before: entry.before, after: entry.after,
+                                                   reason: reason, comparison: entry.comparison)
                     preservedOutOfScope += 1
                 }
             }
@@ -351,7 +422,7 @@ public enum Reporting {
             let c = finding.candidate
             let reason = reasons[c.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             byID[c.id] = BaselineEntry(id: c.id, file: c.file, line: c.line, rule: c.rule,
-                                       before: c.before, after: c.after, reason: reason)
+                                       before: c.before, after: c.after, reason: reason, comparison: c.expression)
         }
         let sorted = byID.values.sorted { ($0.file, $0.line, $0.rule, $0.id) < ($1.file, $1.line, $1.rule, $1.id) }
         let finalIDs = Set(sorted.map(\.id))
@@ -373,7 +444,7 @@ public enum Reporting {
                 let c = finding.candidate
                 let reason = existing[c.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 return BaselineEntry(id: c.id, file: c.file, line: c.line, rule: c.rule,
-                                     before: c.before, after: c.after, reason: reason)
+                                     before: c.before, after: c.after, reason: reason, comparison: c.expression)
             }
         return try json(BaselineDocument(schema: 1, entries: entries), pretty: true)
     }
@@ -456,6 +527,24 @@ public enum Reporting {
         return out
     }
 
+    private static func mdCode(_ text: String) -> String {
+        let cleaned = safe(text).replacingOccurrences(of: "|", with: "\\|")
+        var maxRun = 0
+        var currentRun = 0
+        for ch in cleaned {
+            if ch == "`" {
+                currentRun += 1
+                if currentRun > maxRun { maxRun = currentRun }
+            } else {
+                currentRun = 0
+            }
+        }
+        let fence = String(repeating: "`", count: maxRun + 1)
+        let needsSpace = cleaned.hasPrefix("`") || cleaned.hasSuffix("`") ||
+            (cleaned.hasPrefix(" ") && cleaned.hasSuffix(" ") && !cleaned.trimmingCharacters(in: .whitespaces).isEmpty)
+        return needsSpace ? "\(fence) \(cleaned) \(fence)" : "\(fence)\(cleaned)\(fence)"
+    }
+
     private static func markdown(_ report: Report) -> Data {
         var lines: [String] = ["# Targeted Mutation Testing Report", ""]
         let scoreText = report.mutationScore.map { String(format: "%.1f%%", $0) } ?? "N/A"
@@ -469,6 +558,36 @@ public enum Reporting {
         lines.append("| Builds / Shared replays / Source runs | \(report.stats.builds) / \(report.stats.mutationReplays) / \(report.stats.sourceRuns) |")
         for key in report.counts.keys.sorted() {
             lines.append("| `\(key)` | \(report.counts[key, default: 0]) |")
+        }
+        if report.candidates == 0, let reason = report.stats.emptyScopeReason {
+            lines.append("")
+            lines.append("No candidates selected: \(mdCell(reason))")
+        }
+        if let stale = report.stats.staleReplayIDs, !stale.isEmpty {
+            lines.append("")
+            lines.append("Skipped stale replay candidates: \(stale.count)")
+        }
+        if report.stats.interrupted == true || (report.stats.unevaluated ?? 0) > 0 {
+            let uneval = report.stats.unevaluated ?? 0
+            let label = report.stats.interrupted == true ? "Interrupted" : "Incomplete checkpoint report"
+            lines.append("")
+            lines.append("> **\(label):** \(uneval) candidate(s) unevaluated.")
+        }
+        let byFile = Dictionary(grouping: report.findings, by: \.candidate.file)
+        if byFile.count >= 2 {
+            lines.append("")
+            lines.append("## Per-File Summary")
+            lines.append("")
+            lines.append("| File | Total | Killed | Gaps | Incomplete | Suppressed |")
+            lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
+            for file in byFile.keys.sorted() {
+                let items = byFile[file] ?? []
+                let killed = items.count { $0.status == .killed }
+                let gaps = items.count { $0.status.gap }
+                let incomplete = items.count { $0.status.incomplete }
+                let suppressed = items.count { $0.status == .suppressed }
+                lines.append("| `\(mdCell(file))` | \(items.count) | \(killed) | \(gaps) | \(incomplete) | \(suppressed) |")
+            }
         }
         let actionable = report.findings.filter { $0.status.gap || $0.status.incomplete }
         lines.append("")
@@ -485,14 +604,248 @@ public enum Reporting {
             lines.append("| --- | --- | --- | --- | --- |")
             for f in actionable {
                 let c = f.candidate
-                let loc = "`\(mdCell(c.file)):\(c.line):\(c.column)`"
-                let edit = "`\(mdCell(c.before))` → `\(mdCell(c.after))`"
-                let note = [f.detail.map { String($0.prefix(200)) }, f.status.gap ? c.suggestion : nil]
-                    .compactMap { $0 }.map(mdCell).joined(separator: " — ")
-                lines.append("| \(loc) | `\(f.status.rawValue)` | `\(mdCell(c.rule))` | \(edit) | \(note) |")
+                let loc = mdCode("\(c.file):\(c.line):\(c.column)")
+                let edit = "\(mdCode(snippet(c.before))) → \(mdCode(snippet(c.after)))"
+                var notes: [String] = []
+                if let expr = c.expression, !expr.isEmpty { notes.append("Expr: \(mdCode(expr))") }
+                if let detail = f.detail, !detail.isEmpty { notes.append(mdCell(String(detail.prefix(200)))) }
+                if f.status.gap, let equiv = c.likelyEquivalent, !equiv.isEmpty {
+                    if let hint = c.ignoreComment() {
+                        notes.append("Likely equivalent: \(mdCell(equiv)) (\(mdCode(hint)))")
+                    } else {
+                        notes.append("Likely equivalent: \(mdCell(equiv))")
+                    }
+                } else if f.status.gap, let suggestion = c.suggestion {
+                    notes.append(mdCell(suggestion))
+                }
+                lines.append("| \(loc) | `\(f.status.rawValue)` | \(mdCode(c.rule)) | \(edit) | \(notes.joined(separator: " — ")) |")
+            }
+        }
+        if let warnings = report.stats.warnings, !warnings.isEmpty {
+            lines.append("")
+            lines.append("## Warnings")
+            lines.append("")
+            for warning in warnings {
+                lines.append("- \(mdCell(warning))")
             }
         }
         return Data((lines.joined(separator: "\n") + "\n").utf8)
+    }
+
+    public static func decodeReport(_ data: Data) throws -> Report {
+        let decoder = JSONDecoder()
+        let report: Report
+        if let full = try? decoder.decode(Report.self, from: data) {
+            guard full.schema == 1 else {
+                throw TMTError("Unsupported mutation report schema: \(full.schema)")
+            }
+            guard full.candidates == full.findings.count else {
+                throw TMTError("Mutation report has an inconsistent candidate count (declared \(full.candidates), found \(full.findings.count))")
+            }
+            report = full
+        } else {
+            let lines = data.split(separator: 10).filter { $0.contains { ![9, 13, 32].contains($0) } }
+            guard let first = lines.first,
+                  let header = try? decoder.decode(JSONLHeaderInput.self, from: Data(first)),
+                  header.schema == 1 else {
+                throw TMTError("Expected a complete schema 1 JSON or JSONL mutation report")
+            }
+            guard header.candidates == lines.count - 1 else {
+                throw TMTError("Mutation report JSONL is truncated or inconsistent (declared \(header.candidates), found \(lines.count - 1))")
+            }
+            let findings = try lines.dropFirst().map { try decoder.decode(Finding.self, from: Data($0)) }
+            report = Report(findings: findings, stats: header.stats, elapsedSeconds: header.elapsedSeconds,
+                            minScore: header.minScore, evaluation: header.evaluation)
+        }
+        var seenIDs: Set<String> = []
+        for finding in report.findings {
+            guard !finding.candidate.id.isEmpty, seenIDs.insert(finding.candidate.id).inserted else {
+                throw TMTError("Mutation report contains empty or duplicate candidate IDs")
+            }
+        }
+        return report
+    }
+
+    private struct JSONLHeaderInput: Decodable {
+        let schema: Int
+        let evaluation: String?
+        let candidates: Int
+        let minScore: Double?
+        let stats: RunStats
+        let elapsedSeconds: Double
+
+        private enum CodingKeys: String, CodingKey {
+            case schema, evaluation, candidates, minScore, stats, elapsedSeconds, findings
+        }
+
+        init(from decoder: any Decoder) throws {
+            let keys = try decoder.container(keyedBy: CodingKeys.self)
+            guard !keys.contains(.findings) else {
+                throw TMTError("JSONL header must not contain findings")
+            }
+            schema = try keys.decode(Int.self, forKey: .schema)
+            evaluation = try keys.decodeIfPresent(String.self, forKey: .evaluation)
+            candidates = try keys.decode(Int.self, forKey: .candidates)
+            minScore = try keys.decodeIfPresent(Double.self, forKey: .minScore)
+            stats = try keys.decode(RunStats.self, forKey: .stats)
+            elapsedSeconds = try keys.decode(Double.self, forKey: .elapsedSeconds)
+        }
+    }
+
+    public static func explain(query: String, in report: Report) throws -> Data {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw TMTError("explain requires a finding ID or file:line[:col] selector") }
+        let matched: Finding
+        if let exactID = report.findings.first(where: { $0.candidate.id == trimmed }) {
+            matched = exactID
+        } else {
+            let exactSite = report.findings.filter {
+                "\($0.candidate.file):\($0.candidate.line):\($0.candidate.column)" == trimmed
+            }
+            if exactSite.count == 1 {
+                matched = exactSite[0]
+            } else if exactSite.count > 1 {
+                let sample = exactSite.prefix(5).map { "\($0.candidate.id) (\($0.candidate.rule) \($0.candidate.before) → \($0.candidate.after))" }.joined(separator: ", ")
+                throw TMTError("Multiple findings matched '\(trimmed)': \(sample). Specify the full finding ID.")
+            } else {
+                let lineMatches = report.findings.filter { "\($0.candidate.file):\($0.candidate.line)" == trimmed }
+                if lineMatches.count == 1 {
+                    matched = lineMatches[0]
+                } else if lineMatches.count > 1 {
+                    let sample = lineMatches.prefix(5).map { "\($0.candidate.id) (\($0.candidate.file):\($0.candidate.line):\($0.candidate.column) \($0.candidate.rule))" }.joined(separator: ", ")
+                    throw TMTError("Multiple findings matched '\(trimmed)': \(sample). Specify file:line:col or finding ID.")
+                } else {
+                    let prefixMatches = report.findings.filter { $0.candidate.id.hasPrefix(trimmed) }
+                    if prefixMatches.count == 1 {
+                        matched = prefixMatches[0]
+                    } else if prefixMatches.count > 1 {
+                        let sample = prefixMatches.prefix(5).map(\.candidate.id).joined(separator: ", ")
+                        throw TMTError("Ambiguous ID prefix '\(trimmed)' matched \(prefixMatches.count) findings: \(sample)")
+                    } else {
+                        throw TMTError("No finding matched '\(trimmed)' in report (\(report.findings.count) finding(s))")
+                    }
+                }
+            }
+        }
+        let c = matched.candidate
+        var lines: [String] = [
+            "Finding \(safe(c.id))",
+            "  Location: \(safe(c.file)):\(c.line):\(c.column)",
+            "  Status: \(matched.status.rawValue) [\(safe(matched.evidence))]",
+            "  Rule: \(safe(c.rule))",
+            "  Edit: \(snippet(c.before, maxChars: 120)) → \(snippet(c.after, maxChars: 120))"
+        ]
+        if let expr = c.expression, !expr.isEmpty {
+            lines.append("  Expression: \(safe(expr))")
+        }
+        if let route = matched.routeReason, !route.isEmpty {
+            lines.append("  Source route: \(safe(route))")
+        }
+        if let owner = matched.reusedFrom, !owner.isEmpty {
+            lines.append("  Reused from: \(safe(owner))")
+        }
+        if let detail = matched.detail, !detail.isEmpty {
+            lines.append("  Detail: \(safe(detail))")
+        }
+        if let reached = matched.reachedTests, !reached.isEmpty {
+            let sample = reached.prefix(10).map(safe).joined(separator: ", ")
+            let more = reached.count > 10 ? " (+\(reached.count - 10) more)" : ""
+            lines.append("  Reached tests (\(reached.count)): \(sample)\(more)")
+        }
+        if !matched.failedTests.isEmpty {
+            let sample = matched.failedTests.prefix(10).map(safe).joined(separator: ", ")
+            let more = matched.failedTests.count > 10 ? " (+\(matched.failedTests.count - 10) more)" : ""
+            lines.append("  Failed tests (\(matched.failedTests.count)): \(sample)\(more)")
+        }
+        if let equiv = c.likelyEquivalent, !equiv.isEmpty {
+            lines.append("  Likely equivalent: \(safe(equiv))")
+        } else if let suggestion = c.suggestion, !suggestion.isEmpty {
+            lines.append("  Suggested test: \(safe(suggestion))")
+        }
+        if let hint = c.ignoreComment() {
+            lines.append("  Ignore hint: \(safe(hint))")
+        }
+        return Data((lines.joined(separator: "\n") + "\n").utf8)
+    }
+
+    public static func emitTodos(from report: Report, to destination: URL) throws -> Int {
+        let gaps = report.findings.filter { $0.status.gap }
+        guard !gaps.isEmpty else { return 0 }
+        var linkInfo = stat()
+        if lstat(destination.path, &linkInfo) == 0 {
+            throw TMTError("Refusing to overwrite existing path for --emit-todos: \(destination.path)")
+        }
+        let parent = destination.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let fileStem = destination.deletingPathExtension().lastPathComponent
+        let sanitizedFileStem = String(fileStem.map { $0.isLetter || $0.isNumber ? $0 : "_" })
+        let classSuffix = sanitizedFileStem.isEmpty ? "Todos" : sanitizedFileStem
+        let className = "TMTGeneratedTodoTests_\(classSuffix)"
+        var lines: [String] = [
+            "// Generated by targeted-mutation-swift --emit-todos",
+            "import XCTest",
+            "",
+            "final class \(className): XCTestCase {"
+        ]
+        for (idx, finding) in gaps.enumerated() {
+            let c = finding.candidate
+            let num = String(format: "%03d", idx + 1)
+            let stem = URL(fileURLWithPath: c.file).deletingPathExtension().lastPathComponent
+            let sanitizedStem = String(stem.map { $0.isLetter || $0.isNumber ? $0 : "_" })
+            let sanitizedRule = String(c.rule.map { $0.isLetter || $0.isNumber ? $0 : "_" })
+            lines.append("    func testGap\(num)_\(sanitizedStem)_L\(c.line)_\(sanitizedRule)() throws {")
+            lines.append("        // \(safe(c.file)):\(c.line):\(c.column) \(finding.status.rawValue) \(safe(c.rule)) \(snippet(c.before)) -> \(snippet(c.after)) [\(safe(c.id))]")
+            if let expr = c.expression, !expr.isEmpty {
+                lines.append("        // Expression: \(safe(expr))")
+            }
+            if let equiv = c.likelyEquivalent, !equiv.isEmpty {
+                lines.append("        // Likely equivalent: \(safe(equiv))")
+                if let hint = c.ignoreComment() {
+                    lines.append("        // \(safe(hint))")
+                }
+            } else if let suggestion = c.suggestion, !suggestion.isEmpty {
+                lines.append("        // Suggested test: \(safe(suggestion))")
+            }
+            let skipMessage = "TODO: cover \(safe(c.rule)) at \(safe(c.file)):\(c.line):\(c.column) [\(safe(c.id))]"
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            lines.append("        throw XCTSkip(\"\(skipMessage)\")")
+            lines.append("    }")
+            if idx + 1 < gaps.count { lines.append("") }
+        }
+        lines.append("}")
+        let payload = Data((lines.joined(separator: "\n") + "\n").utf8)
+        let bytes = Array(payload)
+        // Write completely to a private temp file first, then publish via link() so partial writes never leave a file at destination
+        // and existing files/symlinks are never overwritten.
+        let tempURL = parent.appendingPathComponent(".tmt-todos-\(UUID().uuidString).tmp")
+        let fd = open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        guard fd >= 0 else {
+            throw TMTError("Could not create temporary file for --emit-todos in \(parent.path)")
+        }
+        defer { _ = unlink(tempURL.path) }
+        var written = 0
+        while written < bytes.count {
+            let n = bytes.withUnsafeBytes { raw in
+                write(fd, raw.baseAddress!.advanced(by: written), bytes.count - written)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                close(fd)
+                throw TMTError("Failed writing --emit-todos file: \(destination.path)")
+            }
+            written += n
+        }
+        guard close(fd) == 0 else {
+            throw TMTError("Failed closing temporary --emit-todos file: \(destination.path)")
+        }
+        if link(tempURL.path, destination.path) != 0 {
+            if errno == EEXIST {
+                throw TMTError("Refusing to overwrite existing path for --emit-todos: \(destination.path)")
+            }
+            throw TMTError("Could not publish --emit-todos file: \(destination.path)")
+        }
+        return gaps.count
     }
 
     private static func htmlEscape(_ text: String) -> String {

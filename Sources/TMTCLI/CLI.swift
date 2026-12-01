@@ -8,7 +8,7 @@ import Glibc
 
 @main
 struct SwiftTMT {
-    static let version = "0.8.2"
+    static let version = "0.9.0"
 
     static func main() {
         Interruptions.install()
@@ -32,6 +32,10 @@ struct SwiftTMT {
             return 0
         }
         var args = input[...]
+        if args.first == "explain" {
+            args.removeFirst()
+            return try invokeExplain(Array(args))
+        }
         var isList = false
         if args.first == "analyze" { args.removeFirst() }
         else if args.first == "list" { args.removeFirst(); isList = true }
@@ -43,8 +47,10 @@ struct SwiftTMT {
         #endif
         var config = Configuration(project: cwd, swift: ProcessInfo.processInfo.environment["TMT_SWIFT_DRIVER"] ?? swift)
         var format: OutputFormat?
+        var verbose = false
         var project: String?
         var output: URL?
+        var emitTodos: URL?
         var extraOutputs: [(format: OutputFormat, path: URL)] = []
         var baseline: URL?
         var writeBaseline: URL?
@@ -134,6 +140,8 @@ struct SwiftTMT {
                 guard let selected = OutputFormat(rawValue: name) else { throw TMTError("Unknown output format: \(name)") }
                 format = selected
             case "--out": output = location(try value())
+            case "--emit-todos": emitTodos = location(try value())
+            case "--verbose", "-v": try flag(); verbose = true
             case "--text-out": extraOutputs.append((.text, location(try value())))
             case "--json-out": extraOutputs.append((.json, location(try value())))
             case "--jsonl-out": extraOutputs.append((.jsonl, location(try value())))
@@ -172,7 +180,11 @@ struct SwiftTMT {
             case "--xcode": xcode = try value(); cliSet.insert("xcode")
             case "--scheme": scheme = try value(); cliSet.insert("scheme")
             case "--destination": destination = try value(); cliSet.insert("destination")
-            default: throw TMTError("Unknown option: \(option)")
+            default:
+                if let suggestion = closestOption(to: option) {
+                    throw TMTError("Unknown option: \(option). Did you mean '\(suggestion)'?")
+                }
+                throw TMTError("Unknown option: \(option)")
             }
         }
         if let project { config.project = location(project) }
@@ -278,6 +290,7 @@ struct SwiftTMT {
         if config.undoChanges, config.since == nil { throw TMTError("--undo-changes requires --since") }
         if config.audit, config.sourceOnly { throw TMTError("--audit requires the shared execution route") }
         if config.buildCache != nil, isList { throw TMTError("--build-cache is not supported with list") }
+        if emitTodos != nil, isList { throw TMTError("--emit-todos is not supported with list") }
         if replaceBaseline, writeBaseline == nil { throw TMTError("--replace-baseline requires --write-baseline") }
         if config.allowStaleSurvivors, replayReport == nil { throw TMTError("--allow-stale-survivors requires --replay-survivors") }
         func resolvedPath(_ url: URL) -> String {
@@ -298,6 +311,7 @@ struct SwiftTMT {
         }
         if let checkpoint = config.checkpoint { claimedOutputs.append(("--checkpoint", resolvedPath(checkpoint), fileInode(checkpoint))) }
         if let output { claimedOutputs.append(("--out", resolvedPath(output), fileInode(output))) }
+        if let emitTodos { claimedOutputs.append(("--emit-todos", resolvedPath(emitTodos), fileInode(emitTodos))) }
         if let writeBaseline { claimedOutputs.append(("--write-baseline", resolvedPath(writeBaseline), fileInode(writeBaseline))) }
         if let buildLog = config.buildLog { claimedOutputs.append(("--build-log", resolvedPath(buildLog), fileInode(buildLog))) }
         for extra in extraOutputs {
@@ -314,6 +328,12 @@ struct SwiftTMT {
             }
             seenPaths[claim.path] = claim.label
             if let inode = claim.inode { seenInodes[inode] = claim.label }
+        }
+        if let emitTodos {
+            var info = stat()
+            if lstat(emitTodos.path, &info) == 0 {
+                throw TMTError("Refusing to overwrite existing path for --emit-todos: \(emitTodos.path)")
+            }
         }
         config.excludedOutputPaths = ([output, writeBaseline, config.buildLog].compactMap { $0 }) + extraOutputs.map(\.path)
         if let baseline {
@@ -345,9 +365,17 @@ struct SwiftTMT {
         } else {
             do {
                 let report = try Campaign.run(config, progress: resolvedProgress ? writeProgress : nil)
-                result = try Reporting.report(report, as: resolvedFormat)
+                result = try Reporting.report(report, as: resolvedFormat, verbose: verbose)
                 for extra in extraOutputs {
-                    try Reporting.report(report, as: extra.format).write(to: extra.path, options: .atomic)
+                    try Reporting.report(report, as: extra.format, verbose: verbose).write(to: extra.path, options: .atomic)
+                }
+                if let emitTodos, !Interruptions.requested {
+                    let count = try Reporting.emitTodos(from: report, to: emitTodos)
+                    if count == 0 {
+                        writeProgress("Skipped --emit-todos \(emitTodos.path): 0 unsuppressed gaps")
+                    } else {
+                        writeProgress("Wrote \(count) todo stub(s) to \(emitTodos.path)")
+                    }
                 }
                 if let writeBaseline, !Interruptions.requested {
                     if let written = try writeBaselineWithLock(
@@ -381,6 +409,99 @@ struct SwiftTMT {
         if let output { try result.write(to: output, options: .atomic) }
         else { try FileHandle.standardOutput.write(contentsOf: result) }
         return code
+    }
+
+    private static func invokeExplain(_ input: [String]) throws -> Int32 {
+        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        var args = input[...]
+        var query: String?
+        var fromPath: String?
+        var endOptions = false
+        while let word = args.popFirst() {
+            if word == "--", !endOptions { endOptions = true; continue }
+            if !word.hasPrefix("-") || endOptions || word == "-" {
+                guard query == nil else { throw TMTError("explain accepts one finding ID or selector") }
+                query = word
+                continue
+            }
+            let pieces = word.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let option = String(pieces[0])
+            switch option {
+            case "--from":
+                let val = pieces.count == 2 ? String(pieces[1]) : args.popFirst()
+                guard let val, !val.isEmpty else { throw TMTError("Missing value for --from") }
+                fromPath = val
+            default:
+                if let suggestion = closestOption(to: option, in: ["--from", "--help", "-h"]) {
+                    throw TMTError("Unknown option for explain: \(option). Did you mean '\(suggestion)'?")
+                }
+                throw TMTError("Unknown option for explain: \(option)")
+            }
+        }
+        guard let query else {
+            throw TMTError("Usage: targeted-mutation-swift explain <ID|FILE:LINE[:COL]> [--from FILE]")
+        }
+        let data: Data
+        if let fromPath, fromPath != "-" {
+            let url = URL(fileURLWithPath: fromPath, relativeTo: cwd).standardizedFileURL
+            data = try Data(contentsOf: url)
+        } else {
+            guard isatty(STDIN_FILENO) == 0 else {
+                throw TMTError("explain requires --from FILE or a JSON/JSONL report piped on stdin")
+            }
+            data = try FileHandle.standardInput.readToEnd() ?? Data()
+        }
+        let report = try Reporting.decodeReport(data)
+        let explanation = try Reporting.explain(query: query, in: report)
+        try FileHandle.standardOutput.write(contentsOf: explanation)
+        return 0
+    }
+
+    private static let knownOptions: [String] = [
+        "--help", "-h", "--version", "--list", "--config", "--no-config", "--full", "--source-only",
+        "--conventional", "--deterministic", "--per-test-reachability", "--assume-standard-integer-operators",
+        "--audit", "--audit-ignores", "--resume", "--report-only", "--checkpoint-reset-on-mismatch",
+        "--since", "--undo-changes", "--include", "--exclude", "--rule", "--exclude-rule", "--candidate",
+        "--lines", "--replay-survivors", "--allow-stale-survivors", "--fail-on-empty", "--progress",
+        "--filter", "--test", "--swift", "--swift-build-system", "--workspace-root", "--checkpoint",
+        "--baseline", "--write-baseline", "--replace-baseline", "--format", "--out", "--emit-todos",
+        "--verbose", "-v", "--text-out", "--json-out", "--jsonl-out", "--sarif-out", "--markdown-out",
+        "--html-out", "--jobs", "-j", "--timeout", "--build-timeout", "--kill-grace",
+        "--after-abnormal-exit", "--after-failed-trial", "--min-score", "--build-cache", "--build-log",
+        "--shard", "--xcode", "--scheme", "--destination"
+    ]
+
+    private static func closestOption(to target: String, in pool: [String] = knownOptions) -> String? {
+        guard !target.isEmpty else { return nil }
+        let limit = max(2, target.count / 3)
+        var best: (name: String, distance: Int)?
+        for candidate in pool {
+            let dist = levenshtein(target, candidate)
+            if dist <= limit {
+                if best == nil || dist < best!.distance {
+                    best = (candidate, dist)
+                }
+            }
+        }
+        return best?.name
+    }
+
+    private static func levenshtein(_ lhs: String, _ rhs: String) -> Int {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        if a.isEmpty { return b.count }
+        if b.isEmpty { return a.count }
+        var prev = Array(0...b.count)
+        var curr = Array(repeating: 0, count: b.count + 1)
+        for i in 1...a.count {
+            curr[0] = i
+            for j in 1...b.count {
+                let cost = a[i - 1] == b[j - 1] ? 0 : 1
+                curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            }
+            swap(&prev, &curr)
+        }
+        return prev[b.count]
     }
 
     private static func writeProgress(_ message: String) {
@@ -427,6 +548,7 @@ struct SwiftTMT {
 
     USAGE
       targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]
+      targeted-mutation-swift explain <ID|FILE:LINE[:COL]> [--from FILE]
 
     ANALYSIS
       --full                           Use the full syntax mutation catalogue
@@ -480,6 +602,8 @@ struct SwiftTMT {
                                        Select the primary report format
       --min-score PERCENT              Require killed / (killed + gaps) >= PERCENT (0..100)
       --out PATH                       Write the primary report atomically
+      --emit-todos PATH                Write XCTest todo stubs for unsuppressed gaps (refuses overwrite; skips if 0 gaps)
+      --verbose, -v                    Include suppressed findings and expand unreached files in text output
       --<format>-out PATH              Also write text|json|jsonl|sarif|markdown|html to PATH
                                        (e.g. --json-out report.json --html-out report.html)
       --version                        Print the tool version
