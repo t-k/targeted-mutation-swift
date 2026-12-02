@@ -1,7 +1,7 @@
 import Foundation
 
 public enum TMTVersion {
-    public static let current = "0.9.2"
+    public static let current = "0.9.3"
 }
 
 public struct TMTError: Error, CustomStringConvertible, Sendable {
@@ -81,6 +81,7 @@ public struct Candidate: Codable, Hashable, Sendable {
     let schema: SchemaSite?
     var isMessageString: Bool = false
     var suppressionLine: Int? = nil
+    var legacyID: String? = nil
 
     private enum CodingKeys: String, CodingKey {
         case id, file, line, column, utf16Column, endLine, endUTF16Column, rule, before, after, suggestion, suppression, expression, likelyEquivalent, start, end, schema
@@ -162,7 +163,7 @@ public struct Candidate: Codable, Hashable, Sendable {
                   endLine: endLine, endUTF16Column: endUTF16Column, rule: rule, before: before,
                   after: after, suggestion: suggestion, suppression: reason, expression: expression,
                   likelyEquivalent: likelyEquivalent, start: start, end: end,
-                  schema: schema, isMessageString: isMessageString, suppressionLine: line)
+                  schema: schema, isMessageString: isMessageString, suppressionLine: line, legacyID: legacyID)
     }
 }
 
@@ -345,9 +346,39 @@ public struct ReplayCandidateSummary: Equatable, Sendable {
     }
 }
 
+public struct ReportCapabilities: Codable, Equatable, Sendable {
+    public let toolVersion: String
+    public let runner: String
+    public let sharedSchema: Bool
+    public let operandRecording: Bool
+    public let thresholdSynthesis: Bool
+    public let reachability: String
+    public let audit: Bool
+    public let auditIgnores: Bool
+
+    public init(toolVersion: String = TMTVersion.current,
+                runner: String,
+                sharedSchema: Bool,
+                operandRecording: Bool,
+                thresholdSynthesis: Bool,
+                reachability: String,
+                audit: Bool,
+                auditIgnores: Bool) {
+        self.toolVersion = toolVersion
+        self.runner = runner
+        self.sharedSchema = sharedSchema
+        self.operandRecording = operandRecording
+        self.thresholdSynthesis = thresholdSynthesis
+        self.reachability = reachability
+        self.audit = audit
+        self.auditIgnores = auditIgnores
+    }
+}
+
 public struct Report: Codable, Sendable {
     public let schema: Int
     public let evaluation: String
+    public let capabilities: ReportCapabilities?
     public let candidates: Int
     public let counts: [String: Int]
     public let mutationScore: Double?
@@ -358,8 +389,10 @@ public struct Report: Codable, Sendable {
     public let elapsedSeconds: Double
 
     init(findings: [Finding], stats: RunStats, elapsedSeconds: Double, minScore: Double? = nil,
-         evaluation: String? = nil, ignoreLikelyEquivalent: Bool = false) {
+         evaluation: String? = nil, ignoreLikelyEquivalent: Bool = false,
+         capabilities: ReportCapabilities? = nil) {
         self.schema = 1
+        self.capabilities = capabilities
         candidates = findings.count
         counts = Dictionary(grouping: findings, by: { $0.status.rawValue }).mapValues(\.count)
         let killed = findings.count { $0.status == .killed }
@@ -385,6 +418,7 @@ public struct Report: Codable, Sendable {
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         schema = try c.decodeIfPresent(Int.self, forKey: .schema) ?? 1
+        capabilities = try c.decodeIfPresent(ReportCapabilities.self, forKey: .capabilities)
         candidates = try c.decode(Int.self, forKey: .candidates)
         counts = try c.decode([String: Int].self, forKey: .counts)
         mutationScore = try c.decodeIfPresent(Double.self, forKey: .mutationScore)
@@ -444,7 +478,7 @@ public struct Report: Codable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case schema, evaluation, candidates, counts, mutationScore, minScore, ignoreLikelyEquivalent, stats, findings, elapsedSeconds
+        case schema, evaluation, capabilities, candidates, counts, mutationScore, minScore, ignoreLikelyEquivalent, stats, findings, elapsedSeconds
     }
 }
 
@@ -457,6 +491,30 @@ public struct BaselineEntry: Codable, Equatable, Sendable {
     public let after: String
     public let reason: String
     public let comparison: String?
+    /// Non-encoded set of metadata field names present in the source baseline entry.
+    /// `nil` indicates a legacy ID-only entry without structured metadata.
+    var metadataFields: Set<String>? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case id, file, line, rule, before, after, reason, comparison
+    }
+
+    static func inferredMetadataFields(file: String, rule: String, before: String, after: String, comparison: String?) -> Set<String>? {
+        var fields: Set<String> = []
+        if !file.isEmpty { fields.insert("file") }
+        if !rule.isEmpty { fields.insert("rule") }
+        // A complete structured entry has both `file` and `rule`, in which case empty `before`/`after`
+        // (e.g., deletion/insertion edits) are valid explicit values that must be verified.
+        if !file.isEmpty && !rule.isEmpty {
+            fields.insert("before")
+            fields.insert("after")
+        } else {
+            if !before.isEmpty { fields.insert("before") }
+            if !after.isEmpty { fields.insert("after") }
+        }
+        if comparison != nil { fields.insert("comparison") }
+        return fields.isEmpty ? nil : fields
+    }
 
     public init(id: String, file: String, line: Int, rule: String, before: String, after: String, reason: String = "", comparison: String? = nil) {
         self.id = id
@@ -467,6 +525,39 @@ public struct BaselineEntry: Codable, Equatable, Sendable {
         self.after = after
         self.reason = reason
         self.comparison = comparison
+        self.metadataFields = Self.inferredMetadataFields(file: file, rule: rule, before: before, after: after, comparison: comparison)
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        file = try c.decode(String.self, forKey: .file)
+        line = try c.decode(Int.self, forKey: .line)
+        rule = try c.decode(String.self, forKey: .rule)
+        before = try c.decode(String.self, forKey: .before)
+        after = try c.decode(String.self, forKey: .after)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
+        comparison = try c.decodeIfPresent(String.self, forKey: .comparison)
+        metadataFields = Self.inferredMetadataFields(file: file, rule: rule, before: before, after: after, comparison: comparison)
+    }
+
+    init(id: String, file: String, line: Int, rule: String, before: String, after: String,
+         reason: String = "", comparison: String? = nil, metadataFields: Set<String>?) {
+        self.id = id
+        self.file = file
+        self.line = line
+        self.rule = rule
+        self.before = before
+        self.after = after
+        self.reason = reason
+        self.comparison = comparison
+        self.metadataFields = metadataFields
+    }
+
+    public static func == (lhs: BaselineEntry, rhs: BaselineEntry) -> Bool {
+        lhs.id == rhs.id && lhs.file == rhs.file && lhs.line == rhs.line &&
+        lhs.rule == rhs.rule && lhs.before == rhs.before && lhs.after == rhs.after &&
+        lhs.reason == rhs.reason && lhs.comparison == rhs.comparison
     }
 }
 

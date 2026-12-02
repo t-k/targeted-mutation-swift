@@ -37,7 +37,7 @@ Tagged releases publish prebuilt binaries for macOS (`arm64`) and Linux (`x86_64
 
 ```sh
 # Download and install a prebuilt release tarball (example: macOS arm64)
-TAG="v0.9.2"
+TAG="v0.9.3"
 curl -fsSL "https://github.com/t-k/targeted-mutation-swift/releases/download/${TAG}/targeted-mutation-swift-${TAG}-macos-arm64.tar.gz" \
   | tar -xz -C ~/.local/bin targeted-mutation-swift
 targeted-mutation-swift --version
@@ -267,6 +267,24 @@ targeted-mutation-swift analyze . --replay-survivors unit-gaps.json \
 
 ### Pull requests, baselines, sharding, and CI
 
+#### Minimal CI setup
+
+Emit a collapsible Markdown job summary and machine-readable JSON report in a single run, using `--baseline` for gradual adoption and `--fail-on-empty` to catch misconfigured scopes:
+
+```sh
+# 1. Seed a baseline once locally (commit mutation-baseline.json)
+targeted-mutation-swift analyze . --full --write-baseline mutation-baseline.json
+
+# 2. PR CI gate: emit Markdown summary + JSON + SARIF in one pass
+base="$(git merge-base HEAD origin/main)"
+targeted-mutation-swift analyze . --since "$base" --undo-changes --full \
+  --baseline mutation-baseline.json --fail-on-empty \
+  --format markdown --markdown-summary --out "$GITHUB_STEP_SUMMARY" \
+  --json-out mutation-report.json --sarif-out mutation.sarif
+```
+
+#### Additional PR, baseline, and sharding workflows
+
 ```sh
 # PR gate: analyze changed lines + verify tracked Git hunks in discovered Swift files fail when reverted
 base="$(git merge-base HEAD origin/main)"
@@ -328,8 +346,8 @@ after_failed_trial = "scripts/reset-e2e-state.sh"
 | `130` / `143` | Interrupted (`SIGINT` exits `130`, `SIGTERM` exits `143`; when interrupted during execution after candidate discovery/checkpoint setup and before report finalization, flushes a partial report with `stats.interrupted: true` and cleans up temporary workspaces) |
 
 - **`text` (default):** For `analyze`, prints unsuppressed gaps and incomplete findings with candidate IDs, source-route reasons, suggestions, summary counts, and phase timings (sanitizing terminal escape sequences, control characters, and BiDi overrides). For `list`, prints one candidate line per entry.
-- **`json` & `jsonl`:** For `analyze`, uses schema version `1` with top-level `evaluation` (`"complete"`, `"incomplete"`, or `"baseline-failed"`). `jsonl` emits a summary header object on line 1 followed by one `Finding` record per line; deduplicated candidates retain their own ID and reference the evaluated owner via `reusedFrom` (`stats.sourceRoutes` counts unique source-worker evaluations excluding reused aliases). When the baseline build or test suite fails, structured output formats (`--format json|jsonl|sarif|markdown|html` or `--out` / `--<format>-out`) still write a valid `"baseline-failed"` report before exiting `1`. For `list`, `json` emits a `Candidate` array and `jsonl` emits one `Candidate` per line without a header.
-- **`sarif` (`analyze` only):** SARIF 2.1.0 with `utf16CodeUnits` columns, percent-encoded `%SRCROOT%`-relative URIs (upload with the project directory as the SARIF source root), and `targetedMutationId/v1` partial fingerprints (`list --format sarif` exits `1`).
+- **`json` & `jsonl`:** For `analyze`, uses schema version `1` with top-level `evaluation` (`"complete"`, `"incomplete"`, or `"baseline-failed"`) and a `capabilities` object (`toolVersion`, `runner`, `sharedSchema`, `operandRecording`, `thresholdSynthesis`, `reachability`, `audit`, `auditIgnores`; `reachability` reflects the configured reachability/pruning mode: `"per-test"` for `--per-test-reachability`, `"site"` for `--deterministic`, and `"none"` by default or under `--source-only`; optional when decoding older schema 1 reports). `jsonl` emits a summary header object on line 1 followed by one `Finding` record per line; deduplicated candidates retain their own ID and reference the evaluated owner via `reusedFrom` (`stats.sourceRoutes` counts unique source-worker evaluations excluding reused aliases). When the baseline build or test suite fails, structured output formats (`--format json|jsonl|sarif|markdown|html` or `--out` / `--<format>-out`) still write a valid `"baseline-failed"` report before exiting `1`. For `list`, `json` emits a `Candidate` array and `jsonl` emits one `Candidate` per line without a header.
+- **`sarif` (`analyze` only):** SARIF 2.1.0 with `tool.driver.version`, `utf16CodeUnits` columns (omitting invalid/missing columns), percent-encoded `%SRCROOT%`-relative URIs (upload with the project directory as the SARIF source root), `targetedMutationId/v1` partial fingerprints, structured `result.properties` (`findingId`, `status`, `evidence`, `rule`, `before`, `after`, `expression`, `reachedTests`, etc.), and `toolExecutionNotifications` for baseline failures and warnings (`list --format sarif` exits `1`).
 - **`markdown` & `html` (`analyze` only):** `--format markdown` emits a GitHub Step Summary / PR-comment summary table and findings list with copy-pasteable finding IDs (pass `--markdown-summary` or `markdown_summary = true` to collapse per-file and findings tables in `<details>` blocks); `--format html` emits a self-contained single-file HTML report with interactive status filtering, likely-equivalent guidance, and HTML-escaped content.
 - **Migration score gate (`--min-score` & `--ignore-likely-equivalent`):** By default, any unsuppressed gap (including likely-equivalent gaps) exits `2`. Passing `--min-score <0..100>` (or `min_score` in config) computes `killed / (killed + unsuppressed gaps) * 100` (excluding `non-viable`, `suppressed`, and `incomplete`) and exits `0` when the score meets the threshold (`incomplete` still exits `3`). Passing `--ignore-likely-equivalent` (or `ignore_likely_equivalent = true` in config) excludes likely-equivalent gaps from exit-code gating only while keeping the reported mutation score and distinct `(N likely-equivalent)` tally intact (never excludes `incomplete` verdicts).
 
@@ -396,8 +414,8 @@ Usage: `targeted-mutation-swift [analyze|list] [PROJECT] [OPTIONS]`
 
 | Option | Description |
 | --- | --- |
-| `--baseline <PATH>` | Suppress gap findings whose candidate IDs appear in `<PATH>` (structured schema 1 baseline with optional `reason`, legacy JSON ID array, or prior JSON report) |
-| `--write-baseline <PATH>` | Atomically write current gap and baseline-suppressed candidates as a structured schema 1 baseline (`id`, `file`, `line`, `rule`, `before`, `after`, `reason` — includes source snippets `before`/`after`), preserving existing non-empty `reason` entries. When scoped (`--lines`, `--rule`, `--include`, `--since`, etc.), out-of-scope entries in an existing file are preserved by default; unscoped 0-candidate runs refuse to clear a non-empty baseline unless `--replace-baseline` is passed |
+| `--baseline <PATH>` | Suppress gap findings matching `<PATH>` (structured schema 1 baseline with optional `reason`, metadata-bearing entry array, legacy JSON ID array, or prior JSON report). When an entry carries structured metadata (`file`, `rule`, `before`, `after`, normalized `comparison`), all present fields are verified against the finding; mismatches are not suppressed and emit a warning in `stats.warnings` and SARIF `toolExecutionNotifications` |
+| `--write-baseline <PATH>` | Atomically write current gap and baseline-suppressed candidates as a structured schema 1 baseline (`id`, `file`, `line`, `rule`, `before`, `after`, `reason`, optional normalized `comparison`), preserving existing non-empty `reason` entries for matching metadata. When scoped (`--lines`, `--rule`, `--include`, `--since`, etc.), out-of-scope entries in an existing file are preserved by default; unscoped 0-candidate runs refuse to clear a non-empty baseline unless `--replace-baseline` is passed |
 | `--replace-baseline` | With `--write-baseline`, replace an existing baseline file entirely instead of merging out-of-scope entries |
 | `--checkpoint <PATH>` | Persist completed non-incomplete verdicts to a locked journal file (use one file per shard); interrupted runs still emit partial reports with `stats.interrupted` and `stats.unevaluated` |
 | `--resume` | Reuse completed verdicts from `--checkpoint <PATH>` when snapshot, candidates, options, env, and toolchain match, re-evaluating only unevaluated or previously incomplete candidates |

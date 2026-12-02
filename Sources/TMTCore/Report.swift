@@ -1,4 +1,6 @@
 import Foundation
+internal import SwiftParser
+internal import SwiftSyntax
 #if canImport(Darwin)
 import Darwin
 #else
@@ -15,6 +17,7 @@ public enum Reporting {
         case .json: return try json(report, pretty: true)
         case .jsonl:
             var output = try json(JSONLHeader(schema: report.schema, evaluation: report.evaluation,
+                                             capabilities: report.capabilities,
                                              candidates: report.candidates, exitCode: report.exitCode,
                                              mutationScore: report.mutationScore, minScore: report.minScore,
                                              ignoreLikelyEquivalent: report.ignoreLikelyEquivalent,
@@ -54,6 +57,11 @@ public enum Reporting {
                 }
                 if let route = finding.routeReason { lines.append("  Source route  \(safe(route))") }
                 if let detail = finding.detail, !detail.isEmpty { lines.append("  \(safe(String(detail.prefix(500))))") }
+                if let reached = finding.reachedTests, !reached.isEmpty {
+                    let sample = reached.prefix(10).map(safe).joined(separator: ", ")
+                    let more = reached.count > 10 ? " (+\(reached.count - 10) more)" : ""
+                    lines.append("  Reached by  \(sample)\(more)")
+                }
                 if finding.status.gap, let equiv = item.likelyEquivalent, !equiv.isEmpty {
                     lines.append("  Likely equivalent  \(safe(equiv))")
                     if let hint = item.ignoreComment() {
@@ -240,6 +248,7 @@ public enum Reporting {
     private struct JSONLHeader: Encodable {
         let schema: Int
         let evaluation: String
+        let capabilities: ReportCapabilities?
         let candidates: Int
         let exitCode: Int32
         let mutationScore: Double?
@@ -349,7 +358,13 @@ public enum Reporting {
 
     private struct BaselineEntryInput: Decodable {
         let id: String
+        let file: String?
+        let line: Int?
+        let rule: String?
+        let before: String?
+        let after: String?
         let reason: String?
+        let comparison: String?
     }
 
     public struct BaselineWriteResult: Sendable {
@@ -369,7 +384,8 @@ public enum Reporting {
             for id in list {
                 guard !id.isEmpty else { throw TMTError("Baseline contains an empty candidate ID") }
                 if seen.insert(id).inserted {
-                    entries.append(BaselineEntry(id: id, file: "", line: 0, rule: "", before: "", after: "", reason: ""))
+                    entries.append(BaselineEntry(id: id, file: "", line: 0, rule: "", before: "", after: "",
+                                                 reason: "", comparison: nil, metadataFields: nil))
                 }
             }
             return entries
@@ -381,9 +397,13 @@ public enum Reporting {
                 guard !entry.id.isEmpty else { throw TMTError("Baseline contains an empty candidate ID") }
                 let reason = (entry.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if byID[entry.id] == nil || (byID[entry.id]?.reason.isEmpty == true && !reason.isEmpty) {
+                    let fields = BaselineEntry.inferredMetadataFields(
+                        file: entry.file, rule: entry.rule, before: entry.before,
+                        after: entry.after, comparison: entry.comparison
+                    )
                     byID[entry.id] = BaselineEntry(id: entry.id, file: entry.file, line: entry.line,
                                                    rule: entry.rule, before: entry.before, after: entry.after,
-                                                   reason: reason, comparison: entry.comparison)
+                                                   reason: reason, comparison: entry.comparison, metadataFields: fields)
                 }
             }
             return byID.values.sorted { ($0.file, $0.line, $0.rule, $0.id) < ($1.file, $1.line, $1.rule, $1.id) }
@@ -394,17 +414,35 @@ public enum Reporting {
                 guard !entry.id.isEmpty else { throw TMTError("Baseline contains an empty candidate ID") }
                 let reason = (entry.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if byID[entry.id] == nil || (byID[entry.id]?.reason.isEmpty == true && !reason.isEmpty) {
-                    byID[entry.id] = BaselineEntry(id: entry.id, file: "", line: 0, rule: "", before: "", after: "", reason: reason)
+                    var fields: Set<String> = []
+                    if entry.file != nil { fields.insert("file") }
+                    if entry.rule != nil { fields.insert("rule") }
+                    if entry.before != nil { fields.insert("before") }
+                    if entry.after != nil { fields.insert("after") }
+                    if entry.comparison != nil { fields.insert("comparison") }
+                    byID[entry.id] = BaselineEntry(id: entry.id,
+                                                   file: entry.file ?? "",
+                                                   line: entry.line ?? 0,
+                                                   rule: entry.rule ?? "",
+                                                   before: entry.before ?? "",
+                                                   after: entry.after ?? "",
+                                                   reason: reason,
+                                                   comparison: entry.comparison,
+                                                   metadataFields: fields.isEmpty ? nil : fields)
                 }
             }
-            return byID.values.sorted { $0.id < $1.id }
+            return byID.values.sorted { ($0.file, $0.line, $0.rule, $0.id) < ($1.file, $1.line, $1.rule, $1.id) }
         }
         let decoded = try decoder.decode(Report.self, from: content)
         var byID: [String: BaselineEntry] = [:]
         for finding in decoded.findings where finding.status.gap || finding.evidence == "baseline" {
             let c = finding.candidate
+            var fields: Set<String> = ["file", "rule", "before", "after"]
+            if c.expression != nil { fields.insert("comparison") }
             byID[c.id] = BaselineEntry(id: c.id, file: c.file, line: c.line, rule: c.rule,
-                                       before: c.before, after: c.after, reason: "", comparison: c.expression)
+                                       before: c.before, after: c.after, reason: "",
+                                       comparison: c.expression.map(normalizeComparisonExpression),
+                                       metadataFields: fields)
         }
         return byID.values.sorted { ($0.file, $0.line, $0.rule, $0.id) < ($1.file, $1.line, $1.rule, $1.id) }
     }
@@ -412,6 +450,7 @@ public enum Reporting {
     public static func mergedBaseline(_ report: Report,
                                       existingEntries: [BaselineEntry],
                                       preservingReasons existingReasons: [String: String] = [:],
+                                      preservingEntries: [String: BaselineEntry] = [:],
                                       isScoped: Bool,
                                       defaultProfileOnly: Bool = false,
                                       replace: Bool = false) throws -> BaselineWriteResult {
@@ -422,13 +461,25 @@ public enum Reporting {
         for entry in existingEntries where !entry.reason.isEmpty {
             reasons[entry.id] = entry.reason
         }
+        let existingByID = Dictionary(existingEntries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let referenceEntries = preservingEntries.merging(existingByID) { _, latest in latest }
         let completedIDs = Set(report.findings.filter { !$0.status.incomplete }.map(\.candidate.id))
         let incompleteIDs = Set(report.findings.filter { $0.status.incomplete }.map(\.candidate.id))
+        var migratedLegacyIDs: Set<String> = []
+        for finding in report.findings where !finding.status.incomplete {
+            let c = finding.candidate
+            if let legacyID = c.legacyID,
+               let legacyEntry = referenceEntries[legacyID],
+               Campaign.legacyBaselineMigrationError(candidate: c, entry: legacyEntry) == nil {
+                migratedLegacyIDs.insert(legacyID)
+            }
+        }
         let existingIDs = Set(existingEntries.map(\.id))
         var byID: [String: BaselineEntry] = [:]
         var preservedOutOfScope = 0
         if !replace {
             for entry in existingEntries {
+                if migratedLegacyIDs.contains(entry.id) { continue }
                 let keepIncomplete = incompleteIDs.contains(entry.id)
                 let keepScoped = isScoped && !completedIDs.contains(entry.id)
                 let keepOtherProfile = defaultProfileOnly && (entry.rule.isEmpty || !Scanner.defaultRules.contains(entry.rule)) && !completedIDs.contains(entry.id)
@@ -436,16 +487,30 @@ public enum Reporting {
                     let reason = reasons[entry.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? entry.reason
                     byID[entry.id] = BaselineEntry(id: entry.id, file: entry.file, line: entry.line,
                                                    rule: entry.rule, before: entry.before, after: entry.after,
-                                                   reason: reason, comparison: entry.comparison)
+                                                   reason: reason, comparison: entry.comparison,
+                                                   metadataFields: entry.metadataFields)
                     preservedOutOfScope += 1
                 }
             }
         }
         for finding in report.findings where finding.status.gap || finding.evidence == "baseline" {
             let c = finding.candidate
-            let reason = reasons[c.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let reason: String
+            if let referenceEntry = referenceEntries[c.id],
+               Campaign.baselineMetadataMismatch(candidate: c, entry: referenceEntry) != nil {
+                reason = ""
+            } else if let direct = reasons[c.id]?.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
+                reason = direct
+            } else if let legacyID = c.legacyID,
+                      let legacyEntry = referenceEntries[legacyID],
+                      Campaign.legacyBaselineMigrationError(candidate: c, entry: legacyEntry) == nil {
+                reason = (reasons[legacyID] ?? legacyEntry.reason).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                reason = ""
+            }
             byID[c.id] = BaselineEntry(id: c.id, file: c.file, line: c.line, rule: c.rule,
-                                       before: c.before, after: c.after, reason: reason, comparison: c.expression)
+                                       before: c.before, after: c.after, reason: reason,
+                                       comparison: c.expression.map(normalizeComparisonExpression))
         }
         let sorted = byID.values.sorted { ($0.file, $0.line, $0.rule, $0.id) < ($1.file, $1.line, $1.rule, $1.id) }
         let finalIDs = Set(sorted.map(\.id))
@@ -467,9 +532,84 @@ public enum Reporting {
                 let c = finding.candidate
                 let reason = existing[c.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 return BaselineEntry(id: c.id, file: c.file, line: c.line, rule: c.rule,
-                                     before: c.before, after: c.after, reason: reason, comparison: c.expression)
+                                     before: c.before, after: c.after, reason: reason,
+                                     comparison: c.expression.map(normalizeComparisonExpression))
             }
         return try json(BaselineDocument(schema: 1, entries: entries), pretty: true)
+    }
+
+    /// Normalizes whitespace outside Swift string and regex literals using SwiftParser
+    /// while preserving literal contents (including raw/multiline strings, interpolations, and regexes) verbatim.
+    public static func normalizeComparisonExpression(_ input: String) -> String {
+        let tree = Parser.parse(source: input)
+        var out = ""
+        out.reserveCapacity(input.count)
+        var pendingSpace = false
+        var pendingNewline = false
+
+        func flushSeparator() {
+            if pendingNewline && !out.isEmpty {
+                out.append("\n")
+            } else if pendingSpace && !out.isEmpty {
+                out.append(" ")
+            }
+            pendingSpace = false
+            pendingNewline = false
+        }
+
+        func processTrivia(_ trivia: Trivia, preserveRaw: Bool = false) {
+            if preserveRaw {
+                out.append(trivia.description)
+                return
+            }
+            for piece in trivia {
+                switch piece {
+                case .spaces, .tabs, .verticalTabs, .formfeeds:
+                    pendingSpace = true
+                case .newlines, .carriageReturns, .carriageReturnLineFeeds:
+                    pendingSpace = true
+                case .lineComment(let text), .docLineComment(let text):
+                    flushSeparator()
+                    out.append(text)
+                    pendingNewline = true
+                case .blockComment(let text), .docBlockComment(let text):
+                    flushSeparator()
+                    out.append(text)
+                case .unexpectedText(let text):
+                    flushSeparator()
+                    out.append(text)
+                default:
+                    break
+                }
+            }
+        }
+
+        for token in tree.tokens(viewMode: .sourceAccurate) {
+            var preserveLeading = false
+            var preserveTrailing = false
+            switch token.tokenKind {
+            case .stringSegment:
+                preserveLeading = true
+                preserveTrailing = true
+            case .multilineStringQuote:
+                if let literal = token.parent?.as(StringLiteralExprSyntax.self) {
+                    if token == literal.openingQuote {
+                        preserveTrailing = true
+                    } else if token == literal.closingQuote {
+                        preserveLeading = true
+                    }
+                }
+            default:
+                break
+            }
+            processTrivia(token.leadingTrivia, preserveRaw: preserveLeading)
+            if !token.text.isEmpty {
+                flushSeparator()
+                out.append(token.text)
+            }
+            processTrivia(token.trailingTrivia, preserveRaw: preserveTrailing)
+        }
+        return out
     }
 
     public static func safe(_ input: String) -> String {
@@ -537,33 +677,105 @@ public enum Reporting {
         let rules = Set(items.map(\.candidate.rule)).sorted().map { ["id": $0, "shortDescription": ["text": $0]] as [String: Any] }
         let results: [[String: Any]] = items.map { result in
             let item = result.candidate
-            let message = [result.status.rawValue + "  " + item.before + " → " + item.after,
-                           result.detail, item.suggestion].compactMap { $0 }.joined(separator: "\n")
+            var messageLines: [String] = [result.status.rawValue + "  " + item.before + " → " + item.after]
+            if let expr = item.expression, !expr.isEmpty {
+                messageLines.append("Expression: \(expr)")
+            }
+            if let detail = result.detail, !detail.isEmpty {
+                messageLines.append(detail)
+            }
+            if let reached = result.reachedTests, !reached.isEmpty {
+                let sample = reached.prefix(10).joined(separator: ", ")
+                let more = reached.count > 10 ? " (+\(reached.count - 10) more)" : ""
+                messageLines.append("Reached by: \(sample)\(more)")
+            }
+            if result.status.gap, let equiv = item.likelyEquivalent, !equiv.isEmpty {
+                messageLines.append("Likely equivalent: \(equiv)")
+                if let hint = item.ignoreComment() {
+                    messageLines.append("Ignore hint: \(hint)")
+                }
+            } else if let suggestion = item.suggestion, !suggestion.isEmpty {
+                messageLines.append(suggestion)
+            }
+            var properties: [String: Any] = [
+                "findingId": item.id,
+                "status": result.status.rawValue,
+                "evidence": result.evidence,
+                "rule": item.rule,
+                "before": item.before,
+                "after": item.after
+            ]
+            if let expr = item.expression, !expr.isEmpty { properties["expression"] = expr }
+            if let suggestion = item.suggestion, !suggestion.isEmpty { properties["suggestion"] = suggestion }
+            if let equiv = item.likelyEquivalent, !equiv.isEmpty {
+                properties["likelyEquivalent"] = equiv
+                if result.status.gap, let hint = item.ignoreComment() {
+                    properties["ignoreHint"] = hint
+                }
+            }
+            if let reached = result.reachedTests { properties["reachedTests"] = reached }
+            if !result.failedTests.isEmpty { properties["failedTests"] = result.failedTests }
+            if let route = result.routeReason, !route.isEmpty { properties["routeReason"] = route }
+            if let owner = result.reusedFrom, !owner.isEmpty { properties["reusedFrom"] = owner }
+
             var entry: [String: Any] = [
                 "ruleId": item.rule,
                 "level": result.status.incomplete ? "error" : "warning",
-                "message": ["text": message],
-                "partialFingerprints": ["targetedMutationId/v1": item.id]
+                "message": ["text": messageLines.joined(separator: "\n")],
+                "partialFingerprints": ["targetedMutationId/v1": item.id],
+                "properties": properties
             ]
             if let uri = sarifRelativeURI(item.file) {
-                let location: [String: Any] = [
-                    "artifactLocation": ["uri": uri, "uriBaseId": "%SRCROOT%"],
-                    "region": ["startLine": item.line, "startColumn": item.utf16Column,
-                               "endLine": item.endLine, "endColumn": item.endUTF16Column]
+                var location: [String: Any] = [
+                    "artifactLocation": ["uri": uri, "uriBaseId": "%SRCROOT%"]
                 ]
+                if item.line >= 1 {
+                    var region: [String: Any] = ["startLine": item.line]
+                    if item.utf16Column >= 1 { region["startColumn"] = item.utf16Column }
+                    let hasValidEndLine = item.endLine >= item.line
+                    if hasValidEndLine {
+                        let validRange: Bool
+                        if item.endLine > item.line {
+                            validRange = true
+                        } else if item.utf16Column >= 1 && item.endUTF16Column >= 1 {
+                            validRange = item.endUTF16Column >= item.utf16Column
+                        } else {
+                            validRange = true
+                        }
+                        if validRange {
+                            region["endLine"] = item.endLine
+                            if item.endUTF16Column >= 1 && (item.endLine > item.line || item.utf16Column < 1 || item.endUTF16Column >= item.utf16Column) {
+                                region["endColumn"] = item.endUTF16Column
+                            }
+                        }
+                    }
+                    location["region"] = region
+                }
                 entry["locations"] = [["physicalLocation": location]]
             }
             return entry
         }
         var invocation: [String: Any] = ["executionSuccessful": report.exitCode != 3 && report.stats.baselineFailure == nil]
+        var notifications: [[String: Any]] = []
         if let failure = report.stats.baselineFailure {
-            invocation["toolExecutionNotifications"] = [[
+            notifications.append([
                 "level": "error",
                 "message": ["text": "Baseline failed: \(failure)"]
-            ]]
+            ])
+        }
+        if let warnings = report.stats.warnings {
+            for warning in warnings {
+                notifications.append([
+                    "level": "warning",
+                    "message": ["text": safe(warning)]
+                ])
+            }
+        }
+        if !notifications.isEmpty {
+            invocation["toolExecutionNotifications"] = notifications
         }
         let run: [String: Any] = [
-            "tool": ["driver": ["name": "targeted-mutation-swift", "rules": rules]],
+            "tool": ["driver": ["name": "targeted-mutation-swift", "version": TMTVersion.current, "rules": rules]],
             "originalUriBaseIds": ["%SRCROOT%": ["description": ["text": "Project root"]]],
             "columnKind": "utf16CodeUnits", "results": results,
             "invocations": [invocation]
@@ -707,6 +919,11 @@ public enum Reporting {
                 var notes: [String] = []
                 if let expr = c.expression, !expr.isEmpty { notes.append("Expr: \(mdCode(expr))") }
                 if let detail = f.detail, !detail.isEmpty { notes.append(mdCell(String(detail.prefix(200)))) }
+                if let reached = f.reachedTests, !reached.isEmpty {
+                    let sample = reached.prefix(3).map(mdCode).joined(separator: ", ")
+                    let more = reached.count > 3 ? " (+\(reached.count - 3) more)" : ""
+                    notes.append("Reached by: \(sample)\(more)")
+                }
                 if f.status.gap, let equiv = c.likelyEquivalent, !equiv.isEmpty {
                     if let hint = c.ignoreComment() {
                         notes.append("Likely equivalent: \(mdCell(equiv)) (\(mdCode(hint)))")
@@ -758,7 +975,8 @@ public enum Reporting {
             let findings = try lines.dropFirst().map { try decoder.decode(Finding.self, from: Data($0)) }
             report = Report(findings: findings, stats: header.stats, elapsedSeconds: header.elapsedSeconds,
                             minScore: header.minScore, evaluation: header.evaluation,
-                            ignoreLikelyEquivalent: header.ignoreLikelyEquivalent == true)
+                            ignoreLikelyEquivalent: header.ignoreLikelyEquivalent == true,
+                            capabilities: header.capabilities)
         }
         var seenIDs: Set<String> = []
         for finding in report.findings {
@@ -772,6 +990,7 @@ public enum Reporting {
     private struct JSONLHeaderInput: Decodable {
         let schema: Int
         let evaluation: String?
+        let capabilities: ReportCapabilities?
         let candidates: Int
         let minScore: Double?
         let ignoreLikelyEquivalent: Bool?
@@ -779,7 +998,7 @@ public enum Reporting {
         let elapsedSeconds: Double
 
         private enum CodingKeys: String, CodingKey {
-            case schema, evaluation, candidates, minScore, ignoreLikelyEquivalent, stats, elapsedSeconds, findings
+            case schema, evaluation, capabilities, candidates, minScore, ignoreLikelyEquivalent, stats, elapsedSeconds, findings
         }
 
         init(from decoder: any Decoder) throws {
@@ -789,6 +1008,7 @@ public enum Reporting {
             }
             schema = try keys.decode(Int.self, forKey: .schema)
             evaluation = try keys.decodeIfPresent(String.self, forKey: .evaluation)
+            capabilities = try keys.decodeIfPresent(ReportCapabilities.self, forKey: .capabilities)
             candidates = try keys.decode(Int.self, forKey: .candidates)
             minScore = try keys.decodeIfPresent(Double.self, forKey: .minScore)
             ignoreLikelyEquivalent = try keys.decodeIfPresent(Bool.self, forKey: .ignoreLikelyEquivalent)
@@ -902,6 +1122,11 @@ public enum Reporting {
             lines.append("        // \(safe(c.file)):\(c.line):\(c.column) \(finding.status.rawValue) \(safe(c.rule)) \(snippet(c.before)) -> \(snippet(c.after)) [\(safe(c.id))]")
             if let expr = c.expression, !expr.isEmpty {
                 lines.append("        // Expression: \(safe(expr))")
+            }
+            if let reached = finding.reachedTests, !reached.isEmpty {
+                let sample = reached.prefix(10).map(safe).joined(separator: ", ")
+                let more = reached.count > 10 ? " (+\(reached.count - 10) more)" : ""
+                lines.append("        // Reached tests: \(sample)\(more)")
             }
             if let equiv = c.likelyEquivalent, !equiv.isEmpty {
                 lines.append("        // Likely equivalent: \(safe(equiv))")

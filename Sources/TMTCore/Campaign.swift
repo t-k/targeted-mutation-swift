@@ -45,6 +45,7 @@ public struct Configuration: Sendable {
     public var buildLog: URL? = nil
     public var baselineIDs: Set<String> = []
     public var baselineReasons: [String: String] = [:]
+    public var baselineEntries: [String: BaselineEntry] = [:]
     public var checkpoint: URL?
     public var resume = false
     public var checkpointResetOnMismatch = false
@@ -397,7 +398,8 @@ public enum Campaign {
             let elapsed = started.duration(to: .now).components
             return Report(findings: finalized.findings, stats: stats,
                           elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
-                          minScore: config.minScore, ignoreLikelyEquivalent: config.ignoreLikelyEquivalent)
+                          minScore: config.minScore, ignoreLikelyEquivalent: config.ignoreLikelyEquivalent,
+                          capabilities: Self.capabilities(for: config))
         }
         let journal: Journal?
         if let path = config.checkpoint {
@@ -489,7 +491,8 @@ public enum Campaign {
             let report = Report(findings: [], stats: stats,
                                 elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
                                 minScore: config.minScore, evaluation: "baseline-failed",
-                                ignoreLikelyEquivalent: config.ignoreLikelyEquivalent)
+                                ignoreLikelyEquivalent: config.ignoreLikelyEquivalent,
+                                capabilities: Self.capabilities(for: config))
             return TMTError(message, report: report)
         }
         var backend = Backend(swift: config.swift, xcode: config.xcode, filter: config.filter, buildTimeout: config.buildTimeout,
@@ -1175,7 +1178,31 @@ public enum Campaign {
         let elapsed = started.duration(to: .now).components
         return Report(findings: finalized.findings, stats: stats,
                       elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
-                      minScore: config.minScore, ignoreLikelyEquivalent: config.ignoreLikelyEquivalent)
+                      minScore: config.minScore, ignoreLikelyEquivalent: config.ignoreLikelyEquivalent,
+                      capabilities: Self.capabilities(for: config))
+    }
+
+    static func capabilities(for config: Configuration) -> ReportCapabilities {
+        let reachability: String
+        if config.sourceOnly {
+            reachability = "none"
+        } else if config.perTestReachability {
+            reachability = "per-test"
+        } else if config.deterministic {
+            reachability = "site"
+        } else {
+            reachability = "none"
+        }
+        return ReportCapabilities(
+            toolVersion: TMTVersion.current,
+            runner: config.xcode != nil ? "xcode" : "swiftpm",
+            sharedSchema: !config.sourceOnly,
+            operandRecording: !config.sourceOnly,
+            thresholdSynthesis: !config.sourceOnly && config.assumeStandardIntegerOperators,
+            reachability: reachability,
+            audit: config.audit,
+            auditIgnores: config.auditIgnores
+        )
     }
 
     private struct FinalizedFindings {
@@ -1195,6 +1222,8 @@ public enum Campaign {
             let line: Int
         }
         var auditedKillableByDirective: [DirectiveSite: [(candidate: Candidate, status: Verdict)]] = [:]
+        var baselineWarnings: [String] = []
+        var seenBaselineWarnings: Set<String> = []
         let findings = candidates.map { item in
             let raw: Finding
             if let existing = byID[item.id] {
@@ -1209,7 +1238,10 @@ public enum Campaign {
             }
             if config.auditIgnores, let reason = item.suppression {
                 if raw.status.incomplete {
-                    let finding = applyBaseline(raw, config: config)
+                    let (finding, warning) = applyBaselineWithWarning(raw, config: config)
+                    if let warning, seenBaselineWarnings.insert(warning).inserted {
+                        baselineWarnings.append(warning)
+                    }
                     telemetry.complete(finding, countedForETA: false)
                     return finding
                 }
@@ -1223,11 +1255,14 @@ public enum Campaign {
                 telemetry.complete(suppressed, countedForETA: false)
                 return suppressed
             }
-            let finding = applyBaseline(raw, config: config)
+            let (finding, warning) = applyBaselineWithWarning(raw, config: config)
+            if let warning, seenBaselineWarnings.insert(warning).inserted {
+                baselineWarnings.append(warning)
+            }
             telemetry.complete(finding, countedForETA: false)
             return finding
         }
-        var auditWarnings: [String] = []
+        var auditWarnings: [String] = baselineWarnings
         if config.auditIgnores, !auditedKillableByDirective.isEmpty {
             let sortedSites = auditedKillableByDirective.keys.sorted { ($0.file, $0.line) < ($1.file, $1.line) }
             for site in sortedSites {
@@ -1447,13 +1482,87 @@ public enum Campaign {
     }
 
     private static func applyBaseline(_ finding: Finding, config: Configuration) -> Finding {
+        applyBaselineWithWarning(finding, config: config).finding
+    }
+
+    static func baselineMetadataMismatch(candidate: Candidate, entry: BaselineEntry) -> String? {
+        guard let fields = entry.metadataFields, !fields.isEmpty else { return nil }
+        if fields.contains("file"), entry.file != candidate.file {
+            return "file mismatch (baseline: \(entry.file), finding: \(candidate.file))"
+        }
+        if fields.contains("rule"), entry.rule != candidate.rule {
+            return "rule mismatch (baseline: \(entry.rule), finding: \(candidate.rule))"
+        }
+        if fields.contains("before"), entry.before != candidate.before {
+            return "before mismatch (baseline: \(entry.before), finding: \(candidate.before))"
+        }
+        if fields.contains("after"), entry.after != candidate.after {
+            return "after mismatch (baseline: \(entry.after), finding: \(candidate.after))"
+        }
+        if fields.contains("comparison"), let rawEntryComparison = entry.comparison {
+            let expectedComparison = Reporting.normalizeComparisonExpression(rawEntryComparison)
+            if !expectedComparison.isEmpty {
+                let actualComparison = candidate.expression.map(Reporting.normalizeComparisonExpression) ?? ""
+                if actualComparison != expectedComparison {
+                    let shownActual = actualComparison.isEmpty ? "<none>" : actualComparison
+                    return "comparison mismatch (baseline: \(expectedComparison), finding: \(shownActual))"
+                }
+            }
+        }
+        return nil
+    }
+
+    static func legacyBaselineMigrationError(candidate: Candidate, entry: BaselineEntry) -> String? {
+        guard let fields = entry.metadataFields, fields.contains("comparison"),
+              let rawComparison = entry.comparison,
+              !Reporting.normalizeComparisonExpression(rawComparison).isEmpty else {
+            return "missing non-empty comparison metadata required for legacy multiline migration"
+        }
+        return baselineMetadataMismatch(candidate: candidate, entry: entry)
+    }
+
+    static func applyBaselineWithWarning(_ finding: Finding, config: Configuration) -> (finding: Finding, warning: String?) {
+        guard finding.status.gap else { return (finding, nil) }
         let id = finding.candidate.id
-        let listed = config.baselineIDs.contains(id) || config.baselineReasons[id] != nil
-        guard listed, finding.status.gap else { return finding }
-        let reason = config.baselineReasons[id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let detail = reason.isEmpty ? finding.status.rawValue : "\(finding.status.rawValue): \(reason)"
-        return Finding(finding.candidate, .suppressed, "baseline", detail,
-                       reachedTests: finding.reachedTests, routeReason: finding.routeReason, reusedFrom: finding.reusedFrom)
+        if let entry = config.baselineEntries[id] {
+            if let mismatch = baselineMetadataMismatch(candidate: finding.candidate, entry: entry) {
+                let warning = "Baseline entry \(id) at \(finding.candidate.file):\(finding.candidate.line) did not match finding metadata (\(mismatch)); finding was not suppressed."
+                return (finding, warning)
+            }
+            let rawReason = config.baselineReasons[id] ?? entry.reason
+            let reason = rawReason.trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = reason.isEmpty ? finding.status.rawValue : "\(finding.status.rawValue): \(reason)"
+            let suppressed = Finding(finding.candidate, .suppressed, "baseline", detail,
+                                     reachedTests: finding.reachedTests, routeReason: finding.routeReason, reusedFrom: finding.reusedFrom)
+            return (suppressed, nil)
+        }
+        if config.baselineIDs.contains(id) || config.baselineReasons[id] != nil {
+            let rawReason = config.baselineReasons[id] ?? ""
+            let reason = rawReason.trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = reason.isEmpty ? finding.status.rawValue : "\(finding.status.rawValue): \(reason)"
+            let suppressed = Finding(finding.candidate, .suppressed, "baseline", detail,
+                                     reachedTests: finding.reachedTests, routeReason: finding.routeReason, reusedFrom: finding.reusedFrom)
+            return (suppressed, nil)
+        }
+        // Safe legacy migration for multiline comparisons: require non-empty `comparison`
+        // metadata and full metadata agreement before migrating a pre-v0.9.3 ID.
+        if let legacyID = finding.candidate.legacyID,
+           let legacyEntry = config.baselineEntries[legacyID] {
+            if let error = legacyBaselineMigrationError(candidate: finding.candidate, entry: legacyEntry) {
+                if legacyEntry.metadataFields != nil {
+                    let warning = "Legacy baseline entry \(legacyID) at \(finding.candidate.file):\(finding.candidate.line) could not be migrated (\(error)); finding was not suppressed."
+                    return (finding, warning)
+                }
+                return (finding, nil)
+            }
+            let rawReason = config.baselineReasons[legacyID] ?? legacyEntry.reason
+            let reason = rawReason.trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = reason.isEmpty ? finding.status.rawValue : "\(finding.status.rawValue): \(reason)"
+            let suppressed = Finding(finding.candidate, .suppressed, "baseline", detail,
+                                     reachedTests: finding.reachedTests, routeReason: finding.routeReason, reusedFrom: finding.reusedFrom)
+            return (suppressed, nil)
+        }
+        return (finding, nil)
     }
 
     private static func reconcile(_ source: Finding, shared: Finding?) -> Finding {

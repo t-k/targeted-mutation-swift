@@ -367,6 +367,7 @@ private final class Catalogue: SyntaxVisitor {
     private let shadowsStandardIntegerType: Bool
     private var matchedDirectiveIDs: Set<Int> = []
     private var occurrences: [String: Int] = [:]
+    private var legacyOccurrences: [String: Int] = [:]
     private var supplemental: [(ParityEdit, Syntax, SchemaSite?)] = []
     private var continuationSites: [SyntaxIdentifier: Set<SyntaxIdentifier>] = [:]
     private(set) var candidates: [Candidate] = []
@@ -426,7 +427,8 @@ private final class Catalogue: SyntaxVisitor {
 
     private func add(_ edit: Range<Int>, rule: String, after: String,
                      schema: SchemaSite? = nil, suggestion: String? = nil,
-                     expression: String? = nil, likelyEquivalent: String? = nil,
+                     expression: String? = nil, expressionMultiline: Bool = false,
+                     likelyEquivalent: String? = nil,
                      isMessageString: Bool = false, context: Syntax) {
         guard !edit.isEmpty else { return }
         let before = map.text(edit)
@@ -434,7 +436,24 @@ private final class Catalogue: SyntaxVisitor {
         let start = map.location(edit.lowerBound)
         let end = map.location(edit.upperBound)
         let anchor = map.line(start.line).trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = fingerprint([file, lexicalScope(context), rule, before, after, anchor])
+        let legacyKey = fingerprint([file, lexicalScope(context), rule, before, after, anchor])
+        let legacyN = legacyOccurrences[legacyKey, default: 0]
+        legacyOccurrences[legacyKey] = legacyN + 1
+        let key: String
+        let legacyID: String?
+        if expressionMultiline, let expression {
+            let normalizedExpression = Reporting.normalizeComparisonExpression(expression)
+            if !normalizedExpression.isEmpty {
+                key = fingerprint([file, lexicalScope(context), rule, before, after, anchor, normalizedExpression])
+                legacyID = fingerprint([legacyKey, String(legacyN)])
+            } else {
+                key = legacyKey
+                legacyID = nil
+            }
+        } else {
+            key = legacyKey
+            legacyID = nil
+        }
         let n = occurrences[key, default: 0]
         occurrences[key] = n + 1
         let matched = Scanner.suppressionMatch(atLine: start.line, column: start.byte,
@@ -446,7 +465,8 @@ private final class Catalogue: SyntaxVisitor {
             endLine: end.line, endUTF16Column: end.utf16, rule: rule, before: before, after: after,
             suggestion: suggestion, suppression: suppression, expression: expression,
             likelyEquivalent: likelyEquivalent, start: edit.lowerBound, end: edit.upperBound,
-            schema: schema, isMessageString: isMessageString, suppressionLine: matched?.line))
+            schema: schema, isMessageString: isMessageString, suppressionLine: matched?.line,
+            legacyID: legacyID))
     }
 
     private func queue(_ edits: [ParityEdit], in context: some SyntaxProtocol, returnSchema: SchemaSite? = nil) {
@@ -511,11 +531,21 @@ private final class Catalogue: SyntaxVisitor {
                 }
                 let boundaryValue = integer(right)
                 let comparisonExpr: String?
+                let exprRange: Range<Int>
                 if elements.count == 3 {
                     comparisonExpr = "\(left.trimmedDescription) \(symbol) \(right.trimmedDescription)"
+                    exprRange = range(left).lowerBound..<range(right).upperBound
+                } else if let folded = foldedComparisonExpression(node: node, operatorRange: originalOperator, symbol: symbol) {
+                    comparisonExpr = folded.expression
+                    exprRange = folded.range
                 } else {
-                    comparisonExpr = foldedComparisonExpression(node: node, operatorRange: originalOperator, symbol: symbol)
+                    comparisonExpr = nil
+                    exprRange = range(left).lowerBound..<range(right).upperBound
                 }
+                let leftStartLine = map.location(exprRange.lowerBound).line
+                let rightEndByte = max(exprRange.lowerBound, exprRange.upperBound - 1)
+                let rightEndLine = map.location(rightEndByte).line
+                let exprMultiline = leftStartLine != rightEndLine
                 let boundarySuggestion = elements.count == 3 ? witness(for: node, left: left, value: boundaryValue,
                                                   expected: symbol == ">=" || symbol == "<=") : nil
                 if let boundary = Self.boundaries[symbol] {
@@ -523,10 +553,11 @@ private final class Catalogue: SyntaxVisitor {
                                                                left: left, right: right, symbol: symbol)
                     add(originalOperator, rule: "comparison-boundary", after: boundary, schema: shape,
                         suggestion: equiv == nil ? boundarySuggestion : nil,
-                        expression: comparisonExpr, likelyEquivalent: equiv, context: Syntax(node))
+                        expression: comparisonExpr, expressionMultiline: exprMultiline,
+                        likelyEquivalent: equiv, context: Syntax(node))
                 }
                 add(originalOperator, rule: "comparison-negation", after: complement, schema: shape,
-                    expression: comparisonExpr, context: Syntax(node))
+                    expression: comparisonExpr, expressionMultiline: exprMultiline, context: Syntax(node))
                 if elements.count == 3, let boundaryValue, Self.boundaries[symbol] != nil {
                     for step in [-1, 1] {
                         let (shifted, overflow) = boundaryValue.addingReportingOverflow(Int64(step))
@@ -536,7 +567,7 @@ private final class Catalogue: SyntaxVisitor {
                             suggestion: witness(for: node, left: left, value: input,
                                 expected: symbol == "<" ? input < boundaryValue : symbol == ">" ? input > boundaryValue :
                                     symbol == "<=" ? input <= boundaryValue : input >= boundaryValue),
-                            expression: comparisonExpr, context: Syntax(node))
+                            expression: comparisonExpr, expressionMultiline: exprMultiline, context: Syntax(node))
                     }
                 } else if elements.count > 3, let boundaryValue, Self.boundaries[symbol] != nil,
                           foldedRightOperandMatches(node: node, operatorRange: originalOperator, rightRange: range(right)) {
@@ -548,21 +579,21 @@ private final class Catalogue: SyntaxVisitor {
                         let (shifted, overflow) = boundaryValue.addingReportingOverflow(Int64(step))
                         guard !overflow else { continue }
                         add(rightRange, rule: "integer-threshold", after: String(shifted), schema: thresholdSchema,
-                            suggestion: nil, expression: comparisonExpr, context: Syntax(node))
+                            suggestion: nil, expression: comparisonExpr, expressionMultiline: exprMultiline, context: Syntax(node))
                     }
                 } else if elements.count == 3, boundaryValue == nil, Self.boundaries[symbol] != nil,
                           shape?.rightOperand != nil {
                     let rhsText = right.trimmedDescription
                     add(range(right), rule: "comparison-margin", after: "(\(rhsText) - 1)", schema: shape,
-                        expression: comparisonExpr, context: Syntax(node))
+                        expression: comparisonExpr, expressionMultiline: exprMultiline, context: Syntax(node))
                     add(range(right), rule: "comparison-margin", after: "(\(rhsText) + 1)", schema: shape,
-                        expression: comparisonExpr, context: Syntax(node))
+                        expression: comparisonExpr, expressionMultiline: exprMultiline, context: Syntax(node))
                 }
                 if full, Self.boundaries[symbol] != nil {
                     for other in ["<", "<=", ">", ">=", "==", "!="]
                     where other != symbol && other != complement && other != Self.boundaries[symbol] {
                         add(originalOperator, rule: "comparison-operator", after: other, schema: shape,
-                            expression: comparisonExpr, context: Syntax(node))
+                            expression: comparisonExpr, expressionMultiline: exprMultiline, context: Syntax(node))
                     }
                 }
             }
@@ -654,14 +685,14 @@ private final class Catalogue: SyntaxVisitor {
         }
     }
 
-    private func foldedComparisonExpression(node: SequenceExprSyntax, operatorRange: Range<Int>, symbol: String) -> String? {
+    private func foldedComparisonExpression(node: SequenceExprSyntax, operatorRange: Range<Int>, symbol: String) -> (expression: String, range: Range<Int>)? {
         guard let folded = try? OperatorTable.standardOperators.foldSingle(node),
               folded.description == node.description else { return nil }
         let offset = node.position.utf8Offset - folded.position.utf8Offset
         let matcher = FoldedComparisonExpressionFinder(offset: offset, operatorRange: operatorRange)
         matcher.walk(folded)
-        guard let lhs = matcher.leftText, let rhs = matcher.rightText else { return nil }
-        return "\(lhs) \(symbol) \(rhs)"
+        guard let lhs = matcher.leftText, let rhs = matcher.rightText, let range = matcher.exprRange else { return nil }
+        return ("\(lhs) \(symbol) \(rhs)", range)
     }
 
     private func likelyEquivalentBoundaryReason(node: SequenceExprSyntax, elements: [ExprSyntax], slot: Int,
@@ -1571,6 +1602,7 @@ private final class FoldedComparisonExpressionFinder: SyntaxVisitor {
     let operatorRange: Range<Int>
     var leftText: String?
     var rightText: String?
+    var exprRange: Range<Int>?
 
     init(offset: Int, operatorRange: Range<Int>) {
         self.offset = offset
@@ -1586,6 +1618,9 @@ private final class FoldedComparisonExpressionFinder: SyntaxVisitor {
             if opStart..<opEnd == operatorRange {
                 leftText = node.leftOperand.trimmedDescription
                 rightText = node.rightOperand.trimmedDescription
+                let start = node.leftOperand.positionAfterSkippingLeadingTrivia.utf8Offset + offset
+                let end = node.rightOperand.endPositionBeforeTrailingTrivia.utf8Offset + offset
+                exprRange = start..<max(start, end)
                 return .skipChildren
             }
         }

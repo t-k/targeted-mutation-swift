@@ -8,7 +8,7 @@ import Glibc
 
 @main
 struct SwiftTMT {
-    static let version = "0.9.2"
+    static let version = TMTVersion.current
 
     static func main() {
         Interruptions.install()
@@ -345,9 +345,16 @@ struct SwiftTMT {
         }
         config.excludedOutputPaths = ([output, writeBaseline, config.buildLog].compactMap { $0 }) + extraOutputs.map(\.path)
         if let baseline {
-            let reasons = try Reporting.baselineReasons(from: baseline)
+            let entries = try Reporting.baselineEntries(from: baseline)
+            var reasons: [String: String] = [:]
+            var byID: [String: BaselineEntry] = [:]
+            for entry in entries {
+                reasons[entry.id] = entry.reason
+                byID[entry.id] = entry
+            }
+            config.baselineEntries = byID
             config.baselineReasons = reasons
-            config.baselineIDs = Set(reasons.keys)
+            config.baselineIDs = Set(byID.keys)
         }
         if !isList, let writeBaseline, FileManager.default.fileExists(atPath: writeBaseline.path) {
             // Validate existing destination upfront before running builds.
@@ -393,6 +400,7 @@ struct SwiftTMT {
                         to: writeBaseline,
                         report: report,
                         preservingReasons: config.baselineReasons,
+                        preservingEntries: config.baselineEntries,
                         isScoped: config.isScoped,
                         defaultProfileOnly: !config.full && !config.sourceOnly,
                         replace: replaceBaseline
@@ -522,6 +530,7 @@ struct SwiftTMT {
     private static func writeBaselineWithLock(to destination: URL,
                                               report: Report,
                                               preservingReasons: [String: String],
+                                              preservingEntries: [String: BaselineEntry],
                                               isScoped: Bool,
                                               defaultProfileOnly: Bool,
                                               replace: Bool) throws -> Reporting.BaselineWriteResult? {
@@ -545,6 +554,7 @@ struct SwiftTMT {
             report,
             existingEntries: latestExisting,
             preservingReasons: preservingReasons,
+            preservingEntries: preservingEntries,
             isScoped: isScoped,
             defaultProfileOnly: defaultProfileOnly,
             replace: replace
