@@ -1,7 +1,7 @@
 import Foundation
 
 public enum TMTVersion {
-    public static let current = "0.9.4"
+    public static let current = "0.9.5"
 }
 
 public struct TMTError: Error, CustomStringConvertible, Sendable {
@@ -349,29 +349,35 @@ public struct ReplayCandidateSummary: Equatable, Sendable {
 public struct ReportCapabilities: Codable, Equatable, Sendable {
     public let toolVersion: String
     public let runner: String
+    public let profile: String?
     public let sharedSchema: Bool
     public let operandRecording: Bool
     public let thresholdSynthesis: Bool
     public let reachability: String
     public let audit: Bool
     public let auditIgnores: Bool
+    public let timeoutAsKilled: Bool?
 
     public init(toolVersion: String = TMTVersion.current,
                 runner: String,
+                profile: String? = nil,
                 sharedSchema: Bool,
                 operandRecording: Bool,
                 thresholdSynthesis: Bool,
                 reachability: String,
                 audit: Bool,
-                auditIgnores: Bool) {
+                auditIgnores: Bool,
+                timeoutAsKilled: Bool? = nil) {
         self.toolVersion = toolVersion
         self.runner = runner
+        self.profile = profile
         self.sharedSchema = sharedSchema
         self.operandRecording = operandRecording
         self.thresholdSynthesis = thresholdSynthesis
         self.reachability = reachability
         self.audit = audit
         self.auditIgnores = auditIgnores
+        self.timeoutAsKilled = timeoutAsKilled
     }
 }
 
@@ -477,8 +483,24 @@ public struct Report: Codable, Sendable {
         return 0
     }
 
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(schema, forKey: .schema)
+        try c.encode(evaluation, forKey: .evaluation)
+        try c.encodeIfPresent(capabilities, forKey: .capabilities)
+        try c.encode(candidates, forKey: .candidates)
+        try c.encode(exitCode, forKey: .exitCode)
+        try c.encode(counts, forKey: .counts)
+        try c.encodeIfPresent(mutationScore, forKey: .mutationScore)
+        try c.encodeIfPresent(minScore, forKey: .minScore)
+        try c.encodeIfPresent(ignoreLikelyEquivalent, forKey: .ignoreLikelyEquivalent)
+        try c.encode(stats, forKey: .stats)
+        try c.encode(findings, forKey: .findings)
+        try c.encode(elapsedSeconds, forKey: .elapsedSeconds)
+    }
+
     enum CodingKeys: String, CodingKey {
-        case schema, evaluation, capabilities, candidates, counts, mutationScore, minScore, ignoreLikelyEquivalent, stats, findings, elapsedSeconds
+        case schema, evaluation, capabilities, candidates, exitCode, counts, mutationScore, minScore, ignoreLikelyEquivalent, stats, findings, elapsedSeconds
     }
 }
 

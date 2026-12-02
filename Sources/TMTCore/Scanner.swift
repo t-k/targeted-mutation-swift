@@ -878,6 +878,76 @@ private final class Catalogue: SyntaxVisitor {
             }
         }
 
+        // Pattern C: Enclosing `if lhs != rhs` (then-branch) or preceding `guard lhs != rhs else { ... }`
+        // guarantees that `lhs == rhs` is unreachable at this comparison.
+        // Restricted to simple 3-element comparisons so compound expressions like `a + b >= c` are never misclassified.
+        if elements.count == 3 {
+            func conditionExcludesEquality(_ conditions: ConditionElementListSyntax) -> Bool {
+                for element in conditions {
+                    guard case .expression(let condExpr) = element.condition else { continue }
+                    let unwrapped = unwrapParens(condExpr)
+                    if let seq = unwrapped.as(SequenceExprSyntax.self) {
+                        let parts = Array(seq.elements)
+                        if parts.count == 3,
+                           let op = parts[1].as(BinaryOperatorExprSyntax.self), op.operator.text == "!=" {
+                            let a = unwrapParens(parts[0]).trimmedDescription
+                            let b = unwrapParens(parts[2]).trimmedDescription
+                            if (a == lhsText && b == rhsText) || (a == rhsText && b == lhsText) {
+                                return true
+                            }
+                        }
+                    } else if let infix = unwrapped.as(InfixOperatorExprSyntax.self),
+                              let op = infix.operator.as(BinaryOperatorExprSyntax.self), op.operator.text == "!=" {
+                        let a = unwrapParens(infix.leftOperand).trimmedDescription
+                        let b = unwrapParens(infix.rightOperand).trimmedDescription
+                        if (a == lhsText && b == rhsText) || (a == rhsText && b == lhsText) {
+                            return true
+                        }
+                    }
+                }
+                return false
+            }
+
+            func bindingStableAcrossCondition(operand: ExprSyntax, conditionPosition: AbsolutePosition) -> Bool {
+                if integer(operand) != nil { return true }
+                guard let name = unwrapParens(operand).as(DeclReferenceExprSyntax.self)?.baseName.text,
+                      let body = function.body else { return false }
+                let collector = BindingPositionCollector(name: name)
+                collector.walk(body)
+                let isParam = function.signature.parameterClause.parameters.contains {
+                    ($0.secondName ?? $0.firstName).text == name
+                }
+                if isParam {
+                    return collector.positions.isEmpty
+                }
+                return collector.positions.count == 1 && collector.positions[0] < conditionPosition
+            }
+
+            var ancestor: Syntax? = Syntax(node)
+            while let current = ancestor, current.id != function.id {
+                if let ifExpr = current.parent?.as(IfExprSyntax.self),
+                   current.id == ifExpr.body.id,
+                   conditionExcludesEquality(ifExpr.conditions),
+                   bindingStableAcrossCondition(operand: left, conditionPosition: ifExpr.conditions.position),
+                   bindingStableAcrossCondition(operand: right, conditionPosition: ifExpr.conditions.position) {
+                    return "Unreachable boundary: enclosing condition guarantees \(lhsText) != \(rhsText)"
+                }
+                if let blockItem = current.as(CodeBlockItemSyntax.self),
+                   let blockList = blockItem.parent?.as(CodeBlockItemListSyntax.self) {
+                    for prior in blockList {
+                        if prior.id == blockItem.id { break }
+                        if let guardStmt = prior.item.as(GuardStmtSyntax.self),
+                           conditionExcludesEquality(guardStmt.conditions),
+                           bindingStableAcrossCondition(operand: left, conditionPosition: guardStmt.conditions.position),
+                           bindingStableAcrossCondition(operand: right, conditionPosition: guardStmt.conditions.position) {
+                            return "Unreachable boundary: preceding guard guarantees \(lhsText) != \(rhsText)"
+                        }
+                    }
+                }
+                ancestor = current.parent
+            }
+        }
+
         return nil
     }
 
@@ -948,7 +1018,13 @@ private final class Catalogue: SyntaxVisitor {
         let hasLiteralThreshold = integer(right) != nil
         let rightVarName = right.as(DeclReferenceExprSyntax.self)?.baseName.text
         let pureRightVar = rightVarName.map { isPureLocalOrParameter($0, before: right.position, in: function) } ?? false
-        let observeInteger = pureLeft && (hasLiteralThreshold || pureRightVar)
+        let bothSidesConstantInZeroArg: Bool = {
+            guard let function, function.signature.parameterClause.parameters.isEmpty else { return false }
+            let leftConst = isCompileTimeConstantOperand(left, before: left.position, in: function)
+            let rightConst = isCompileTimeConstantOperand(right, before: right.position, in: function)
+            return leftConst && rightConst
+        }()
+        let observeInteger = pureLeft && (hasLiteralThreshold || pureRightVar) && !bothSidesConstantInZeroArg
         let staticInt = observeInteger && hasLiteralThreshold &&
             !shadowsStandardIntegerType &&
             function?.genericParameterClause == nil &&
@@ -1139,6 +1215,51 @@ private final class Catalogue: SyntaxVisitor {
                 !$0.type.is(AttributedTypeSyntax.self) &&
                 (spelling == "Int" || spelling == "Swift.Int")
         }
+    }
+
+    private func isConstantLiteralExpr(_ expr: ExprSyntax) -> Bool {
+        var current = expr
+        while let tuple = current.as(TupleExprSyntax.self),
+              tuple.elements.count == 1,
+              let inner = tuple.elements.first, inner.label == nil {
+            current = inner.expression
+        }
+        if let prefix = current.as(PrefixOperatorExprSyntax.self) {
+            let op = prefix.operator.text
+            guard op == "-" || op == "+" else { return false }
+            var inner = prefix.expression
+            while let tuple = inner.as(TupleExprSyntax.self),
+                  tuple.elements.count == 1,
+                  let only = tuple.elements.first, only.label == nil {
+                inner = only.expression
+            }
+            return inner.is(IntegerLiteralExprSyntax.self) || inner.is(FloatLiteralExprSyntax.self)
+        }
+        return current.is(IntegerLiteralExprSyntax.self) ||
+            current.is(FloatLiteralExprSyntax.self) ||
+            current.is(BooleanLiteralExprSyntax.self) ||
+            current.is(NilLiteralExprSyntax.self) ||
+            (current.as(StringLiteralExprSyntax.self)?.segments.allSatisfy { $0.is(StringSegmentSyntax.self) } ?? false)
+    }
+
+    private func isCompileTimeConstantOperand(_ operand: ExprSyntax, before position: AbsolutePosition, in function: FunctionDeclSyntax) -> Bool {
+        if isConstantLiteralExpr(operand) { return true }
+        guard let name = operand.as(DeclReferenceExprSyntax.self)?.baseName.text,
+              let body = function.body else { return false }
+        let collector = BindingPositionCollector(name: name)
+        collector.walk(body)
+        guard collector.positions.count == 1, collector.positions[0] < position else { return false }
+        for item in body.statements where item.position < position {
+            if let decl = item.item.as(VariableDeclSyntax.self), decl.bindingSpecifier.text == "let",
+               let binding = decl.bindings.first(where: {
+                   $0.pattern.as(IdentifierPatternSyntax.self)?.identifier.text == name && $0.accessorBlock == nil
+               }),
+               let initVal = binding.initializer?.value,
+               isConstantLiteralExpr(initVal) {
+                return true
+            }
+        }
+        return false
     }
 
     private func isPureLocalOrParameter(_ name: String, before position: AbsolutePosition, in function: FunctionDeclSyntax?) -> Bool {
@@ -1694,6 +1815,26 @@ private final class NestedNameShadowChecker: SyntaxVisitor {
         if node.pattern.as(IdentifierPatternSyntax.self)?.identifier.text == name {
             shadowed = true
             return .skipChildren
+        }
+        return .visitChildren
+    }
+
+    override func visit(_ node: FunctionDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+    override func visit(_ node: ClosureExprSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+}
+
+private final class BindingPositionCollector: SyntaxVisitor {
+    let name: String
+    var positions: [AbsolutePosition] = []
+
+    init(name: String) {
+        self.name = name
+        super.init(viewMode: .sourceAccurate)
+    }
+
+    override func visit(_ node: IdentifierPatternSyntax) -> SyntaxVisitorContinueKind {
+        if node.identifier.text == name {
+            positions.append(node.position)
         }
         return .visitChildren
     }

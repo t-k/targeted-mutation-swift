@@ -8,7 +8,7 @@ import Glibc
 
 @main
 struct SwiftTMT {
-    static let version = "0.9.4"
+    static let version = "0.9.5"
 
     static func main() {
         Interruptions.install()
@@ -17,18 +17,18 @@ struct SwiftTMT {
             exit(Interruptions.requested ? Interruptions.exitCode : result)
         } catch {
             let message = "targeted-mutation-swift: \(Reporting.safe(String(describing: error)))\n"
-            FileHandle.standardError.write(Data(message.utf8))
+            try? FileHandle.standardError.write(contentsOf: Data(message.utf8))
             exit(Interruptions.requested ? Interruptions.exitCode : 1)
         }
     }
 
     static func invoke(_ input: [String]) throws -> Int32 {
         if input.contains("--help") || input.contains("-h") {
-            print(help)
+            try FileHandle.standardOutput.write(contentsOf: Data((help + "\n").utf8))
             return 0
         }
         if input == ["--version"] || input == ["version"] {
-            print("targeted-mutation-swift \(version)")
+            try FileHandle.standardOutput.write(contentsOf: Data("targeted-mutation-swift \(version)\n".utf8))
             return 0
         }
         var args = input[...]
@@ -123,7 +123,11 @@ struct SwiftTMT {
             case "--allow-stale-survivors": try flag(); config.allowStaleSurvivors = true
             case "--fail-on-empty": try flag(); config.failOnEmpty = true; cliSet.insert("fail_on_empty")
             case "--progress": try flag(); showProgress = true
-            case "--filter", "--test": config.filter = try value(); cliSet.insert("filter")
+            case "--filter", "--test":
+                guard !cliSet.contains("filter") else {
+                    throw TMTError("--filter/--test may only be specified once")
+                }
+                config.filter = try value(); cliSet.insert("filter")
             case "--swift": config.swift = try value(); cliSet.insert("swift")
             case "--swift-build-system":
                 let selected = try value()
@@ -470,7 +474,7 @@ struct SwiftTMT {
             }
             data = try FileHandle.standardInput.readToEnd() ?? Data()
         }
-        let report = try Reporting.decodeReport(data)
+        let report = try Reporting.decodeExplainReport(data)
         let explanation = try Reporting.explain(query: query, in: report)
         try FileHandle.standardOutput.write(contentsOf: explanation)
         return 0
@@ -524,7 +528,7 @@ struct SwiftTMT {
     }
 
     private static func writeProgress(_ message: String) {
-        FileHandle.standardError.write(Data(("targeted-mutation-swift: " + Reporting.safe(message) + "\n").utf8))
+        try? FileHandle.standardError.write(contentsOf: Data(("targeted-mutation-swift: " + Reporting.safe(message) + "\n").utf8))
     }
 
     private static func writeBaselineWithLock(to destination: URL,
@@ -572,6 +576,7 @@ struct SwiftTMT {
       targeted-mutation-swift explain <ID|FILE:LINE[:COL]> [--from FILE]
 
     ANALYSIS
+      --list                           Preview selected candidates without building or running tests
       --full                           Use the full syntax mutation catalogue
       --source-only                    Build each full-catalogue edit in isolation
       --rule RULE                      Keep only this rule (repeatable)
@@ -590,7 +595,7 @@ struct SwiftTMT {
                                       Enable fixed-width Int boundary suggestions from observations
       --audit                          Cross-check shared results with exact source mutants
       --audit-ignores                  Evaluate tmt:ignore-suppressed mutations and warn on killable ones
-      --filter PATTERN                 SwiftPM regex or Xcode test identifier
+      --filter PATTERN, --test PATTERN SwiftPM regex or Xcode test identifier
                                        Xcode examples: Target/Suite/testMethod() (Swift Testing),
                                        Target/Suite/testMethod(_:) (parameterized),
                                        Target/TestCase/testMethod (XCTest)
@@ -600,7 +605,7 @@ struct SwiftTMT {
       --destination DESTINATION        Xcode destination (default platform=macOS)
       --swift PATH                     SwiftPM driver (or TMT_SWIFT_DRIVER)
       --swift-build-system SYSTEM      SwiftPM build system override
-      --jobs N                         Total SwiftPM build concurrency
+      --jobs N, -j N                   Total SwiftPM build concurrency
       --timeout SECONDS                Test timeout (baseline default 120s; mutant replays default adaptive 5s + 5x baseline, capped at 120s)
       --timeout-as-killed              Count mutant test timeouts as killed instead of incomplete (build/baseline timeouts stay unaffected)
       --build-timeout SECONDS          Build timeout (default 600)

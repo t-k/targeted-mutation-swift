@@ -37,7 +37,7 @@ Tagged releases publish prebuilt binaries for macOS (`arm64`) and Linux (`x86_64
 
 ```sh
 # Download and install a prebuilt release tarball (example: macOS arm64)
-TAG="v0.9.4"
+TAG="v0.9.5"
 curl -fsSL "https://github.com/t-k/targeted-mutation-swift/releases/download/${TAG}/targeted-mutation-swift-${TAG}-macos-arm64.tar.gz" \
   | tar -xz -C ~/.local/bin targeted-mutation-swift
 targeted-mutation-swift --version
@@ -275,13 +275,20 @@ Emit a collapsible Markdown job summary and machine-readable JSON report in a si
 # 1. Seed a baseline once locally (commit mutation-baseline.json)
 targeted-mutation-swift analyze . --full --write-baseline mutation-baseline.json
 
-# 2. PR CI gate: emit Markdown summary + JSON + SARIF in one pass
+# 2. PR CI gate: append Markdown summary + write JSON + SARIF in one pass
 base="$(git merge-base HEAD origin/main)"
 targeted-mutation-swift analyze . --since "$base" --undo-changes --full \
   --baseline mutation-baseline.json --fail-on-empty \
-  --format markdown --markdown-summary --out "$GITHUB_STEP_SUMMARY" \
-  --json-out mutation-report.json --sarif-out mutation.sarif
+  --format markdown --markdown-summary \
+  --json-out mutation-report.json --sarif-out mutation.sarif \
+  >> "$GITHUB_STEP_SUMMARY"
+
+# 3. Inspect a single finding from a JSON or JSONL report, or emit XCTest stubs
+targeted-mutation-swift explain Sources/App/Pricing.swift:12:18 --from mutation-report.json
+targeted-mutation-swift analyze . --full --verbose --emit-todos Tests/MutationTodoTests.swift
 ```
+
+> **Note:** JSON and JSONL reports record `exitCode` as the evaluation outcome code (`0` complete, `1` baseline failure, `2` gaps, `3` incomplete). When interrupted by a signal, the CLI process itself exits with `128 + signal` (`130` for `SIGINT`, `143` for `SIGTERM`).
 
 #### Additional PR, baseline, and sharding workflows
 

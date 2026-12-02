@@ -64,7 +64,7 @@ public struct Configuration: Sendable {
 
     public var isScoped: Bool {
         !lines.isEmpty || !includes.isEmpty || !excludes.isEmpty || !rules.isEmpty || !excludedRules.isEmpty ||
-            since != nil || !selectedIDs.isEmpty || replayIDs != nil || shardCount > 1
+            since != nil || !selectedIDs.isEmpty || replayIDs != nil || shardCount > 1 || filter != nil
     }
 }
 
@@ -226,18 +226,55 @@ public enum Campaign {
             }
         }
         if config.replayIDs?.isEmpty == true, config.selectedIDs.isEmpty {
+            if !config.lines.isEmpty {
+                let inventory = config.xcode == nil ? try SwiftPMInventory.load(driver: config.swift, project: checkout) : nil
+                let discovered = try SourceFile.discoverWithDiagnostics(project: checkout, include: config.includes,
+                    exclude: config.excludes, swiftPM: config.xcode == nil,
+                    allowed: inventory?.paths(includeTestTargets: !config.includes.isEmpty))
+                let discoveredPaths = Set(discovered.files.map(\.path))
+                for lineSpec in config.lines {
+                    guard discoveredPaths.contains(lineSpec.file) else {
+                        throw TMTError("Source file in --lines is outside discovered mutation scope (check target, --include, or --exclude): \(lineSpec.file)")
+                    }
+                }
+            }
             let reason = "previous report contained 0 surviving gaps to replay"
             if config.failOnEmpty { throw TMTError("No mutation candidates selected (\(reason)).") }
             return Plan(sources: [:], candidates: [], staleReplayIDs: [], emptyScopeReason: reason, warnings: [])
         }
         let inventory = config.xcode == nil ? try SwiftPMInventory.load(driver: config.swift, project: checkout) : nil
-        let sources = try SourceFile.discover(project: checkout, include: config.includes,
+        let discovered = try SourceFile.discoverWithDiagnostics(project: checkout, include: config.includes,
             exclude: config.excludes, swiftPM: config.xcode == nil,
             allowed: inventory?.paths(includeTestTargets: !config.includes.isEmpty))
+        let sources = discovered.files
+        let discoveredPaths = Set(sources.map(\.path))
+        for lineSpec in config.lines {
+            guard discoveredPaths.contains(lineSpec.file) else {
+                throw TMTError("Source file in --lines is outside discovered mutation scope (check target, --include, or --exclude): \(lineSpec.file)")
+            }
+        }
         let scope = try config.since.map { try Scope.changes(since: $0, project: config.project, sources: sources, undo: config.undoChanges) }
         var candidates: [Candidate] = []
         var warnings: [String] = []
         var seenWarnings: Set<String> = []
+        func recordWarning(_ message: String) {
+            if seenWarnings.insert(message).inserted {
+                warnings.append(message)
+            }
+        }
+        if !sources.isEmpty {
+            for pattern in discovered.unmatchedIncludes {
+                recordWarning("--include pattern '\(pattern)' matched no source files.")
+            }
+        }
+        let fullActive = config.full || config.sourceOnly || config.replayIDs != nil
+        for rule in config.rules {
+            if rule == "pr-revert" && (!config.undoChanges || config.since == nil) {
+                recordWarning("Rule 'pr-revert' requires --since and --undo-changes and will not match without them.")
+            } else if rule != "pr-revert" && !Scanner.defaultRules.contains(rule) && !fullActive {
+                recordWarning("Rule '\(rule)' requires --full (or --source-only) and will not match in the default profile.")
+            }
+        }
         let requested = config.selectedIDs.union(config.replayIDs ?? [])
         var available: Set<String> = []
         var scannedTotal = 0
@@ -671,8 +708,8 @@ public enum Campaign {
                 }
                 if !variants.isEmpty {
                     telemetry.phase("Building shared test bundle")
-                    var build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Building shared test bundle", telemetry: telemetry) }
                     stats.builds += 1
+                    var build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Building shared test bundle", telemetry: telemetry) }
                     var instrumentedFiles = Set(variants.values.map { $0.candidate.file })
                     if !build.success, !build.timedOut, !Interruptions.requested, !xcuiOriginals.isEmpty {
                         let failingUI = BuildClassifier.failedFiles(in: build.output, projectRoot: shared.project, candidates: Set(xcuiOriginals.keys))
@@ -683,8 +720,8 @@ public enum Campaign {
                                 }
                             }
                             telemetry.phase("Retrying shared test bundle without XCUI bridge on \(failingUI.count) file(s)")
-                            build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Retrying shared test bundle", telemetry: telemetry) }
                             stats.builds += 1
+                            build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Retrying shared test bundle", telemetry: telemetry) }
                         }
                     }
                     if !build.success, !build.timedOut, !Interruptions.requested, instrumentedFiles.count > 1 {
@@ -704,8 +741,8 @@ public enum Campaign {
                             instrumentedFiles = Set(variants.values.map { $0.candidate.file })
                             if !variants.isEmpty {
                                 telemetry.phase("Retrying shared test bundle after excluding \(failing.count) file(s)")
-                                build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Retrying shared test bundle", telemetry: telemetry) }
                                 stats.builds += 1
+                                build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Retrying shared test bundle", telemetry: telemetry) }
                             }
                         }
                     }
@@ -1196,12 +1233,14 @@ public enum Campaign {
         return ReportCapabilities(
             toolVersion: TMTVersion.current,
             runner: config.xcode != nil ? "xcode" : "swiftpm",
+            profile: (config.full || config.sourceOnly || config.replayIDs != nil) ? "full" : "default",
             sharedSchema: !config.sourceOnly,
             operandRecording: !config.sourceOnly,
             thresholdSynthesis: !config.sourceOnly && config.assumeStandardIntegerOperators,
             reachability: reachability,
             audit: config.audit,
-            auditIgnores: config.auditIgnores
+            auditIgnores: config.auditIgnores,
+            timeoutAsKilled: config.timeoutAsKilled
         )
     }
 

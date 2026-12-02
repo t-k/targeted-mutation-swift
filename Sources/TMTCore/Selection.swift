@@ -94,16 +94,25 @@ struct Scope {
                 continue
             }
             guard changed.contains(source.path) else { continue }
-            let diff = try git(["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--unified=0", ref, "--", source.path])
+            let diff = try git(["--literal-pathspecs", "diff", "--text", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--unified=0", ref, "--", source.path])
             let map = SourceMap(source.text)
             let directives = undo ? Scanner.ignoreDirectives(in: source.text, file: source.path) : [:]
             let before = undo ? SourceMap(try git(["show", "\(ref):\(prefix)\(source.path)"], allowFailure: true)) : nil
+            var sawHunk = false
+            var sawBinaryOrContentDiff = false
             for rawBytes in diff.utf8.split(separator: 10) {
                 let trimmed = rawBytes.last == 13 ? rawBytes.dropLast() : rawBytes
                 let line = String(decoding: trimmed, as: UTF8.self)
+                if line.hasPrefix("Binary files ") || line == "GIT binary patch" {
+                    throw TMTError("Git diff treated Swift source as binary and could not determine changed lines: \(source.path)")
+                }
+                if line.hasPrefix("--- ") || line.hasPrefix("+++ ") {
+                    sawBinaryOrContentDiff = true
+                }
                 guard let match = hunk.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
                       let oldLine = int(match.range(at: 1), line),
                       let newLine = int(match.range(at: 3), line) else { continue }
+                sawHunk = true
                 let oldCount = int(match.range(at: 2), line) ?? 1
                 let newCount = int(match.range(at: 4), line) ?? 1
                 if newCount > 0 { lines[source.path, default: []].append(newLine..<(newLine + newCount)) }
@@ -126,6 +135,9 @@ struct Scope {
                     suppression: matched?.reason, expression: nil, likelyEquivalent: nil,
                     start: newRange.lowerBound, end: newRange.upperBound, schema: nil,
                     suppressionLine: matched?.line))
+            }
+            if sawBinaryOrContentDiff && !sawHunk {
+                throw TMTError("Git diff could not determine changed line hunks for \(source.path)")
             }
         }
         return Scope(lines: lines, reverts: reverts)
@@ -303,8 +315,7 @@ final class Journal: @unchecked Sendable {
             .filter { !$0.key.hasPrefix("TMT_SWIFT_RUN_") && !["SHLVL", "_", "PWD", "OLDPWD"].contains($0.key) }
             .map { "\($0.key)=\($0.value)" }
         let evaluator = try currentExecutableURL()
-        let executable = try Data(contentsOf: evaluator, options: [.mappedIfSafe])
-        let executableHash = dataFingerprint(executable)
+        let executableHash = try fileFingerprint(at: evaluator)
         var optionHashes = [configuration.project.path, String(reflecting: configuration.xcode), configuration.swift,
                             configuration.swiftBuildSystem ?? ""]
         if includeTestFilter {
@@ -354,8 +365,7 @@ final class Journal: @unchecked Sendable {
             } else {
                 let mode = (try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0
                 hashes.append("mode:\(mode)")
-                let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-                let fp = dataFingerprint(data)
+                let fp = try fileFingerprint(at: url)
                 hashes.append(fp)
                 contentHashes.append(fp)
             }
@@ -370,6 +380,36 @@ final class Journal: @unchecked Sendable {
         ]
         return (fingerprint(hashes + environment), metadata)
     }
+    static func fileFingerprint(at url: URL) throws -> String {
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw TMTError("Could not read file for fingerprinting: \(url.path) (\(String(cString: strerror(errno))))")
+        }
+        defer { close(fd) }
+        var value: UInt64 = 0xcbf29ce484222325
+        var totalBytes: UInt64 = 0
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return 0 }
+                return read(fd, base, raw.count)
+            }
+            if count > 0 {
+                totalBytes += UInt64(count)
+                for i in 0..<count {
+                    value = (value ^ UInt64(buffer[i])) &* 0x100000001b3
+                }
+            } else if count == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw TMTError("Could not read file for fingerprinting: \(url.path) (\(String(cString: strerror(errno))))")
+            }
+        }
+        return "\(totalBytes):\(value)"
+    }
+
     private static func dataFingerprint(_ data: Data) -> String {
         var value: UInt64 = 0xcbf29ce484222325
         for byte in data { value = (value ^ UInt64(byte)) &* 0x100000001b3 }

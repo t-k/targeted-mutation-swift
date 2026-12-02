@@ -193,14 +193,21 @@ struct SourceFile: Sendable {
 
     static func discover(project: URL, include: [String], exclude: [String],
                          swiftPM: Bool, allowed: Set<String>? = nil) throws -> [SourceFile] {
+        try discoverWithDiagnostics(project: project, include: include, exclude: exclude,
+                                    swiftPM: swiftPM, allowed: allowed).files
+    }
+
+    static func discoverWithDiagnostics(project: URL, include: [String], exclude: [String],
+                                        swiftPM: Bool, allowed: Set<String>? = nil) throws -> (files: [SourceFile], unmatchedIncludes: [String]) {
         let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
         var problem: (any Error)?
         guard let enumerator = FileManager.default.enumerator(at: project, includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles], errorHandler: { _, error in problem = error; return false }) else {
             throw TMTError("Could not enumerate source files")
         }
-        let filters = try include.map(PathPattern.init)
+        let filters = try include.map { (raw: $0, pattern: try PathPattern($0)) }
         let exclusions = try exclude.map(PathPattern.init)
+        var matchedIncludeIndices: Set<Int> = []
         var files: [SourceFile] = []
         for case let file as URL in enumerator {
             let values = try file.resourceValues(forKeys: Set(keys))
@@ -217,7 +224,12 @@ struct SourceFile: Sendable {
                   !exclusions.contains(where: { $0.matches(path) }),
                   allowed?.contains(path) ?? true else { continue }
             if !filters.isEmpty {
-                guard filters.contains(where: { $0.matches(path) }) else { continue }
+                var matchedAny = false
+                for (index, item) in filters.enumerated() where item.pattern.matches(path) {
+                    matchedIncludeIndices.insert(index)
+                    matchedAny = true
+                }
+                guard matchedAny else { continue }
             } else if swiftPM {
                 guard allowed != nil || path.hasPrefix("Sources/") else { continue }
             } else if file.deletingLastPathComponent().pathComponents.contains(where: { $0.hasSuffix("Tests") }) {
@@ -226,7 +238,10 @@ struct SourceFile: Sendable {
             files.append(SourceFile(path: path, text: try String(contentsOf: file, encoding: .utf8)))
         }
         if let problem { throw problem }
-        return files.sorted { $0.path < $1.path }
+        let unmatchedIncludes = filters.enumerated().compactMap { index, item in
+            matchedIncludeIndices.contains(index) ? nil : item.raw
+        }
+        return (files.sorted { $0.path < $1.path }, unmatchedIncludes)
     }
 }
 

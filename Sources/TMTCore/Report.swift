@@ -900,7 +900,15 @@ public enum Reporting {
             lines.append("")
             lines.append(mdCell(String(failure.prefix(500))))
         } else if actionable.isEmpty {
-            lines.append("No unsuppressed test gaps or incomplete verdicts.")
+            if report.candidates == 0 {
+                if report.stats.emptyScopeReason == nil {
+                    lines.append("No mutation candidates were evaluated.")
+                }
+            } else if report.evaluation == "incomplete" {
+                lines.append("Evaluation incomplete; see warnings or checkpoint details.")
+            } else {
+                lines.append("No unsuppressed test gaps or incomplete verdicts.")
+            }
         } else {
             if summary {
                 lines.append("<details>")
@@ -987,6 +995,31 @@ public enum Reporting {
         return report
     }
 
+    public static func decodeExplainReport(_ data: Data) throws -> Report {
+        do {
+            return try decodeReport(data)
+        } catch let reportError {
+            let decoder = JSONDecoder()
+            if let single = try? decoder.decode(Finding.self, from: data),
+               !single.candidate.id.isEmpty {
+                return Report(findings: [single], stats: RunStats(), elapsedSeconds: 0)
+            }
+            let lines = data.split(separator: 10).filter { $0.contains { ![9, 13, 32].contains($0) } }
+            guard !lines.isEmpty else { throw reportError }
+            var findings: [Finding] = []
+            var seenIDs: Set<String> = []
+            for line in lines {
+                guard let finding = try? decoder.decode(Finding.self, from: Data(line)),
+                      !finding.candidate.id.isEmpty,
+                      seenIDs.insert(finding.candidate.id).inserted else {
+                    throw reportError
+                }
+                findings.append(finding)
+            }
+            return Report(findings: findings, stats: RunStats(), elapsedSeconds: 0)
+        }
+    }
+
     private struct JSONLHeaderInput: Decodable {
         let schema: Int
         let evaluation: String?
@@ -1017,23 +1050,40 @@ public enum Reporting {
         }
     }
 
+    private static func normalizeExplainPath(_ path: String) -> String {
+        var normalized = path.replacingOccurrences(of: "\\", with: "/")
+        while normalized.hasPrefix("./") {
+            normalized.removeFirst(2)
+        }
+        return normalized
+    }
+
     public static func explain(query: String, in report: Report) throws -> Data {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw TMTError("explain requires a finding ID or file:line[:col] selector") }
+        let normalizedQuery = normalizeExplainPath(trimmed)
         let matched: Finding
         if let exactID = report.findings.first(where: { $0.candidate.id == trimmed }) {
             matched = exactID
         } else {
-            let exactSite = report.findings.filter {
+            let rawExactSite = report.findings.filter {
                 "\($0.candidate.file):\($0.candidate.line):\($0.candidate.column)" == trimmed
             }
+            let exactSite = rawExactSite.isEmpty ? report.findings.filter {
+                "\(normalizeExplainPath($0.candidate.file)):\($0.candidate.line):\($0.candidate.column)" == normalizedQuery
+            } : rawExactSite
             if exactSite.count == 1 {
                 matched = exactSite[0]
             } else if exactSite.count > 1 {
                 let sample = exactSite.prefix(5).map { "\($0.candidate.id) (\($0.candidate.rule) \($0.candidate.before) → \($0.candidate.after))" }.joined(separator: ", ")
                 throw TMTError("Multiple findings matched '\(trimmed)': \(sample). Specify the full finding ID.")
             } else {
-                let lineMatches = report.findings.filter { "\($0.candidate.file):\($0.candidate.line)" == trimmed }
+                let rawLineMatches = report.findings.filter {
+                    "\($0.candidate.file):\($0.candidate.line)" == trimmed
+                }
+                let lineMatches = rawLineMatches.isEmpty ? report.findings.filter {
+                    "\(normalizeExplainPath($0.candidate.file)):\($0.candidate.line)" == normalizedQuery
+                } : rawLineMatches
                 if lineMatches.count == 1 {
                     matched = lineMatches[0]
                 } else if lineMatches.count > 1 {

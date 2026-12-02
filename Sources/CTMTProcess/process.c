@@ -19,6 +19,7 @@ static volatile sig_atomic_t interrupted;
 static void mark_interrupted(int signal_number) { interrupted = signal_number; }
 
 void tmt_install_interrupt_handlers(void) {
+    signal(SIGPIPE, SIG_IGN);
     struct sigaction action = {0};
     action.sa_handler = mark_interrupted;
     sigemptyset(&action.sa_mask);
