@@ -1,7 +1,7 @@
 import Foundation
 
 public enum TMTVersion {
-    public static let current = "0.9.3"
+    public static let current = "0.9.4"
 }
 
 public struct TMTError: Error, CustomStringConvertible, Sendable {
