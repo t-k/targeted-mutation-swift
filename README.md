@@ -16,6 +16,8 @@ Conventional mutation testing tools mutate syntax blindly (`>=` → `>`), rebuil
 
 `targeted-mutation-swift` separates *what was not reached*, *what lacked a boundary input*, and *what ran with a flipped outcome without failing an assertion*:
 
+![Classic Mutation Testing vs. Targeted Mutation Testing](docs/images/classic-vs-targeted.svg)
+
 | Capability | Conventional Swift mutation testing | `targeted-mutation-swift` |
 | --- | --- | --- |
 | **Boundary & threshold gaps** | Operator swaps only (`>=` → `>`) | Swaps boundaries (`>=` → `>`), negates comparisons (`>=` → `<`), and shifts integer thresholds (`18` → `17`, `19`) with observed operand bucket checks |
