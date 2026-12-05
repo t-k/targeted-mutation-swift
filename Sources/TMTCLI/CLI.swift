@@ -8,7 +8,7 @@ import Glibc
 
 @main
 struct SwiftTMT {
-    static let version = "0.9.5"
+    static let version = "0.9.6"
 
     static func main() {
         Interruptions.install()
