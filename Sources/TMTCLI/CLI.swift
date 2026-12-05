@@ -599,7 +599,7 @@ struct SwiftTMT {
                                        Xcode examples: Target/Suite/testMethod() (Swift Testing),
                                        Target/Suite/testMethod(_:) (parameterized),
                                        Target/TestCase/testMethod (XCTest)
-      --include GLOB / --exclude GLOB  Select source paths relative to PROJECT
+      --include PATH / --exclude PATH  Select source paths relative to PROJECT (existing files/dirs match literally; otherwise glob)
       --workspace-root PATH            Snapshot this root for workspace-local dependencies
       --xcode PATH --scheme NAME       Use a project-relative .xcodeproj or .xcworkspace
       --destination DESTINATION        Xcode destination (default platform=macOS)

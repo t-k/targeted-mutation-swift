@@ -26,7 +26,9 @@ struct Lane: Sendable {
 }
 
 struct Workspace {
-    static let excluded = Set([".build", ".git", ".worktree", ".worktrees", ".DS_Store", "docs.local", "DerivedData", ".tmt"])
+    static let anyDepthExcluded = Set([".build", ".git", ".DS_Store", "DerivedData"])
+    static let rootOnlyExcluded = Set([".worktree", ".worktrees", "docs.local", ".tmt"])
+    static let excluded = anyDepthExcluded.union(rootOnlyExcluded)
     let original: URL
     let root: URL
     let seed: URL
@@ -57,9 +59,11 @@ struct Workspace {
                 requiredAncestors.insert(current.path)
             }
         }
+        let rootExclusionBases: Set<String> = [original.path, project.path]
         do {
             try Self.copy(from: original, to: seed, snapshotRoot: original,
-                          excluding: excludedSet, requiredAncestors: requiredAncestors)
+                          excluding: excludedSet, requiredAncestors: requiredAncestors,
+                          rootExclusionBases: rootExclusionBases)
         }
         catch {
             try? FileManager.default.removeItem(at: root)
@@ -100,20 +104,25 @@ struct Workspace {
 
     static func copy(from source: URL, to destination: URL, snapshotRoot: URL,
                      excluding: Set<String> = [], requiredAncestors: Set<String> = [],
-                     applyExclusions: Bool = true) throws {
+                     applyExclusions: Bool = true,
+                     rootExclusionBases: Set<String>? = nil) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: destination, withIntermediateDirectories: false)
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
         let entries = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: Array(keys))
+        let bases = rootExclusionBases ?? [snapshotRoot.path]
         for entry in entries where !excluding.contains(entry.path) {
             let name = entry.lastPathComponent
             if applyExclusions {
                 let isRequiredPath = requiredAncestors.contains(entry.path)
                 if !isRequiredPath {
-                    if excluded.contains(name) { continue }
-                    if source.lastPathComponent == ".claude" && name == "worktrees" { continue }
-                    if (source.lastPathComponent == ".worktree" || source.lastPathComponent == ".worktrees" ||
-                        (source.deletingLastPathComponent().lastPathComponent == ".claude" && source.lastPathComponent == "worktrees")) {
+                    let isAtBase = bases.contains(source.path)
+                    if anyDepthExcluded.contains(name) { continue }
+                    if isAtBase && rootOnlyExcluded.contains(name) { continue }
+                    let parent = source.deletingLastPathComponent()
+                    if bases.contains(parent.path) && source.lastPathComponent == ".claude" && name == "worktrees" { continue }
+                    if (bases.contains(parent.path) && (source.lastPathComponent == ".worktree" || source.lastPathComponent == ".worktrees")) ||
+                        (bases.contains(parent.deletingLastPathComponent().path) && parent.lastPathComponent == ".claude" && source.lastPathComponent == "worktrees") {
                         continue
                     }
                 }
@@ -141,7 +150,7 @@ struct Workspace {
             } else if properties.isDirectory == true {
                 try copy(from: entry, to: output, snapshotRoot: snapshotRoot,
                          excluding: excluding, requiredAncestors: requiredAncestors,
-                         applyExclusions: applyExclusions)
+                         applyExclusions: applyExclusions, rootExclusionBases: bases)
             } else if properties.isRegularFile == true {
                 if tmt_clone_file(entry.path, output.path) != 0 { try fm.copyItem(at: entry, to: output) }
             }
@@ -202,26 +211,32 @@ struct SourceFile: Sendable {
         let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
         var problem: (any Error)?
         guard let enumerator = FileManager.default.enumerator(at: project, includingPropertiesForKeys: keys,
-            options: [.skipsHiddenFiles], errorHandler: { _, error in problem = error; return false }) else {
+            options: [], errorHandler: { _, error in problem = error; return false }) else {
             throw TMTError("Could not enumerate source files")
         }
-        let filters = try include.map { (raw: $0, pattern: try PathPattern($0)) }
-        let exclusions = try exclude.map(PathPattern.init)
+        let filters = try include.map { (raw: $0, pattern: try PathPattern($0, relativeTo: project)) }
+        let exclusions = try exclude.map { try PathPattern($0, relativeTo: project) }
+        let rootOnlyDiscoveryExcluded = Set(["Pods", "Carthage", "Vendor", "vendor", "node_modules", "Tests", "UITests", "Specs"])
         var matchedIncludeIndices: Set<Int> = []
         var matchedIncludeIndicesBeforeExclude: Set<Int> = []
         var files: [SourceFile] = []
         for case let file as URL in enumerator {
             let values = try file.resourceValues(forKeys: Set(keys))
             if values.isSymbolicLink == true { enumerator.skipDescendants(); continue }
+            let name = file.lastPathComponent
+            let relativePath = Workspace.relative(file, to: project)
+            let isRootChild = relativePath.map { !$0.contains("/") } ?? false
             if values.isDirectory == true {
-                if Workspace.excluded.contains(file.lastPathComponent) ||
-                    ["Pods", "Carthage", "Vendor", "vendor", "node_modules", "Tests", "UITests", "Specs"].contains(file.lastPathComponent) && filters.isEmpty && allowed == nil {
+                if Workspace.anyDepthExcluded.contains(name) ||
+                    (isRootChild && (Workspace.rootOnlyExcluded.contains(name) || name.hasPrefix("."))) ||
+                    (isRootChild && rootOnlyDiscoveryExcluded.contains(name) && filters.isEmpty && allowed == nil) {
                     enumerator.skipDescendants()
                 }
                 continue
             }
             guard values.isRegularFile == true, file.pathExtension == "swift",
-                  file.lastPathComponent != "Package.swift", let path = Workspace.relative(file, to: project),
+                  name != "Package.swift", let path = relativePath,
+                  (!name.hasPrefix(".") || allowed?.contains(path) == true),
                   allowed?.contains(path) ?? true else { continue }
             var matchedBeforeExclude = false
             if !filters.isEmpty {
@@ -238,7 +253,8 @@ struct SourceFile: Sendable {
                 }
             } else if swiftPM {
                 guard allowed != nil || path.hasPrefix("Sources/") else { continue }
-            } else if file.deletingLastPathComponent().pathComponents.contains(where: { $0.hasSuffix("Tests") }) {
+            } else if let topDir = path.split(separator: "/", maxSplits: 1).first,
+                      path.contains("/"), topDir.hasSuffix("Tests") {
                 continue
             }
             files.append(SourceFile(path: path, text: try String(contentsOf: file, encoding: .utf8)))
@@ -255,17 +271,39 @@ struct SourceFile: Sendable {
 }
 
 private struct PathPattern {
-    let regex: NSRegularExpression
+    private enum Matcher {
+        case literalFile(String)
+        case literalDirectory(String)
+        case regex(NSRegularExpression)
+    }
 
-    init(_ pattern: String) throws {
+    private let matcher: Matcher
+
+    init(_ pattern: String, relativeTo project: URL? = nil) throws {
+        let normalized = Self.normalizeRelative(pattern)
+        if let project, !normalized.isEmpty,
+           !normalized.hasPrefix("../"), !normalized.hasPrefix("/") {
+            if normalized == "." {
+                self.matcher = .literalDirectory("")
+                return
+            }
+            let candidate = project.appendingPathComponent(normalized)
+            var isDirectory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDirectory),
+               let relative = Workspace.relative(candidate, to: project),
+               relative == normalized {
+                self.matcher = isDirectory.boolValue ? .literalDirectory(normalized) : .literalFile(normalized)
+                return
+            }
+        }
         var regex = "^"
-        var i = pattern.startIndex
-        while i < pattern.endIndex {
-            let next = pattern.index(after: i)
-            switch pattern[i] {
-            case "*" where next < pattern.endIndex && pattern[next] == "*":
-                let after = pattern.index(after: next)
-                if after < pattern.endIndex, pattern[after] == "/" {
+        var i = normalized.startIndex
+        while i < normalized.endIndex {
+            let next = normalized.index(after: i)
+            switch normalized[i] {
+            case "*" where next < normalized.endIndex && normalized[next] == "*":
+                let after = normalized.index(after: next)
+                if after < normalized.endIndex, normalized[after] == "/" {
                     regex += "(?:.*/)?"
                     i = after
                 } else {
@@ -274,14 +312,32 @@ private struct PathPattern {
                 }
             case "*": regex += "[^/]*"
             case "?": regex += "[^/]"
-            default: regex += NSRegularExpression.escapedPattern(for: String(pattern[i]))
+            default: regex += NSRegularExpression.escapedPattern(for: String(normalized[i]))
             }
-            i = pattern.index(after: i)
+            i = normalized.index(after: i)
         }
-        self.regex = try NSRegularExpression(pattern: regex + "$")
+        self.matcher = .regex(try NSRegularExpression(pattern: regex + "$"))
+    }
+
+    private static func normalizeRelative(_ raw: String) -> String {
+        var value = raw
+        while value.hasSuffix("/") && value != "/" { value = String(value.dropLast()) }
+        while value.hasPrefix("./") {
+            value = String(value.dropFirst(2))
+            while value.hasSuffix("/") && value != "/" { value = String(value.dropLast()) }
+        }
+        return value.isEmpty && !raw.isEmpty ? "." : value
     }
 
     func matches(_ path: String) -> Bool {
-        regex.firstMatch(in: path, range: NSRange(path.startIndex..., in: path)) != nil
+        switch matcher {
+        case .literalFile(let exact):
+            return path == exact
+        case .literalDirectory(let dir):
+            if dir.isEmpty { return true }
+            return path == dir || path.hasPrefix(dir + "/")
+        case .regex(let regex):
+            return regex.firstMatch(in: path, range: NSRange(path.startIndex..., in: path)) != nil
+        }
     }
 }

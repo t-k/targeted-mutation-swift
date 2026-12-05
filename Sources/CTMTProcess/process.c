@@ -13,6 +13,11 @@
 #include <limits.h>
 #include <libproc.h>
 #include <sys/clonefile.h>
+#include <sys/proc.h>
+#else
+#include <dirent.h>
+#include <stdio.h>
+#include <string.h>
 #endif
 
 static volatile sig_atomic_t interrupted;
@@ -173,6 +178,110 @@ static void kill_detached_descendants(pid_t parent, const struct proc_bsdinfo *p
     }
     free(children);
 }
+
+static int group_has_other_live_members(pid_t group, pid_t leader) {
+    errno = 0;
+    int bytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)group, NULL, 0);
+    if (bytes < 0 || (bytes == 0 && errno != 0)) return 1;
+    if (bytes == 0) return 0;
+    int capacity = (bytes / (int)sizeof(pid_t)) + 8;
+    if (capacity <= 0) return 1;
+    pid_t *pids = malloc((size_t)capacity * sizeof(*pids));
+    if (!pids) return 1;
+    errno = 0;
+    int actual_bytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)group, pids, capacity * (int)sizeof(pid_t));
+    if (actual_bytes < 0 || (actual_bytes == 0 && errno != 0)) {
+        free(pids);
+        return 1;
+    }
+    int count = actual_bytes / (int)sizeof(pid_t);
+    if (count >= capacity) {
+        // Buffer may have been truncated; conservatively treat as still having members.
+        free(pids);
+        return 1;
+    }
+    int found = 0;
+    for (int i = 0; i < count; ++i) {
+        pid_t pid = pids[i];
+        if (pid <= 0 || pid == leader) continue;
+        struct proc_bsdinfo info;
+        if (process_info(pid, &info)) {
+            if (info.pbi_status != SZOMB) {
+                found = 1;
+                break;
+            }
+        } else if (kill(pid, 0) == 0 || errno != ESRCH) {
+            // Could not inspect process info, and it is not confirmed gone.
+            found = 1;
+            break;
+        }
+    }
+    free(pids);
+    return found;
+}
+#else
+static int group_has_other_live_members(pid_t group, pid_t leader) {
+    DIR *dir = opendir("/proc");
+    if (!dir) return 1;
+    int found = 0;
+    struct dirent *ent;
+    for (;;) {
+        errno = 0;
+        ent = readdir(dir);
+        if (!ent) {
+            if (errno != 0) found = 1;
+            break;
+        }
+        char *end = NULL;
+        long pid_val = strtol(ent->d_name, &end, 10);
+        if (!end || *end != '\0' || pid_val <= 0 || (pid_t)pid_val == leader) continue;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%ld/stat", pid_val);
+        FILE *f = fopen(path, "r");
+        if (!f) {
+            if (errno != ENOENT && errno != ESRCH) {
+                found = 1;
+                break;
+            }
+            continue;
+        }
+        char buf[512];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        int read_err = ferror(f);
+        fclose(f);
+        if (read_err || n == 0) {
+            if (kill((pid_t)pid_val, 0) == 0 || errno != ESRCH) {
+                found = 1;
+                break;
+            }
+            continue;
+        }
+        buf[n] = '\0';
+        char *rparen = strrchr(buf, ')');
+        if (!rparen || rparen[1] != ' ') {
+            found = 1;
+            break;
+        }
+        char state = rparen[2];
+        long ppid = 0, pgrp = 0, num_threads = 1;
+        int parsed = sscanf(
+            rparen + 4,
+            "%ld %ld %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %ld",
+            &ppid, &pgrp, &num_threads
+        );
+        if (parsed < 2) {
+            found = 1;
+            break;
+        }
+        if ((pid_t)pgrp != group) continue;
+        if (state == 'X') continue;
+        if (state == 'Z' && parsed == 3 && num_threads <= 1) continue;
+        found = 1;
+        break;
+    }
+    closedir(dir);
+    return found;
+}
 #endif
 
 TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *const envp[],
@@ -233,7 +342,7 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
             int has_leader = process_info(child, &initial_leader);
             int poll_ticks = 0;
 #endif
-            int leader_reaped = 0;
+            int leader_exited = 0;
             int exited_during_grace = 0;
             for (;;) {
                 siginfo_t info = {0};
@@ -264,7 +373,7 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
                                 result.output_exceeded = 1;
                                 break;
                             }
-                            if (!leader_reaped) {
+                            if (!leader_exited) {
 #ifdef __APPLE__
                                 if (has_leader && (grace_ticks % 4 == 0) && process_is_current(child, &initial_leader)) {
                                     record_descendants(child, &initial_leader, child, 1, &tracked);
@@ -278,15 +387,14 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
                                         record_descendants(child, &initial_leader, child, 1, &tracked);
                                     }
 #endif
-                                    pid_t w;
-                                    do { w = waitpid(child, &status, 0); } while (w < 0 && errno == EINTR);
-                                    if (w > 0) leader_reaped = 1;
+                                    // Keep the leader unreaped (zombie) until cleanup completes so its PID/PGID cannot be reused.
+                                    leader_exited = 1;
                                 } else if (grace_pending < 0 && errno != EINTR) {
                                     break;
                                 }
                             }
-                            if (leader_reaped) {
-                                if (kill(-child, 0) < 0 && errno == ESRCH) {
+                            if (leader_exited) {
+                                if (!group_has_other_live_members(child, child)) {
 #ifdef __APPLE__
                                     if (!any_tracked_alive(&tracked)) {
                                         exited_during_grace = 1;
@@ -310,7 +418,7 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
                     if (!exited_during_grace) {
 #ifdef __APPLE__
                         // SwiftPM can launch its test helper in a different group. Find it while the parent is still attached.
-                        if (!leader_reaped) {
+                        if (!leader_exited) {
                             kill(-child, SIGSTOP);
                             struct proc_bsdinfo leader;
                             if (process_info(child, &leader)) kill_detached_descendants(child, &leader, child);
@@ -333,18 +441,16 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
 #endif
                 nanosleep(&short_wait, NULL);
             }
-            // The leader remains waitable until the group is cleaned up, so its PID cannot be reused.
+            // The leader remains waitable until the group is cleaned up, so its PID/PGID cannot be reused.
 #ifdef __APPLE__
             kill_tracked_detached(&tracked);
             free(tracked.items);
 #endif
-            if (!exited_during_grace) {
-                kill(-child, SIGKILL);
-            }
-            pid_t waited = leader_reaped ? child : -1;
-            if (!leader_reaped) {
-                do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
-            }
+            // Always send a final SIGKILL to the process group before reaping the leader so no
+            // racing group member can survive even if grace-period enumeration saw an empty group.
+            kill(-child, SIGKILL);
+            pid_t waited;
+            do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
             if (waited < 0 && !result.error) result.error = errno;
             if (waited > 0 && WIFEXITED(status)) result.code = WEXITSTATUS(status);
             if (waited > 0 && WIFSIGNALED(status)) result.signal = WTERMSIG(status);

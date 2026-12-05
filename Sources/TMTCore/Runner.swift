@@ -932,12 +932,10 @@ struct Backend: Sendable {
             return text.isEmpty ? diagPrefix : diagPrefix + "\n" + text
         }
         if results.timedOut { return finalize(TestResult(state: .timedOut, inventory: [], failedTests: [], detail: withDiag(results.brief))) }
-        let trapSignals: Set<Int32> = [SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGSEGV]
         let traceWriteFailed = results.output.contains("Could not write targeted-mutation-swift trace")
         let suiteStarted = results.output.contains("Test Suite '") || results.output.contains("Test Case '") ||
             results.output.contains("◇ Test run started.")
-        let xcodeTrap = !results.success && !traceWriteFailed && suiteStarted && (
-            trapSignals.contains(results.signal) ||
+        let xcodeTrap = !results.success && results.signal == 0 && !traceWriteFailed && suiteStarted && (
             results.output.contains("Fatal error:") ||
             results.output.contains("Swift runtime failure:")
         )
