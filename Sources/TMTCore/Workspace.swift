@@ -198,7 +198,7 @@ struct SourceFile: Sendable {
     }
 
     static func discoverWithDiagnostics(project: URL, include: [String], exclude: [String],
-                                        swiftPM: Bool, allowed: Set<String>? = nil) throws -> (files: [SourceFile], unmatchedIncludes: [String]) {
+                                        swiftPM: Bool, allowed: Set<String>? = nil) throws -> (files: [SourceFile], unmatchedIncludes: [String], unmatchedIncludesBeforeExclude: [String], matchedAnyIncludeBeforeExclude: Bool) {
         let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
         var problem: (any Error)?
         guard let enumerator = FileManager.default.enumerator(at: project, includingPropertiesForKeys: keys,
@@ -208,6 +208,7 @@ struct SourceFile: Sendable {
         let filters = try include.map { (raw: $0, pattern: try PathPattern($0)) }
         let exclusions = try exclude.map(PathPattern.init)
         var matchedIncludeIndices: Set<Int> = []
+        var matchedIncludeIndicesBeforeExclude: Set<Int> = []
         var files: [SourceFile] = []
         for case let file as URL in enumerator {
             let values = try file.resourceValues(forKeys: Set(keys))
@@ -221,15 +222,20 @@ struct SourceFile: Sendable {
             }
             guard values.isRegularFile == true, file.pathExtension == "swift",
                   file.lastPathComponent != "Package.swift", let path = Workspace.relative(file, to: project),
-                  !exclusions.contains(where: { $0.matches(path) }),
                   allowed?.contains(path) ?? true else { continue }
+            var matchedBeforeExclude = false
             if !filters.isEmpty {
-                var matchedAny = false
+                for (index, item) in filters.enumerated() where item.pattern.matches(path) {
+                    matchedIncludeIndicesBeforeExclude.insert(index)
+                    matchedBeforeExclude = true
+                }
+            }
+            guard !exclusions.contains(where: { $0.matches(path) }) else { continue }
+            if !filters.isEmpty {
+                guard matchedBeforeExclude else { continue }
                 for (index, item) in filters.enumerated() where item.pattern.matches(path) {
                     matchedIncludeIndices.insert(index)
-                    matchedAny = true
                 }
-                guard matchedAny else { continue }
             } else if swiftPM {
                 guard allowed != nil || path.hasPrefix("Sources/") else { continue }
             } else if file.deletingLastPathComponent().pathComponents.contains(where: { $0.hasSuffix("Tests") }) {
@@ -241,7 +247,10 @@ struct SourceFile: Sendable {
         let unmatchedIncludes = filters.enumerated().compactMap { index, item in
             matchedIncludeIndices.contains(index) ? nil : item.raw
         }
-        return (files.sorted { $0.path < $1.path }, unmatchedIncludes)
+        let unmatchedIncludesBeforeExclude = filters.enumerated().compactMap { index, item in
+            matchedIncludeIndicesBeforeExclude.contains(index) ? nil : item.raw
+        }
+        return (files.sorted { $0.path < $1.path }, unmatchedIncludes, unmatchedIncludesBeforeExclude, !matchedIncludeIndicesBeforeExclude.isEmpty)
     }
 }
 

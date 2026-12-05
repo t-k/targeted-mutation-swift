@@ -588,7 +588,7 @@ struct SwiftTMT {
       --fail-on-empty                  Exit 1 when no mutation candidates are selected
       --config PATH                    Load defaults from a .toml or .json file
       --no-config                      Disable automatic tmt.toml / tmt.json discovery
-      --progress                       Print campaign progress to stderr
+      --progress                       Print campaign progress and ETA to stderr
       --deterministic                  Prune observed unreachable variants
       --per-test-reachability          Probe per-test reachability and narrow replays to reached tests
       --assume-standard-integer-operators

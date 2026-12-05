@@ -226,26 +226,43 @@ public enum Campaign {
             }
         }
         if config.replayIDs?.isEmpty == true, config.selectedIDs.isEmpty {
-            if !config.lines.isEmpty {
+            var emptyReplayWarnings: [String] = []
+            if !config.lines.isEmpty || !config.includes.isEmpty {
                 let inventory = config.xcode == nil ? try SwiftPMInventory.load(driver: config.swift, project: checkout) : nil
                 let discovered = try SourceFile.discoverWithDiagnostics(project: checkout, include: config.includes,
                     exclude: config.excludes, swiftPM: config.xcode == nil,
                     allowed: inventory?.paths(includeTestTargets: !config.includes.isEmpty))
+                if !config.includes.isEmpty, discovered.files.isEmpty, !discovered.matchedAnyIncludeBeforeExclude {
+                    let patterns = config.includes.map { "'\($0)'" }.joined(separator: ", ")
+                    throw TMTError("--include matched no Swift source files in scope: \(patterns) (check path, glob, or SwiftPM targets).")
+                }
                 let discoveredPaths = Set(discovered.files.map(\.path))
                 for lineSpec in config.lines {
                     guard discoveredPaths.contains(lineSpec.file) else {
                         throw TMTError("Source file in --lines is outside discovered mutation scope (check target, --include, or --exclude): \(lineSpec.file)")
                     }
                 }
+                let unmatchedForWarnings = discovered.files.isEmpty ? discovered.unmatchedIncludesBeforeExclude : discovered.unmatchedIncludes
+                var seen: Set<String> = []
+                for pattern in unmatchedForWarnings {
+                    let message = "--include pattern '\(pattern)' matched no source files."
+                    if seen.insert(message).inserted {
+                        emptyReplayWarnings.append(message)
+                    }
+                }
             }
             let reason = "previous report contained 0 surviving gaps to replay"
             if config.failOnEmpty { throw TMTError("No mutation candidates selected (\(reason)).") }
-            return Plan(sources: [:], candidates: [], staleReplayIDs: [], emptyScopeReason: reason, warnings: [])
+            return Plan(sources: [:], candidates: [], staleReplayIDs: [], emptyScopeReason: reason, warnings: emptyReplayWarnings)
         }
         let inventory = config.xcode == nil ? try SwiftPMInventory.load(driver: config.swift, project: checkout) : nil
         let discovered = try SourceFile.discoverWithDiagnostics(project: checkout, include: config.includes,
             exclude: config.excludes, swiftPM: config.xcode == nil,
             allowed: inventory?.paths(includeTestTargets: !config.includes.isEmpty))
+        if !config.includes.isEmpty, discovered.files.isEmpty, !discovered.matchedAnyIncludeBeforeExclude {
+            let patterns = config.includes.map { "'\($0)'" }.joined(separator: ", ")
+            throw TMTError("--include matched no Swift source files in scope: \(patterns) (check path, glob, or SwiftPM targets).")
+        }
         let sources = discovered.files
         let discoveredPaths = Set(sources.map(\.path))
         for lineSpec in config.lines {
@@ -262,10 +279,9 @@ public enum Campaign {
                 warnings.append(message)
             }
         }
-        if !sources.isEmpty {
-            for pattern in discovered.unmatchedIncludes {
-                recordWarning("--include pattern '\(pattern)' matched no source files.")
-            }
+        let unmatchedForWarnings = sources.isEmpty ? discovered.unmatchedIncludesBeforeExclude : discovered.unmatchedIncludes
+        for pattern in unmatchedForWarnings {
+            recordWarning("--include pattern '\(pattern)' matched no source files.")
         }
         let fullActive = config.full || config.sourceOnly || config.replayIDs != nil
         for rule in config.rules {
@@ -540,6 +556,8 @@ public enum Campaign {
         var normalInventory: [String] = []
         var reusableLane: Lane?
         var cache: BaselineBuildCache?
+        var lastBaselineBuildSeconds: Double = 0
+        var lastBaselineTestSeconds: Double = 0
         defer { withExtendedLifetime(cache) {} }
         if !pending.isEmpty && !Interruptions.requested {
             do {
@@ -573,13 +591,18 @@ public enum Campaign {
             func buildBaseline() throws -> CommandResult {
                 telemetry.phase("Building baseline")
                 stats.builds += 1
+                let buildStart = ContinuousClock.now
+                let res: CommandResult
                 do {
-                    return try telemetry.measure("baseline-build") { try backend.build(control, phase: "Building baseline", telemetry: telemetry) }
+                    res = try telemetry.measure("baseline-build") { try backend.build(control, phase: "Building baseline", telemetry: telemetry) }
                 } catch {
                     if Interruptions.requested { throw error }
                     if let existing = error as? TMTError, existing.report != nil { throw existing }
                     throw makeBaselineFailure("Baseline build failed: \(error)")
                 }
+                let d = buildStart.duration(to: .now).components
+                lastBaselineBuildSeconds = Double(d.seconds) + Double(d.attoseconds) / 1e18
+                return res
             }
             func useColdArtifacts(reason: String) throws {
                 cache?.discardImage()
@@ -595,7 +618,6 @@ public enum Campaign {
                     staged = true
                 } catch { telemetry.phase("Could not stage baseline build artifacts: \(error)") }
             }
-            var lastBaselineTestSeconds: Double = 0
             func testBaseline() throws -> TestResult {
                 telemetry.phase(config.xcode == nil ? "Running baseline tests" : "Running Xcode baseline tests")
                 let testStart = ContinuousClock.now
@@ -848,8 +870,10 @@ public enum Campaign {
                             let direct: DirectSwiftTests? = config.xcode == nil ? (try? telemetry.measure("direct-validation") {
                                 try DirectSwiftTests.validated(backend: backend, lane: shared, expected: normalInventory)
                             }) : nil
-                            telemetry.phase("Evaluating shared candidates")
-                            telemetry.beginEvaluation()
+                            let sharedCount = pending.reduce(0) { $0 + (variants[$1.id] != nil ? 1 : 0) }
+                            let sharedPerCandidate = controlElapsed > 0 ? controlElapsed : lastBaselineTestSeconds
+                            telemetry.beginEvaluation(mode: "shared", candidates: sharedCount,
+                                                      perCandidateSeconds: sharedPerCandidate, parallelism: 1)
                             var fallback: [Candidate] = []
                             var semanticCache: [CanonicalComparison: (ownerID: String, finding: Finding)] = [:]
                             var semanticReused = 0
@@ -1111,9 +1135,10 @@ public enum Campaign {
         }
 
         if !pending.isEmpty && !Interruptions.requested {
-            telemetry.phase("Evaluating \(pending.count) source candidates")
-            telemetry.beginEvaluation()
             let workerCount = config.xcode == nil ? min(max(config.jobs, 1), pending.count) : 1
+            let sourcePerCandidate = lastBaselineBuildSeconds + lastBaselineTestSeconds
+            telemetry.beginEvaluation(mode: "source", candidates: pending.count,
+                                      perCandidateSeconds: sourcePerCandidate, parallelism: workerCount)
             var lanes = reusableLane.map { [$0] } ?? []
             for index in lanes.count..<workerCount { lanes.append(try workspace.makeLane("source-\(index)")) }
             let output = WorkResults(pending)

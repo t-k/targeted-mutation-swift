@@ -138,7 +138,7 @@ import Testing
             config.includes = ["Source/**/*.swift"]
         }
 
-        let shouldFail = row.ruleSpec != "valid" || row.lineSpec == "out_of_range" || (row.scopeMatch == "empty_include" && row.failOnEmpty)
+        let shouldFail = row.ruleSpec != "valid" || row.lineSpec == "out_of_range" || row.scopeMatch == "empty_include"
         if shouldFail {
             #expect(throws: TMTError.self) {
                 if row.command == "list" {
@@ -147,19 +147,16 @@ import Testing
                     _ = try Campaign.run(config)
                 }
             }
-        } else if row.scopeMatch == "empty_include" {
-            let listed = try Campaign.preview(config)
-            #expect(listed.isEmpty)
         } else {
             let listed = try Campaign.preview(config)
             #expect(listed.count == 1)
         }
     }
 
-    // Verify empty-scope reason surfaces in text report when failOnEmpty is off.
+    // Verify empty-scope reason surfaces in text report when failOnEmpty is off (legitimate --exclude).
     var emptyReportConfig = Configuration(project: dir, swift: "/unused")
     emptyReportConfig.xcode = XcodeConfiguration(container: "Unused.xcodeproj", scheme: "Unused", destination: "platform=macOS")
-    emptyReportConfig.includes = ["Source/**/*.swift"]
+    emptyReportConfig.excludes = ["Sources/**/*.swift"]
     let emptyReport = try Campaign.run(emptyReportConfig)
     #expect(emptyReport.candidates == 0)
     #expect(emptyReport.stats.emptyScopeReason == "no source files matched --include/--exclude")

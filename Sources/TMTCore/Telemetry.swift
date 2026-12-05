@@ -38,12 +38,33 @@ final class Telemetry: @unchecked Sendable {
         sink("Selected \(count) candidates, \(resumed) resumed")
     }
 
-    func beginEvaluation() {
+    func beginEvaluation(mode: String? = nil, candidates: Int = 0, perCandidateSeconds: Double = 0, parallelism: Int = 1) {
         lock.lock()
-        defer { lock.unlock() }
         if evaluationStarted == nil {
             evaluationStarted = ContinuousClock.now
         }
+        let activeSink = sink
+        lock.unlock()
+        guard let activeSink, let mode, candidates > 0 else { return }
+        let workers = max(1, min(parallelism, candidates))
+        let candidateLabel = candidates == 1 ? "1 \(mode) candidate" : "\(candidates) \(mode) candidates"
+        if let estimated = Self.estimateDuration(candidates: candidates, perCandidateSeconds: perCandidateSeconds, parallelism: workers) {
+            let workerLabel = workers == 1 ? "1 worker" : "\(workers) workers"
+            activeSink("Evaluating \(candidateLabel) (estimated ~\(Self.formatInitialETA(estimated)) from baseline, \(workerLabel))")
+        } else {
+            activeSink("Evaluating \(candidateLabel)")
+        }
+    }
+
+    static func estimateDuration(candidates: Int, perCandidateSeconds: Double, parallelism: Int) -> Double? {
+        guard candidates > 0, perCandidateSeconds.isFinite, perCandidateSeconds > 0 else { return nil }
+        let workers = max(1, min(parallelism, candidates))
+        return (perCandidateSeconds * Double(candidates)) / Double(workers)
+    }
+
+    static func formatInitialETA(_ seconds: Double) -> String {
+        if seconds > 0, seconds < 1.0 { return "<1s" }
+        return formatETA(seconds)
     }
 
     func complete(_ finding: Finding, since started: ContinuousClock.Instant? = nil, countedForETA: Bool = true) {
@@ -69,7 +90,7 @@ final class Telemetry: @unchecked Sendable {
         sink("Completed \(completed.count)/\(total) \(finding.status.rawValue) \(candidate.file):\(candidate.line) [\(candidate.id)]\(duration)\(etaText)")
     }
 
-    private static func formatETA(_ seconds: Double) -> String {
+    static func formatETA(_ seconds: Double) -> String {
         let rounded = max(0, Int(seconds.rounded()))
         if rounded < 60 { return "\(rounded)s" }
         let minutes = rounded / 60

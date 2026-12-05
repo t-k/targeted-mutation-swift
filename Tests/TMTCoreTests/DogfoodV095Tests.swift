@@ -147,12 +147,21 @@ private func v095Run(_ executable: String, _ args: [String], at dir: URL) throws
     #expect(partialPreview.candidates.allSatisfy { $0.file == "Sources/Demo/Alpha.swift" })
     #expect(partialPreview.warnings.contains { $0.contains("--include pattern 'Sources/Demo/Typo.swift' matched no source files") })
 
-    // 3. All unmatched --include still preserves emptyScopeReason (backwards compatible).
+    // 3. All unmatched --include fails immediately regardless of --fail-on-empty; matched-then-excluded preserves emptyScopeReason.
     var allMissIncludeConfig = Configuration(project: dir, swift: swift)
     allMissIncludeConfig.includes = ["Sources/Demo/DoesNotExist.swift"]
-    let allMissPreview = try Campaign.previewDetails(allMissIncludeConfig)
-    #expect(allMissPreview.candidates.isEmpty)
-    #expect(allMissPreview.emptyScopeReason == "no source files matched --include/--exclude")
+    do {
+        _ = try Campaign.previewDetails(allMissIncludeConfig)
+        Issue.record("Expected scope error for unmatched --include")
+    } catch let error as TMTError {
+        #expect(error.description.contains("--include matched no Swift source files"))
+    }
+    var excludedIncludeConfig = Configuration(project: dir, swift: swift)
+    excludedIncludeConfig.includes = ["Sources/Demo/Alpha.swift"]
+    excludedIncludeConfig.excludes = ["Sources/Demo/Alpha.swift"]
+    let excludedIncludePreview = try Campaign.previewDetails(excludedIncludeConfig)
+    #expect(excludedIncludePreview.candidates.isEmpty)
+    #expect(excludedIncludePreview.emptyScopeReason == "no source files matched --include/--exclude")
 
     // 4. Specifying a --full-only rule without --full warns clearly; with --full no warning.
     var defaultProfileFullRule = Configuration(project: dir, swift: swift)
