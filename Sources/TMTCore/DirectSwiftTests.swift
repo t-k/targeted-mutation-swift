@@ -15,7 +15,7 @@ struct DirectSwiftTests {
     private let failedTrialHook: FailedTrialHookRunner?
 
     static func validated(backend: Backend, lane: Lane, expected: [String]) throws -> DirectSwiftTests? {
-        guard backend.filter == nil,
+        guard backend.filters.isEmpty, backend.skipFilters.isEmpty,
               !expected.isEmpty, expected.count == Set(expected).count else { return nil }
         let manager = FileManager.default
         let directories = ["out/Products/Debug", "debug"]

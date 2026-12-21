@@ -737,7 +737,8 @@ public struct XcodeConfiguration: Sendable {
 struct Backend: Sendable {
     let swift: String
     let xcode: XcodeConfiguration?
-    let filter: String?
+    let filters: [String]
+    let skipFilters: [String]
     let buildTimeout: Double
     let testTimeout: Double
     let isAdaptiveTimeout: Bool
@@ -751,8 +752,30 @@ struct Backend: Sendable {
     let escalations: EscalationCounter
     let abnormalExitHook: AbnormalExitHookRunner?
     let failedTrialHook: FailedTrialHookRunner?
+    private let resolvedXcodeFilterCache = ResolvedXcodeFilterCache()
 
-    init(swift: String, xcode: XcodeConfiguration?, filter: String?, buildTimeout: Double, testTimeout: Double,
+    private final class ResolvedXcodeFilterCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cached: (resolved: [String], available: [String])?
+        func get() -> (resolved: [String], available: [String])? {
+            lock.lock()
+            defer { lock.unlock() }
+            return cached
+        }
+        func set(resolved: [String], available: [String]) {
+            lock.lock()
+            cached = (resolved, available)
+            lock.unlock()
+        }
+        func clear() {
+            lock.lock()
+            cached = nil
+            lock.unlock()
+        }
+    }
+
+    init(swift: String, xcode: XcodeConfiguration?, filters: [String] = [], skipFilters: [String] = [],
+         filter: String? = nil, buildTimeout: Double, testTimeout: Double,
          isAdaptiveTimeout: Bool = false,
          killGrace: Double = 0, buildJobs: Int, swiftBuildSystem: String?, xcrun: String = "/usr/bin/xcrun",
          buildLog: BuildLogWriter? = nil, heartbeatInterval: Double = 15.0,
@@ -761,7 +784,14 @@ struct Backend: Sendable {
          failedTrialHook: FailedTrialHookRunner? = nil) {
         self.swift = swift
         self.xcode = xcode
-        self.filter = filter
+        if !filters.isEmpty {
+            self.filters = filters
+        } else if let filter {
+            self.filters = [filter]
+        } else {
+            self.filters = []
+        }
+        self.skipFilters = skipFilters
         self.buildTimeout = buildTimeout
         self.testTimeout = testTimeout
         self.isAdaptiveTimeout = isAdaptiveTimeout
@@ -783,6 +813,7 @@ struct Backend: Sendable {
     }
 
     func build(_ lane: Lane, phase: String = "Building", telemetry: Telemetry? = nil) throws -> CommandResult {
+        resolvedXcodeFilterCache.clear()
         let timeout = buildTimeout
         let heartbeat: ProcessHeartbeat? = (telemetry?.hasSink == true && heartbeatInterval > 0) ? ProcessHeartbeat(interval: heartbeatInterval) { elapsed, activity in
             let suffix = activity.map { " — \($0)" } ?? ""
@@ -823,8 +854,13 @@ struct Backend: Sendable {
                     return TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: "Could not build SwiftPM test filter")
                 }
                 args += ["--filter", regex]
-            } else if let filter {
-                args += ["--filter", filter]
+            } else {
+                for filter in filters {
+                    args += ["--filter", filter]
+                }
+            }
+            for skip in skipFilters {
+                args += ["--skip", skip]
             }
             var abnormalReason: String? = nil
             var failedOutcome: String? = "unconfirmed"
@@ -899,8 +935,47 @@ struct Backend: Sendable {
                 return TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: "Could not build Xcode test filter")
             }
             for id in ids { args.append("-only-testing:\(id)") }
-        } else if let filter {
-            args.append("-only-testing:\(filter)")
+        } else if !filters.isEmpty && !skipFilters.isEmpty {
+            // xcodebuild gives -only-testing precedence over -skip-testing, so resolve
+            // the intersection (filters \ skipFilters) against enumerated test identifiers.
+            // Fail closed if enumeration fails or returns empty so skipped tests are never run.
+            let resolvedEntry: (resolved: [String], available: [String], errorDetail: String?)
+            if let cached = resolvedXcodeFilterCache.get() {
+                resolvedEntry = (cached.resolved, cached.available, nil)
+            } else {
+                let enumResult = enumerateXcodeTestsDetailed(config, lane: lane)
+                if let errorDetail = enumResult.errorDetail {
+                    resolvedEntry = ([], [], errorDetail)
+                } else {
+                    let resolved = TestFilter.resolveXcodeFilters(filters: filters, skipFilters: skipFilters, enumerated: enumResult.tests)
+                    resolvedEntry = (resolved, enumResult.tests, nil)
+                    if !enumResult.tests.isEmpty && !resolved.isEmpty {
+                        resolvedXcodeFilterCache.set(resolved: resolved, available: enumResult.tests)
+                    }
+                }
+            }
+            if let errorDetail = resolvedEntry.errorDetail {
+                return TestResult(state: .unconfirmed, inventory: [], failedTests: [],
+                                  detail: "Could not enumerate Xcode tests to safely apply --filter with --skip-filter: \(errorDetail)")
+            }
+            if resolvedEntry.available.isEmpty {
+                return TestResult(state: .unconfirmed, inventory: [], failedTests: [],
+                                  detail: "Xcode test enumeration returned 0 tests; cannot safely apply --filter with --skip-filter.")
+            }
+            if resolvedEntry.resolved.isEmpty {
+                let guidance = XcodeFilterGuidance.message(filters: filters, skipFilters: skipFilters, availableTests: resolvedEntry.available)
+                return TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: guidance)
+            }
+            for id in resolvedEntry.resolved {
+                args.append("-only-testing:\(id)")
+            }
+        } else {
+            for filter in filters {
+                args.append("-only-testing:\(filter)")
+            }
+            for skip in skipFilters {
+                args.append("-skip-testing:\(skip)")
+            }
         }
         var forwarded: [String: String] = [:]
         for (key, value) in environment {
@@ -947,9 +1022,9 @@ struct Backend: Sendable {
                 return TestResult(state: .crashed, inventory: [], failedTests: ["runtime-trap"], detail: withDiag(results.brief))
             }
             var detail = withDiag(results.brief)
-            if zeroTests, let filter, editedFile == nil {
+            if zeroTests, (!filters.isEmpty || !skipFilters.isEmpty), editedFile == nil {
                 let enumerated = enumerateXcodeTests(config, lane: lane)
-                let guidance = XcodeFilterGuidance.message(filter: filter, availableTests: enumerated)
+                let guidance = XcodeFilterGuidance.message(filters: filters, skipFilters: skipFilters, availableTests: enumerated)
                 detail = detail.isEmpty ? guidance : guidance + "\n" + detail
             }
             return TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: detail)
@@ -1000,14 +1075,31 @@ struct Backend: Sendable {
     }
 
     private func enumerateXcodeTests(_ config: XcodeConfiguration, lane: Lane) -> [String] {
+        enumerateXcodeTestsDetailed(config, lane: lane).tests
+    }
+
+    private func enumerateXcodeTestsDetailed(_ config: XcodeConfiguration, lane: Lane) -> (tests: [String], errorDetail: String?) {
         let container = config.container.hasSuffix(".xcworkspace") ? "-workspace" : "-project"
         let args = ["xcodebuild", "test-without-building", container, config.container, "-scheme", config.scheme,
                     "-destination", config.destination, "-derivedDataPath", lane.build.path,
                     "-enumerate-tests", "-test-enumeration-style", "flat", "-test-enumeration-format", "json"]
-        guard let result = try? runner.run(xcrun, args, at: lane.project, timeout: max(60, testTimeout)), result.success else {
-            return []
+        do {
+            let result = try runner.run(xcrun, args, at: lane.project, timeout: max(60, testTimeout))
+            if result.timedOut {
+                return ([], "xcodebuild -enumerate-tests timed out")
+            }
+            guard result.success else {
+                return ([], result.brief.isEmpty ? "xcodebuild -enumerate-tests exited with code \(result.code)" : result.brief)
+            }
+            guard let start = result.output.firstIndex(of: "{"),
+                  let end = result.output.lastIndex(of: "}"),
+                  start <= end else {
+                return ([], "xcodebuild -enumerate-tests returned non-JSON output")
+            }
+            return XcodeFilterGuidance.parseEnumeratedTestsDetailed(result.output)
+        } catch {
+            return ([], String(describing: error))
         }
-        return XcodeFilterGuidance.parseEnumeratedTests(result.output)
     }
 }
 
@@ -1047,6 +1139,25 @@ enum TestFilter {
             }
         }
         return map
+    }
+
+    static func matchesXcodeIdentifier(_ identifier: String, pattern: String) -> Bool {
+        identifier == pattern || identifier.hasPrefix(pattern + "/")
+    }
+
+    static func resolveXcodeFilters(filters: [String], skipFilters: [String], enumerated: [String]) -> [String] {
+        // Keep only leaf identifiers (exclude any parent suite/target that prefixes another enumerated identifier).
+        let leaves = enumerated.filter { candidate in
+            let prefix = candidate + "/"
+            return !enumerated.contains { $0 != candidate && $0.hasPrefix(prefix) }
+        }
+        return leaves.filter { id in
+            let included = filters.isEmpty || filters.contains { matchesXcodeIdentifier(id, pattern: $0) }
+            let excluded = skipFilters.contains { skip in
+                matchesXcodeIdentifier(id, pattern: skip) || skip.hasPrefix(id + "/")
+            }
+            return included && !excluded
+        }
     }
 
     static func xcodeIdentifiers(for tests: [String], filterMap: [String: String] = [:]) -> [String]? {
@@ -1102,20 +1213,43 @@ enum TestFilter {
 
 enum XcodeFilterGuidance {
     static func parseEnumeratedTests(_ output: String) -> [String] {
-        guard let start = output.firstIndex(of: "{"), let end = output.lastIndex(of: "}") else {
-            return []
+        parseEnumeratedTestsDetailed(output).tests
+    }
+
+    static func parseEnumeratedTestsDetailed(_ output: String) -> (tests: [String], errorDetail: String?) {
+        guard let start = output.firstIndex(of: "{"),
+              let end = output.lastIndex(of: "}"),
+              start <= end else {
+            return ([], "xcodebuild -enumerate-tests returned non-JSON output")
         }
         guard let object = try? JSONSerialization.jsonObject(with: Data(output[start...end].utf8)) else {
-            return []
+            return ([], "xcodebuild -enumerate-tests returned invalid JSON")
+        }
+        if let root = object as? [String: Any],
+           let errors = root["errors"] as? [Any],
+           !errors.isEmpty {
+            return ([], "xcodebuild -enumerate-tests reported \(errors.count) enumeration error(s)")
         }
         var found: [String] = []
         var seen: Set<String> = []
+        let childContainerKeys = ["values", "enabledTests", "tests", "children", "testPlanConfigurations"]
         func walk(_ node: Any) {
             if let dict = node as? [String: Any] {
-                if let id = dict["identifier"] as? String, id.contains("/"), seen.insert(id).inserted {
+                var hasNestedChildren = false
+                for key in childContainerKeys {
+                    if let arr = dict[key] as? [Any], !arr.isEmpty {
+                        hasNestedChildren = true
+                    } else if dict[key] is [String: Any] {
+                        hasNestedChildren = true
+                    }
+                }
+                if !hasNestedChildren,
+                   let id = dict["identifier"] as? String,
+                   id.contains("/"),
+                   seen.insert(id).inserted {
                     found.append(id)
                 }
-                for key in ["values", "enabledTests", "tests", "children", "testPlanConfigurations"] {
+                for key in childContainerKeys {
                     if let child = dict[key] { walk(child) }
                 }
             } else if let array = node as? [Any] {
@@ -1123,17 +1257,37 @@ enum XcodeFilterGuidance {
             }
         }
         walk(object)
-        return found.sorted()
+        return (found.sorted(), nil)
     }
 
     static func message(filter: String, availableTests: [String], limit: Int = 10) -> String {
-        var lines = ["Filter '\(filter)' matched 0 tests."]
-        let segments = filter.split(separator: "/", omittingEmptySubsequences: false)
-        if segments.count >= 3, let last = segments.last, !last.isEmpty, !last.hasSuffix(")") {
-            lines.append("For Swift Testing methods in xcodebuild -only-testing, include parentheses such as '\(filter)()' or '\(filter)(_:)' (XCTest methods omit parentheses).")
+        message(filters: [filter], skipFilters: [], availableTests: availableTests, limit: limit)
+    }
+
+    static func message(filters: [String], skipFilters: [String] = [], availableTests: [String], limit: Int = 10) -> String {
+        var lines: [String] = []
+        let skipNote = skipFilters.isEmpty ? "" : " (excluding \(skipFilters.map { "'\($0)'" }.joined(separator: ", ")))"
+        if filters.isEmpty {
+            if !skipFilters.isEmpty {
+                lines.append("Skip filter\(skipFilters.count == 1 ? "" : "s") \(skipFilters.map { "'\($0)'" }.joined(separator: ", ")) excluded all tests.")
+            } else {
+                lines.append("Matched 0 tests.")
+            }
+        } else if filters.count == 1 {
+            lines.append("Filter '\(filters[0])'\(skipNote) matched 0 tests.")
+        } else {
+            lines.append("Filters \(filters.map { "'\($0)'" }.joined(separator: ", "))\(skipNote) matched 0 tests.")
+        }
+        if let missingParens = filters.first(where: { filter in
+            let segments = filter.split(separator: "/", omittingEmptySubsequences: false)
+            return segments.count >= 3 && segments.last.map { !$0.isEmpty && !$0.hasSuffix(")") } == true
+        }) {
+            lines.append("For Swift Testing methods in xcodebuild -only-testing, include parentheses such as '\(missingParens)()' or '\(missingParens)(_:)' (XCTest methods omit parentheses).")
         }
         if !availableTests.isEmpty {
-            let ranked = rankCandidates(filter: filter, available: availableTests)
+            let ranked = filters.isEmpty
+                ? availableTests.sorted()
+                : rankCandidates(filters: filters, available: availableTests)
             let sample = ranked.prefix(limit)
             let suffix = ranked.count > limit ? " (+\(ranked.count - limit) more)" : ""
             lines.append("Available test identifiers: " + sample.joined(separator: ", ") + suffix)
@@ -1141,11 +1295,11 @@ enum XcodeFilterGuidance {
         return lines.joined(separator: " ")
     }
 
-    private static func rankCandidates(filter: String, available: [String]) -> [String] {
-        let lowerFilter = filter.lowercased()
-        let prefix = filter.split(separator: "/").dropLast().joined(separator: "/")
-        let target = filter.split(separator: "/").first.map(String.init) ?? ""
-        func score(_ id: String) -> Int {
+    private static func rankCandidates(filters: [String], available: [String]) -> [String] {
+        func score(_ id: String, for filter: String) -> Int {
+            let lowerFilter = filter.lowercased()
+            let prefix = filter.split(separator: "/").dropLast().joined(separator: "/")
+            let target = filter.split(separator: "/").first.map(String.init) ?? ""
             if id.hasPrefix(filter + "(") { return 0 }
             if id.lowercased().hasPrefix(lowerFilter + "(") { return 1 }
             if !prefix.isEmpty && id.hasPrefix(prefix + "/") { return 2 }
@@ -1154,7 +1308,8 @@ enum XcodeFilterGuidance {
             return 5
         }
         return available.sorted { a, b in
-            let sa = score(a), sb = score(b)
+            let sa = filters.map { score(a, for: $0) }.min() ?? 5
+            let sb = filters.map { score(b, for: $0) }.min() ?? 5
             return sa != sb ? sa < sb : a < b
         }
     }

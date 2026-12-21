@@ -17,7 +17,12 @@ public struct ProjectConfig: Sendable, Equatable {
     public var excludes: [String]?
     public var rules: [String]?
     public var excludedRules: [String]?
-    public var filter: String?
+    public var filters: [String]?
+    public var skipFilters: [String]?
+    public var filter: String? {
+        get { filters?.first }
+        set { filters = newValue.map { [$0] } }
+    }
     public var swift: String?
     public var swiftBuildSystem: String?
     public var workspaceRoot: String?
@@ -78,7 +83,8 @@ public struct ProjectConfig: Sendable, Equatable {
         if let v = overlay.excludes { merged.excludes = v }
         if let v = overlay.rules { merged.rules = v }
         if let v = overlay.excludedRules { merged.excludedRules = v }
-        if let v = overlay.filter { merged.filter = v }
+        if let v = overlay.filters { merged.filters = v }
+        if let v = overlay.skipFilters { merged.skipFilters = v }
         if let v = overlay.swift { merged.swift = v }
         if let v = overlay.swiftBuildSystem { merged.swiftBuildSystem = v }
         if let v = overlay.workspaceRoot { merged.workspaceRoot = v }
@@ -205,6 +211,21 @@ public struct ProjectConfig: Sendable, Equatable {
             guard let arr = val as? [Any] else { throw TMTError("Config key '\(key)' expects an array of strings") }
             return try arr.map { try string($0, key) }
         }
+        func nonEmptyStringOrArray(_ val: Any, _ key: String) throws -> [String] {
+            if let s = val as? String {
+                let checked = try validateString(s, key: key)
+                guard !checked.isEmpty else { throw TMTError("Config key '\(key)' cannot be empty") }
+                return [checked]
+            }
+            if let arr = val as? [Any] {
+                return try arr.map { item in
+                    let checked = try string(item, key)
+                    guard !checked.isEmpty else { throw TMTError("Config key '\(key)' cannot contain an empty string") }
+                    return checked
+                }
+            }
+            throw TMTError("Config key '\(key)' expects a string or an array of strings")
+        }
         func intVal(_ val: Any, _ key: String) throws -> Int {
             guard !isJSONBool(val) else { throw TMTError("Config key '\(key)' expects an integer") }
             if let n = val as? Int { return n }
@@ -240,7 +261,8 @@ public struct ProjectConfig: Sendable, Equatable {
                 let excluded = try stringArray(value, key)
                 try Scanner.validateRules(excluded, allowExcludeOnly: true)
                 config.excludedRules = excluded
-            case "filter": config.filter = try string(value, key)
+            case "filter": config.filters = try nonEmptyStringOrArray(value, key)
+            case "skip_filter": config.skipFilters = try nonEmptyStringOrArray(value, key)
             case "swift":
                 guard section != "xcode" else {
                     throw TMTError("Config key 'swift' is not valid inside [xcode]")

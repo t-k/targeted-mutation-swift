@@ -319,7 +319,11 @@ final class Journal: @unchecked Sendable {
         var optionHashes = [configuration.project.path, String(reflecting: configuration.xcode), configuration.swift,
                             configuration.swiftBuildSystem ?? ""]
         if includeTestFilter {
-            optionHashes += [configuration.filter ?? "", String(configuration.sourceOnly), String(configuration.audit),
+            let filterKey = "filters:\(configuration.filters.count):" +
+                configuration.filters.map { "\($0.utf8.count):\($0)" }.joined(separator: ",")
+            let skipFilterKey = "skip_filters:\(configuration.skipFilters.count):" +
+                configuration.skipFilters.map { "\($0.utf8.count):\($0)" }.joined(separator: ",")
+            optionHashes += [filterKey, skipFilterKey, String(configuration.sourceOnly), String(configuration.audit),
                              String(configuration.auditIgnores),
                              configuration.afterAbnormalExit ?? "", configuration.afterFailedTrial ?? "",
                              String(configuration.deterministic), String(configuration.perTestReachability),

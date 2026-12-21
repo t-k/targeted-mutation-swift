@@ -12,6 +12,8 @@ final class Telemetry: @unchecked Sendable {
     private var completed: Set<String> = []
     private var total = 0
     private var evaluatedCount = 0
+    private var timeoutCount = 0
+    private var timeoutSeconds: Double = 0
     private var selectionStarted: ContinuousClock.Instant?
     private var evaluationStarted: ContinuousClock.Instant?
     private var lastMessage: ContinuousClock.Instant?
@@ -33,6 +35,8 @@ final class Telemetry: @unchecked Sendable {
         defer { lock.unlock() }
         total = count
         evaluatedCount = 0
+        timeoutCount = 0
+        timeoutSeconds = 0
         selectionStarted = ContinuousClock.now
         evaluationStarted = nil
         sink("Selected \(count) candidates, \(resumed) resumed")
@@ -74,10 +78,19 @@ final class Telemetry: @unchecked Sendable {
         defer { lock.unlock() }
         guard completed.insert(finding.candidate.id).inserted else { return }
         if countedForETA { evaluatedCount += 1 }
+        let elapsedSeconds = started.map { Self.seconds($0.duration(to: now)) }
+        let isTimeout = finding.status == .timeout ||
+            ((finding.status == .killed || finding.status == .suppressed) && finding.failedTests == ["timeout"])
+        if isTimeout && countedForETA && finding.reusedFrom == nil {
+            timeoutCount += 1
+            if let elapsedSeconds, elapsedSeconds.isFinite, elapsedSeconds >= 0 {
+                timeoutSeconds += elapsedSeconds
+            }
+        }
         if completed.count < total, let lastMessage, lastMessage.duration(to: now) < .seconds(1) { return }
         lastMessage = now
         let candidate = finding.candidate
-        let duration = started.map { String(format: " in %.3fs", Self.seconds($0.duration(to: now))) } ?? ""
+        let duration = elapsedSeconds.map { String(format: " in %.3fs", $0) } ?? ""
         var etaText = ""
         let remaining = max(0, total - completed.count)
         if remaining > 0, evaluatedCount > 0, let origin = evaluationStarted ?? selectionStarted {
@@ -87,7 +100,8 @@ final class Telemetry: @unchecked Sendable {
                 etaText = " ETA \(Self.formatETA(eta))"
             }
         }
-        sink("Completed \(completed.count)/\(total) \(finding.status.rawValue) \(candidate.file):\(candidate.line) [\(candidate.id)]\(duration)\(etaText)")
+        let timeoutText = timeoutCount > 0 ? " (timeouts: \(timeoutCount), \(Self.formatInitialETA(timeoutSeconds)))" : ""
+        sink("Completed \(completed.count)/\(total) \(finding.status.rawValue) \(candidate.file):\(candidate.line) [\(candidate.id)]\(duration)\(etaText)\(timeoutText)")
     }
 
     static func formatETA(_ seconds: Double) -> String {

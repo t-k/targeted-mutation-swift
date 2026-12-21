@@ -8,7 +8,7 @@ import Glibc
 
 @main
 struct SwiftTMT {
-    static let version = "0.9.7"
+    static let version = "0.9.8"
 
     static func main() {
         Interruptions.install()
@@ -124,10 +124,9 @@ struct SwiftTMT {
             case "--fail-on-empty": try flag(); config.failOnEmpty = true; cliSet.insert("fail_on_empty")
             case "--progress": try flag(); showProgress = true
             case "--filter", "--test":
-                guard !cliSet.contains("filter") else {
-                    throw TMTError("--filter/--test may only be specified once")
-                }
-                config.filter = try value(); cliSet.insert("filter")
+                config.filters.append(try value()); cliSet.insert("filter")
+            case "--skip-filter":
+                config.skipFilters.append(try value()); cliSet.insert("skip_filter")
             case "--swift": config.swift = try value(); cliSet.insert("swift")
             case "--swift-build-system":
                 let selected = try value()
@@ -218,7 +217,8 @@ struct SwiftTMT {
             if !cliSet.contains("exclude"), let v = fc.excludes { config.excludes = v }
             if !cliSet.contains("rule"), let v = fc.rules { config.rules = v }
             if !cliSet.contains("exclude_rule"), let v = fc.excludedRules { config.excludedRules = v }
-            if !cliSet.contains("filter"), let v = fc.filter { config.filter = v }
+            if !cliSet.contains("filter"), let v = fc.filters { config.filters = v }
+            if !cliSet.contains("skip_filter"), let v = fc.skipFilters { config.skipFilters = v }
             if !cliSet.contains("swift"), let v = fc.swift { config.swift = v }
             if !cliSet.contains("swift_build_system"), let v = fc.swiftBuildSystem {
                 if isXcode {
@@ -486,7 +486,7 @@ struct SwiftTMT {
         "--audit", "--audit-ignores", "--resume", "--report-only", "--checkpoint-reset-on-mismatch",
         "--since", "--undo-changes", "--include", "--exclude", "--rule", "--exclude-rule", "--candidate",
         "--lines", "--replay-survivors", "--allow-stale-survivors", "--fail-on-empty", "--progress",
-        "--filter", "--test", "--swift", "--swift-build-system", "--workspace-root", "--checkpoint",
+        "--filter", "--test", "--skip-filter", "--swift", "--swift-build-system", "--workspace-root", "--checkpoint",
         "--baseline", "--write-baseline", "--replace-baseline", "--format", "--out", "--emit-todos",
         "--verbose", "-v", "--markdown-summary", "--ignore-likely-equivalent", "--text-out", "--json-out", "--jsonl-out", "--sarif-out", "--markdown-out",
         "--html-out", "--jobs", "-j", "--timeout", "--timeout-as-killed", "--build-timeout", "--kill-grace",
@@ -595,10 +595,11 @@ struct SwiftTMT {
                                       Enable fixed-width Int boundary suggestions from observations
       --audit                          Cross-check shared results with exact source mutants
       --audit-ignores                  Evaluate tmt:ignore-suppressed mutations and warn on killable ones
-      --filter PATTERN, --test PATTERN SwiftPM regex or Xcode test identifier
+      --filter PATTERN, --test PATTERN SwiftPM regex or Xcode test identifier (repeatable)
                                        Xcode examples: Target/Suite/testMethod() (Swift Testing),
                                        Target/Suite/testMethod(_:) (parameterized),
                                        Target/TestCase/testMethod (XCTest)
+      --skip-filter PATTERN            Exclude matching tests (repeatable; SwiftPM --skip / Xcode -skip-testing:)
       --include PATH / --exclude PATH  Select source paths relative to PROJECT (existing files/dirs match literally; otherwise glob)
       --workspace-root PATH            Snapshot this root for workspace-local dependencies
       --xcode PATH --scheme NAME       Use a project-relative .xcodeproj or .xcworkspace

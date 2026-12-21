@@ -29,7 +29,12 @@ public struct Configuration: Sendable {
     public var allowStaleSurvivors = false
     public var failOnEmpty = false
     public var lines: [SourceLines] = []
-    public var filter: String?
+    public var filters: [String] = []
+    public var skipFilters: [String] = []
+    public var filter: String? {
+        get { filters.first }
+        set { filters = newValue.map { [$0] } ?? [] }
+    }
     public var since: String?
     public var undoChanges = false
     public var shardIndex = 0
@@ -64,7 +69,8 @@ public struct Configuration: Sendable {
 
     public var isScoped: Bool {
         !lines.isEmpty || !includes.isEmpty || !excludes.isEmpty || !rules.isEmpty || !excludedRules.isEmpty ||
-            since != nil || !selectedIDs.isEmpty || replayIDs != nil || shardCount > 1 || filter != nil
+            since != nil || !selectedIDs.isEmpty || replayIDs != nil || shardCount > 1 ||
+            !filters.isEmpty || !skipFilters.isEmpty
     }
 }
 
@@ -78,7 +84,27 @@ public enum Campaign {
         return (detailed.candidates, detailed.warnings)
     }
 
+    private static func validateTestFilters(_ config: Configuration) throws {
+        for filter in config.filters {
+            if filter.isEmpty {
+                throw TMTError("Test filter cannot be empty")
+            }
+            if filter.utf8.contains(0) {
+                throw TMTError("Test filter cannot contain a NUL character")
+            }
+        }
+        for skip in config.skipFilters {
+            if skip.isEmpty {
+                throw TMTError("Skip filter cannot be empty")
+            }
+            if skip.utf8.contains(0) {
+                throw TMTError("Skip filter cannot contain a NUL character")
+            }
+        }
+    }
+
     public static func previewDetails(_ config: Configuration) throws -> (candidates: [Candidate], warnings: [String], emptyScopeReason: String?) {
+        try validateTestFilters(config)
         let planned = try plan(config, checkout: config.project.resolvingSymlinksInPath().standardizedFileURL)
         return (planned.candidates, planned.warnings, planned.emptyScopeReason)
     }
@@ -135,6 +161,7 @@ public enum Campaign {
     }
 
     public static func run(_ config: Configuration, progress: (@Sendable (String) -> Void)? = nil) throws -> Report {
+        try validateTestFilters(config)
         let started = ContinuousClock.now
         let telemetry = Telemetry(progress)
         telemetry.phase("Creating workspace snapshot")
@@ -548,7 +575,8 @@ public enum Campaign {
                                 capabilities: Self.capabilities(for: config))
             return TMTError(message, report: report)
         }
-        var backend = Backend(swift: config.swift, xcode: config.xcode, filter: config.filter, buildTimeout: config.buildTimeout,
+        var backend = Backend(swift: config.swift, xcode: config.xcode, filters: config.filters, skipFilters: config.skipFilters,
+                              buildTimeout: config.buildTimeout,
                               testTimeout: initialTimeout, killGrace: config.killGrace,
                               buildJobs: max(1, min(config.jobs, 8)), swiftBuildSystem: config.swiftBuildSystem,
                               xcrun: config.xcrun, buildLog: buildLogWriter, heartbeatInterval: config.buildProgressInterval,
@@ -674,7 +702,7 @@ public enum Campaign {
             }
             if config.timeout == nil {
                 let adaptive = max(10.0, min(120.0, 5.0 + 5.0 * lastBaselineTestSeconds))
-                backend = Backend(swift: backend.swift, xcode: backend.xcode, filter: backend.filter,
+                backend = Backend(swift: backend.swift, xcode: backend.xcode, filters: backend.filters, skipFilters: backend.skipFilters,
                                   buildTimeout: backend.buildTimeout, testTimeout: adaptive,
                                   isAdaptiveTimeout: true, killGrace: backend.killGrace,
                                   buildJobs: backend.buildJobs, swiftBuildSystem: backend.swiftBuildSystem,
@@ -1147,7 +1175,7 @@ public enum Campaign {
             let preliminary = byID
             let reasons = sourceReasons
             let ownerAliases = aliasesByOwner
-            let oracleBackend = Backend(swift: backend.swift, xcode: backend.xcode, filter: backend.filter,
+            let oracleBackend = Backend(swift: backend.swift, xcode: backend.xcode, filters: backend.filters, skipFilters: backend.skipFilters,
                                         buildTimeout: backend.buildTimeout, testTimeout: backend.testTimeout,
                                         isAdaptiveTimeout: backend.isAdaptiveTimeout,
                                         killGrace: backend.killGrace,

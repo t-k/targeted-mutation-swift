@@ -500,13 +500,19 @@ private func v095LocateBuiltCLIBinary() -> URL? {
     return candidates.first { fm.isExecutableFile(atPath: $0.path) }
 }
 
-@Test func cliRejectsDuplicateFilterAndHandlesClosedPipeWithoutSigpipeCrash() throws {
+@Test func cliAcceptsRepeatableFilterAndHandlesClosedPipeWithoutSigpipeCrash() throws {
     let bin = try #require(v095LocateBuiltCLIBinary(), "Built targeted-mutation-swift CLI binary must exist")
 
-    // 1. Duplicate --filter / --test is rejected with exit 1.
-    let dup = try ProcessRunner().run(bin.path, ["list", ".", "--filter", "A", "--test", "B"], at: FileManager.default.temporaryDirectory, timeout: 15)
-    #expect(dup.code == 1)
-    #expect(dup.output.contains("--filter/--test may only be specified once"))
+    // 1. Repeatable --filter / --test and --skip-filter are accepted (not rejected as duplicates).
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("tmt-cli-filter-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root.appendingPathComponent("Sources"), withIntermediateDirectories: true)
+    try "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"Demo\")\n"
+        .write(to: root.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
+    try "func f(_ x: Int) -> Bool { x >= 1 }\n".write(to: root.appendingPathComponent("Sources/A.swift"), atomically: true, encoding: .utf8)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let multi = try ProcessRunner().run(bin.path, ["list", root.path, "--filter", "A", "--test", "B", "--skip-filter", "C"], at: root, timeout: 15)
+    #expect(multi.code == 0, "Unexpected CLI failure: \(multi.output)")
+    #expect(!multi.output.contains("may only be specified once"))
 
     // 2. Writing to closed stdout AND closed stderr returns exit 1 (neither SIGPIPE 141 nor NSException crash).
     let pyScript = """

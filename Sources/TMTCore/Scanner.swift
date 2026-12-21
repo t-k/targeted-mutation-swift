@@ -1647,8 +1647,101 @@ private final class Catalogue: SyntaxVisitor {
     }
 
     override func visit(_ node: ContinueStmtSyntax) -> SyntaxVisitorContinueKind {
-        if full, node.label == nil { append(node.continueKeyword, rule: "loop-control", after: "break") }
+        if full, node.label == nil {
+            switch switchContinueEquivalence(for: node) {
+            case .notEquivalent:
+                append(node.continueKeyword, rule: "loop-control", after: "break")
+            case .equivalentInLabeledLoop(let label):
+                append(node.continueKeyword, rule: "loop-control", after: "break \(label)")
+            case .equivalentInUnlabeledLoop:
+                break
+            }
+        }
         return .visitChildren
+    }
+
+    private enum SwitchContinueEquivalence {
+        case notEquivalent
+        case equivalentInUnlabeledLoop
+        case equivalentInLabeledLoop(String)
+    }
+
+    private func switchContinueEquivalence(for node: ContinueStmtSyntax) -> SwitchContinueEquivalence {
+        var cursor: Syntax? = node.parent
+        var enclosingSwitch: SwitchExprSyntax?
+        while let current = cursor {
+            if current.is(ForStmtSyntax.self) || current.is(WhileStmtSyntax.self) || current.is(RepeatStmtSyntax.self) {
+                return .notEquivalent
+            }
+            if current.is(DeferStmtSyntax.self) || current.is(FunctionDeclSyntax.self) ||
+               current.is(ClosureExprSyntax.self) || current.is(AccessorDeclSyntax.self) ||
+               current.is(InitializerDeclSyntax.self) || current.is(DeinitializerDeclSyntax.self) ||
+               current.is(SubscriptDeclSyntax.self) {
+                return .notEquivalent
+            }
+            if let sw = current.as(SwitchExprSyntax.self) {
+                enclosingSwitch = sw
+                break
+            }
+            cursor = current.parent
+        }
+        guard let switchExpr = enclosingSwitch else { return .notEquivalent }
+
+        var current = Syntax(switchExpr)
+        while let parent = current.parent {
+            if parent.is(ExpressionStmtSyntax.self) || parent.is(LabeledStmtSyntax.self) {
+                current = parent
+                continue
+            }
+            if let item = parent.as(CodeBlockItemSyntax.self),
+               let list = item.parent?.as(CodeBlockItemListSyntax.self) {
+                guard list.last?.id == item.id else { return .notEquivalent }
+                current = Syntax(list)
+                continue
+            }
+            if parent.is(CodeBlockSyntax.self) {
+                guard let blockOwner = parent.parent else { return .notEquivalent }
+                if blockOwner.is(ForStmtSyntax.self) || blockOwner.is(WhileStmtSyntax.self) || blockOwner.is(RepeatStmtSyntax.self) {
+                    if let labeled = blockOwner.parent?.as(LabeledStmtSyntax.self) {
+                        let name = labeled.label.trimmedDescription
+                        return name.isEmpty ? .equivalentInUnlabeledLoop : .equivalentInLabeledLoop(name)
+                    }
+                    return .equivalentInUnlabeledLoop
+                }
+                if blockOwner.is(IfExprSyntax.self) || blockOwner.is(DoStmtSyntax.self) {
+                    current = blockOwner
+                    continue
+                }
+                if let catchClause = blockOwner.as(CatchClauseSyntax.self),
+                   let catchList = catchClause.parent?.as(CatchClauseListSyntax.self),
+                   let doStmt = catchList.parent?.as(DoStmtSyntax.self) {
+                    current = Syntax(doStmt)
+                    continue
+                }
+                return .notEquivalent
+            }
+            if parent.is(IfExprSyntax.self) {
+                current = parent
+                continue
+            }
+            if let switchCase = parent.as(SwitchCaseSyntax.self),
+               switchCase.statements.id == current.id {
+                current = parent
+                continue
+            }
+            if parent.is(SwitchCaseListSyntax.self) || parent.is(SwitchExprSyntax.self) {
+                current = parent
+                continue
+            }
+            if let clause = parent.as(IfConfigClauseSyntax.self),
+               let clauseList = clause.parent?.as(IfConfigClauseListSyntax.self),
+               let ifConfig = clauseList.parent?.as(IfConfigDeclSyntax.self) {
+                current = Syntax(ifConfig)
+                continue
+            }
+            return .notEquivalent
+        }
+        return .notEquivalent
     }
 }
 
