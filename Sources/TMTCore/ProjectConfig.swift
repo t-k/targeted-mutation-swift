@@ -30,6 +30,8 @@ public struct ProjectConfig: Sendable, Equatable {
     public var scheme: String?
     public var destination: String?
     public var jobs: Int?
+    public var workers: Int?
+    public var skipSiblings: SiblingSkipMode?
     public var timeout: Double?
     public var timeoutAsKilled: Bool?
     public var buildTimeout: Double?
@@ -92,6 +94,8 @@ public struct ProjectConfig: Sendable, Equatable {
         if let v = overlay.scheme { merged.scheme = v }
         if let v = overlay.destination { merged.destination = v }
         if let v = overlay.jobs { merged.jobs = v }
+        if let v = overlay.workers { merged.workers = v }
+        if let v = overlay.skipSiblings { merged.skipSiblings = v }
         if let v = overlay.timeout { merged.timeout = v }
         if let v = overlay.timeoutAsKilled { merged.timeoutAsKilled = v }
         if let v = overlay.buildTimeout { merged.buildTimeout = v }
@@ -305,6 +309,16 @@ public struct ProjectConfig: Sendable, Equatable {
                 let n = try intVal(value, key)
                 guard (1...64).contains(n) else { throw TMTError("Config key 'jobs' must be between 1 and 64") }
                 config.jobs = n
+            case "workers":
+                let n = try intVal(value, key)
+                guard (1...16).contains(n) else { throw TMTError("Config key 'workers' must be between 1 and 16") }
+                config.workers = n
+            case "skip_siblings":
+                let raw = try string(value, key)
+                guard let parsed = SiblingSkipMode(rawValue: raw) else {
+                    throw TMTError("Config key 'skip_siblings' expects off, expression, or statement")
+                }
+                config.skipSiblings = parsed
             case "timeout":
                 let t = try doubleVal(value, key)
                 guard t.isFinite, t > 0, t <= 86_400 else { throw TMTError("Config key 'timeout' expects seconds in (0, 86400]") }

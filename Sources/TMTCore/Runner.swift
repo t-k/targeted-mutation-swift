@@ -1381,4 +1381,25 @@ enum BuildClassifier {
         }
         return matched
     }
+
+    static func failedLines(in output: String, projectRoot: URL, candidates: Set<String>) -> [String: Set<Int>] {
+        let prefixes = pathPrefixes(for: projectRoot)
+        var matched: [String: Set<Int>] = [:]
+        for rawLine in output.split(whereSeparator: \.isNewline) where rawLine.contains(": error:") {
+            let line = String(rawLine)
+            for file in candidates {
+                for prefix in prefixes {
+                    let needle = prefix + file + ":"
+                    guard let range = line.range(of: needle) else { continue }
+                    let rest = line[range.upperBound...]
+                    let digits = rest.prefix { $0.isNumber }
+                    if let lineNumber = Int(digits), lineNumber > 0 {
+                        matched[file, default: []].insert(lineNumber)
+                    }
+                    break
+                }
+            }
+        }
+        return matched
+    }
 }

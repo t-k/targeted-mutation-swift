@@ -661,6 +661,10 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
           printf '%s\\n' "Test Case '-[DemoTests testFirst]' failed (0.001 seconds)." \\
             "Test Suite 'All tests' failed at 2026-11-30." "Executed 1 test, with 1 failure (0 unexpected) in 0.001 seconds"
           exit 1
+        elif grep -q "public func first() -> Bool { return false }" Sources/Demo/Demo.swift 2>/dev/null; then
+          printf '%s\\n' "Test Case '-[DemoTests testFirst]' failed (0.001 seconds)." \\
+            "Test Suite 'All tests' failed at 2026-11-30." "Executed 1 test, with 1 failure (0 unexpected) in 0.001 seconds"
+          exit 1
         else
           printf '%s\\n' "Test Case '-[DemoTests testFirst]' passed (0.001 seconds)." \\
             "Test Suite 'All tests' passed at 2026-11-30." "Executed 1 test, with 0 failures (0 unexpected) in 0.001 seconds"

@@ -27,7 +27,9 @@ import Testing
     let items = try Scanner.scan(file: "A.swift", source: source, full: true)
     #expect(items.contains { $0.rule == "logical-operator" })
     #expect(items.filter { $0.rule == "comparison-boundary" }.count == 3)
-    #expect(items.allSatisfy { $0.schema == nil })
+    #expect(items.filter { $0.line >= 2 }.allSatisfy { $0.schema == nil && $0.schemaIneligibleReason == "if-config" })
+    #expect(items.filter { $0.rule != "integer-literal" }.allSatisfy { $0.schema == nil })
+    #expect(items.filter { $0.line == 1 && $0.rule == "integer-literal" }.allSatisfy { $0.schema?.resolvedKind == .expression })
 }
 
 @Test func ignoresCommentsStringsAndDirectives() throws {
@@ -100,7 +102,9 @@ import Testing
     let condConstants = candidates.filter { $0.line == 3 && $0.rule == "condition-constant" }
     #expect(Set(condConstants.map(\.after)) == ["true", "false"])
     #expect(condConstants.allSatisfy { $0.schema == condition.schema })
-    #expect(candidates.filter { $0.line >= 5 }.allSatisfy { $0.schema == nil })
+    #expect(candidates.filter { $0.line == 5 && $0.rule != "integer-literal" }.allSatisfy { $0.schema == nil })
+    #expect(candidates.filter { $0.line == 6 }.allSatisfy { $0.schema == nil && $0.schemaIneligibleReason == "closure" })
+    #expect(candidates.filter { $0.line == 7 && $0.rule != "integer-literal" }.allSatisfy { $0.schema == nil })
 }
 
 @Test func fullTargetedSchemataCoverPureConditionsTernaryAndNilCoalescingSafely() throws {
@@ -202,7 +206,7 @@ import Testing
     #expect(bool.allSatisfy { $0.schema != nil })
     let division = try #require(candidates.first { $0.line == 3 && $0.rule == "arithmetic-operator" && $0.after == "/" })
     #expect(division.schema == nil)
-    #expect(candidates.filter { $0.line >= 4 }.allSatisfy { $0.schema == nil })
+    #expect(candidates.filter { $0.line >= 4 && $0.rule != "integer-literal" }.allSatisfy { $0.schema == nil })
     #expect(try Scanner.scan(file: "Rules.swift", source: source, full: false).isEmpty)
 }
 

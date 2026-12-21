@@ -55,7 +55,13 @@ public enum Reporting {
                 if let expr = item.expression, !expr.isEmpty {
                     lines.append("  Expression  \(safe(expr))")
                 }
-                if let route = finding.routeReason { lines.append("  Source route  \(safe(route))") }
+                if let route = finding.routeReason {
+                    if route == "no-shared-schema", let reason = item.schemaIneligibleReason, !reason.isEmpty {
+                        lines.append("  Source route  \(safe(route)) (\(safe(reason)))")
+                    } else {
+                        lines.append("  Source route  \(safe(route))")
+                    }
+                }
                 if let detail = finding.detail, !detail.isEmpty { lines.append("  \(safe(String(detail.prefix(500))))") }
                 if let reached = finding.reachedTests, !reached.isEmpty {
                     let sample = reached.prefix(10).map(safe).joined(separator: ", ")
@@ -132,6 +138,13 @@ public enum Reporting {
             if let routes = report.stats.sourceRoutes, !routes.isEmpty {
                 let reasons = routes.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }
                 lines.append("Source routes  " + reasons.joined(separator: " "))
+            }
+            if let ineligible = report.stats.schemaIneligibleReasons, !ineligible.isEmpty {
+                let reasons = ineligible.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }
+                lines.append("Schema ineligible  " + reasons.joined(separator: " "))
+            }
+            if let skipped = report.stats.siblingSkipped, skipped > 0 {
+                lines.append("Sibling skipped \(skipped) (partial evaluation)")
             }
             if let failure = report.stats.baselineFailure {
                 lines.append("Baseline failed: \(safe(failure))")

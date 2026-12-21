@@ -40,6 +40,8 @@ public struct Configuration: Sendable {
     public var shardIndex = 0
     public var shardCount = 1
     public var jobs = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount))
+    public var workers: Int? = nil
+    public var skipSiblings: SiblingSkipMode = .off
     public var timeout: Double? = nil
     public var timeoutAsKilled = false
     public var buildTimeout: Double = 600
@@ -100,6 +102,15 @@ public enum Campaign {
             if skip.utf8.contains(0) {
                 throw TMTError("Skip filter cannot contain a NUL character")
             }
+        }
+        if config.skipSiblings != .off, config.minScore != nil {
+            throw TMTError("--skip-siblings cannot be combined with --min-score because skipped siblings produce a partial evaluation")
+        }
+        if config.skipSiblings != .off, config.audit {
+            throw TMTError("--skip-siblings cannot be combined with --audit")
+        }
+        if let workers = config.workers, !(1...16).contains(workers) {
+            throw TMTError("Set --workers between 1 and 16")
         }
     }
 
@@ -497,7 +508,7 @@ public enum Campaign {
         for item in selection.candidates {
             if let reason = item.suppression, !config.auditIgnores {
                 byID[item.id] = Finding(item, .suppressed, "directive", reason)
-            } else if let restored = journal?.restored[item.id] {
+            } else if let restored = journal?.restored[item.id], restored.evidence != "sibling-survivor" {
                 byID[item.id] = restored
                 stats.resumed += 1
             } else {
@@ -515,7 +526,14 @@ public enum Campaign {
         var owners: [ReplayEdit: String] = [:]
         var aliases: [(candidate: Candidate, owner: String)] = []
         var aliasesByOwner: [String: [Candidate]] = [:]
-        pending = pending.filter { candidate in
+        // Prefer richer non-.expression schemas (comparison/logical/booleanCondition/scalarInt/ternary/nilCoalescing)
+        // over .expression schemas over nil so deduplication preserves operand/boolean observation semantics.
+        let orderedPending = sharesBinary
+            ? (pending.filter { $0.schema != nil && $0.schema?.resolvedKind != .expression }
+                + pending.filter { $0.schema?.resolvedKind == .expression }
+                + pending.filter { $0.schema == nil })
+            : pending
+        pending = orderedPending.filter { candidate in
             let key = ReplayEdit(candidate, usesSchema: sharesBinary, observesIntegers: config.assumeStandardIntegerOperators)
             if let owner = owners[key] {
                 aliases.append((candidate, owner))
@@ -526,6 +544,11 @@ public enum Campaign {
             return true
         }
         var reusedEdits = 0
+        var siblingSkipped = 0
+        let siblingTracker = SiblingTracker(mode: config.skipSiblings, config: config)
+        for (_, finding) in byID {
+            siblingTracker.recordIfSurviving(finding)
+        }
         var sourceReasons: [String: String] = [:]
         for item in pending {
             sourceReasons[item.id] = config.sourceOnly ? "source-only-requested" :
@@ -586,7 +609,19 @@ public enum Campaign {
         var cache: BaselineBuildCache?
         var lastBaselineBuildSeconds: Double = 0
         var lastBaselineTestSeconds: Double = 0
-        defer { withExtendedLifetime(cache) {} }
+        var simPool: SimulatorPool? = nil
+        func cleanupSimulatorPool() {
+            guard let pool = simPool else { return }
+            let remaining = pool.cleanup()
+            if !remaining.isEmpty {
+                appendWarning("Could not delete cloned simulator(s): \(remaining.joined(separator: ", "))")
+            }
+            simPool = nil
+        }
+        defer {
+            cleanupSimulatorPool()
+            withExtendedLifetime(cache) {}
+        }
         if !pending.isEmpty && !Interruptions.requested {
             do {
             var cachedLane: Lane?
@@ -728,11 +763,29 @@ public enum Campaign {
                 }
             }
 
+            func ensureSimulatorPool(workers requestedCount: Int) throws -> SimulatorPool? {
+                guard let xcode = config.xcode, requestedCount > 1 else { return nil }
+                if let existing = simPool, existing.destinations.count >= requestedCount {
+                    return existing
+                }
+                cleanupSimulatorPool()
+                telemetry.phase("Preparing \(requestedCount) Xcode worker destination(s)")
+                let created = try telemetry.measure("simulator-pool-prepare") {
+                    try SimulatorPool.prepare(destination: xcode.destination, workers: requestedCount, xcrun: config.xcrun)
+                }
+                simPool = created
+                return created
+            }
+
             if !config.sourceOnly, pending.contains(where: { $0.schema != nil }) {
                 let shared = control
                 telemetry.phase("Preparing shared test bundle")
-                var variants = try telemetry.measure("shared-prepare") {
-                    try Instrumentation.apply(candidates: pending, sources: selection.sources, to: shared)
+                var applied = try telemetry.measure("shared-prepare") {
+                    try Instrumentation.applyDetailed(candidates: pending, sources: selection.sources, to: shared)
+                }
+                var variants = applied.variants
+                for id in applied.overlappingIDs {
+                    sourceReasons[id] = "overlapping-site"
                 }
                 var xcuiOriginals: [String: String] = [:]
                 if config.xcode != nil, !variants.isEmpty {
@@ -774,6 +827,46 @@ public enum Campaign {
                             build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Retrying shared test bundle", telemetry: telemetry) }
                         }
                     }
+                    var excludedSites: [String: Set<SchemaSite>] = [:]
+                    var sharedCandidatesForWorkers = pending
+                    // Site-level retry: if compiler diagnostics pinpoint lines belonging to specific instrumented sites,
+                    // drop only those sites and keep the rest of the file in the shared bundle.
+                    if !build.success, !build.timedOut, !Interruptions.requested {
+                        let failedLinesByFile = BuildClassifier.failedLines(in: build.output, projectRoot: shared.project, candidates: instrumentedFiles)
+                        var totalSites = 0
+                        for (file, entries) in applied.siteLinesByFile {
+                            totalSites += entries.count
+                            guard let badLines = failedLinesByFile[file], !badLines.isEmpty else { continue }
+                            for entry in entries where badLines.contains(where: { entry.lines.contains($0) }) {
+                                excludedSites[file, default: []].insert(entry.site)
+                            }
+                        }
+                        let excludedSiteCount = excludedSites.values.reduce(0) { $0 + $1.count }
+                        if excludedSiteCount > 0, excludedSiteCount < totalSites {
+                            for path in instrumentedFiles {
+                                guard let source = selection.sources[path] else { throw TMTError("Missing source: \(path)") }
+                                try source.text.write(to: shared.source(path), atomically: true, encoding: .utf8)
+                            }
+                            for (id, variant) in variants {
+                                if let site = variant.candidate.schema, excludedSites[variant.candidate.file]?.contains(site) == true {
+                                    sourceReasons[id] = "shared-build-failed"
+                                }
+                            }
+                            applied = try telemetry.measure("shared-prepare") {
+                                try Instrumentation.applyDetailed(candidates: sharedCandidatesForWorkers, sources: selection.sources, to: shared, excludedSites: excludedSites)
+                            }
+                            variants = applied.variants
+                            for id in applied.overlappingIDs {
+                                sourceReasons[id] = "overlapping-site"
+                            }
+                            instrumentedFiles = Set(variants.values.map { $0.candidate.file })
+                            if !variants.isEmpty {
+                                telemetry.phase("Retrying shared test bundle after excluding \(excludedSiteCount) failing site(s)")
+                                stats.builds += 1
+                                build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Retrying shared test bundle", telemetry: telemetry) }
+                            }
+                        }
+                    }
                     if !build.success, !build.timedOut, !Interruptions.requested, instrumentedFiles.count > 1 {
                         let failing = BuildClassifier.failedFiles(in: build.output, projectRoot: shared.project, candidates: instrumentedFiles)
                         if !failing.isEmpty, failing.count < instrumentedFiles.count {
@@ -784,9 +877,13 @@ public enum Campaign {
                             for (id, variant) in variants where failing.contains(variant.candidate.file) {
                                 sourceReasons[id] = "shared-build-failed"
                             }
-                            let repairedCandidates = pending.filter { !failing.contains($0.file) }
-                            variants = try telemetry.measure("shared-prepare") {
-                                try Instrumentation.apply(candidates: repairedCandidates, sources: selection.sources, to: shared)
+                            sharedCandidatesForWorkers = sharedCandidatesForWorkers.filter { !failing.contains($0.file) }
+                            applied = try telemetry.measure("shared-prepare") {
+                                try Instrumentation.applyDetailed(candidates: sharedCandidatesForWorkers, sources: selection.sources, to: shared, excludedSites: excludedSites)
+                            }
+                            variants = applied.variants
+                            for id in applied.overlappingIDs {
+                                sourceReasons[id] = "overlapping-site"
                             }
                             instrumentedFiles = Set(variants.values.map { $0.candidate.file })
                             if !variants.isEmpty {
@@ -898,19 +995,31 @@ public enum Campaign {
                             let direct: DirectSwiftTests? = config.xcode == nil ? (try? telemetry.measure("direct-validation") {
                                 try DirectSwiftTests.validated(backend: backend, lane: shared, expected: normalInventory)
                             }) : nil
-                            let sharedCount = pending.reduce(0) { $0 + (variants[$1.id] != nil ? 1 : 0) }
+                            let sharedItems = pending.filter { variants[$0.id] != nil }
+                            let nonSharedItems = pending.filter { variants[$0.id] == nil }
+                            let sharedCount = sharedItems.count
+                            let sharedWorkerCount: Int
+                            if !config.audit, let requested = config.workers, requested > 1, sharedCount > 1 {
+                                sharedWorkerCount = min(requested, sharedCount)
+                            } else {
+                                sharedWorkerCount = 1
+                            }
+                            let sharedPool = sharedWorkerCount > 1 ? try ensureSimulatorPool(workers: sharedWorkerCount) : nil
                             let sharedPerCandidate = controlElapsed > 0 ? controlElapsed : lastBaselineTestSeconds
                             telemetry.beginEvaluation(mode: "shared", candidates: sharedCount,
-                                                      perCandidateSeconds: sharedPerCandidate, parallelism: 1)
-                            var fallback: [Candidate] = []
-                            var semanticCache: [CanonicalComparison: (ownerID: String, finding: Finding)] = [:]
-                            var semanticReused = 0
-                            func classifySurvivor(_ item: Candidate, variant: Variant, evidence: Observations,
-                                                  inventory: [String], reachedTests: [String]?) -> Finding {
+                                                      perCandidateSeconds: sharedPerCandidate, parallelism: sharedWorkerCount)
+                            let frozenObservations = observations
+                            let frozenVariants = variants
+                            let frozenReachedBySite = reachedBySite
+                            let frozenActiveTests = activeTests
+                            let frozenNormalInventory = normalInventory
+                            let frozenXcodeFilterMap = xcodeFilterMap
+                            let frozenAliasesByOwner = aliasesByOwner
+                            let classifySurvivor: @Sendable (Candidate, Variant, Observations, [String], [String]?) -> Finding = { item, variant, evidence, inventory, reachedTests in
                                 var status: Verdict = .survivor
                                 var replayGapDetail: String?
                                 let replayDecision = Observation.evaluate(
-                                    candidate: item, siteKey: variant.site, observations: observations,
+                                    candidate: item, siteKey: variant.site, observations: frozenObservations,
                                     assumeStandardIntegerOperators: config.assumeStandardIntegerOperators,
                                     replayFallback: true
                                 )
@@ -918,13 +1027,13 @@ public enum Campaign {
                                     status = .inputGap
                                     replayGapDetail = gapDetail
                                 } else if evidence.diverged(variant.site) ||
-                                          (!observations.results(variant.site).isEmpty && !evidence.results(variant.site).isEmpty &&
-                                           observations.results(variant.site) != evidence.results(variant.site)) {
+                                          (!frozenObservations.results(variant.site).isEmpty && !evidence.results(variant.site).isEmpty &&
+                                           frozenObservations.results(variant.site) != evidence.results(variant.site)) {
                                     status = .assertionGap
                                 }
                                 let detail: String?
                                 if status == .assertionGap {
-                                    detail = assertionDetail(baseline: observations.results(variant.site),
+                                    detail = assertionDetail(baseline: frozenObservations.results(variant.site),
                                                              mutated: evidence.results(variant.site),
                                                              diverged: evidence.diverged(variant.site),
                                                              inventory: inventory,
@@ -937,194 +1046,287 @@ public enum Campaign {
                                 }
                                 return Finding(item, status, "replayed", detail, reachedTests: reachedTests)
                             }
-                            for item in pending {
-                                guard !Interruptions.requested, let variant = variants[item.id] else {
-                                    fallback.append(item); continue
-                                }
-                                let candidateStarted = ContinuousClock.now
-                                let finding: Finding?
-                                let siteReachedTests = reachedBySite?[variant.site]
-                                let canonical: CanonicalComparison?
-                                if config.deterministic, !config.audit, config.assumeStandardIntegerOperators,
-                                   item.schema?.staticIntComparison == true,
-                                   !observations.integer(variant.site).isEmpty, !observations.hasNonInt(variant.site) {
-                                    canonical = Observation.canonicalComparison(for: item, siteKey: variant.site)
+                            let sharedState = SharedReplayState(initialFallback: nonSharedItems)
+                            var workerLanes: [Lane] = [shared]
+                            var workerBackends: [Backend] = [backend]
+                            var workerTraceServers: [TraceServer?] = [traceServer]
+                            var workerDirects: [DirectSwiftTests?] = [direct]
+                            var extraTraceServers: [TraceServer] = []
+                            if sharedWorkerCount > 1 {
+                                let baseBackend0: Backend
+                                if let xc = config.xcode {
+                                    let dest0 = sharedPool?.destinations[0] ?? xc.destination
+                                    let xc0 = XcodeConfiguration(container: xc.container, scheme: xc.scheme, destination: dest0)
+                                    baseBackend0 = Backend(swift: backend.swift, xcode: xc0, filters: backend.filters, skipFilters: backend.skipFilters,
+                                                           buildTimeout: backend.buildTimeout, testTimeout: backend.testTimeout,
+                                                           isAdaptiveTimeout: backend.isAdaptiveTimeout, killGrace: backend.killGrace,
+                                                           buildJobs: max(1, config.jobs / sharedWorkerCount), swiftBuildSystem: backend.swiftBuildSystem,
+                                                           xcrun: backend.xcrun, buildLog: backend.buildLog, heartbeatInterval: backend.heartbeatInterval,
+                                                           escalations: escalations, abnormalExitHook: abnormalExitHook, failedTrialHook: failedTrialHook)
                                 } else {
-                                    canonical = nil
+                                    baseBackend0 = backend
                                 }
-                                let decision = Observation.evaluate(
-                                    candidate: item, siteKey: variant.site, observations: observations,
-                                    assumeStandardIntegerOperators: config.assumeStandardIntegerOperators
-                                )
-                                if let canonical, let cached = semanticCache[canonical] {
-                                    finding = Finding(item, cached.finding.status, cached.finding.evidence, cached.finding.detail,
-                                                      failedTests: cached.finding.failedTests, reachedTests: siteReachedTests,
-                                                      routeReason: cached.finding.routeReason, reusedFrom: cached.ownerID)
-                                    semanticReused += 1
-                                } else if config.deterministic, case .inputGap(let detail) = decision {
-                                    finding = Finding(item, .inputGap, "observed", detail, reachedTests: siteReachedTests)
-                                } else if config.deterministic, !observations.events.isEmpty, !observations.reached(variant.site) {
-                                    let isComparison = item.schema?.resolvedKind == .comparison
-                                    let target = isComparison ? "comparison" : "expression"
-                                    finding = Finding(item, .unreached, "observed",
-                                                      "No test reached this \(target) (observed only; not replayed). If this code runs in a child process or without trace inheritance, verify with --conventional or --audit.",
-                                                      reachedTests: [])
-                                } else {
-                                    var resolved: Finding? = nil
-                                    if !config.audit, let reachedList = siteReachedTests, !reachedList.isEmpty, reachedList.count < activeTests.count {
-                                        let narrowTrace = try traceDirectory(in: shared)
-                                        defer { try? FileManager.default.removeItem(at: narrowTrace) }
-                                        let narrowEnv = traceEnvironment(for: narrowTrace, extra: [
-                                            "TMT_SWIFT_RUN_VARIANT": String(variant.selector),
-                                            "TMT_SWIFT_RUN_SITE": variant.site
-                                        ])
-                                        stats.mutationReplays += 1
-                                        stats.narrowedReplays = (stats.narrowedReplays ?? 0) + 1
-                                        var narrowWriteError = false
-                                        let narrowResult: TestResult
-                                        do {
-                                            narrowResult = try telemetry.measure("shared-narrow-replay") {
-                                                defer { narrowWriteError = finishTraceRun() }
-                                                return try backend.test(shared, environment: narrowEnv, onlyTests: reachedList,
-                                                                        xcodeFilterMap: xcodeFilterMap)
-                                            }
-                                        } catch {
-                                            if Interruptions.requested {
-                                                fallback.append(item)
-                                                continue
-                                            }
-                                            throw error
-                                        }
-                                        let narrowEvidence = Observations(path: narrowTrace)
-                                        let narrowActivated = narrowEvidence.activated(variant.selector)
-                                        if !narrowWriteError,
-                                           let narrowVerdict = Assessment.shared(narrowResult, baseline: reachedList,
-                                                                                 activated: narrowActivated, reached: true) {
-                                            if narrowVerdict == .killed {
-                                                resolved = Finding(item, .killed, "replayed", nil,
-                                                                   failedTests: narrowResult.failedTests,
-                                                                   reachedTests: reachedList)
-                                            } else if narrowVerdict == .timeout {
-                                                let detail = Self.formatTimeoutDetail(
-                                                    kind: .test,
-                                                    elapsed: narrowResult.elapsedSeconds,
-                                                    limit: backend.testTimeout,
-                                                    isAdaptive: backend.isAdaptiveTimeout,
-                                                    detail: narrowResult.detail
-                                                )
-                                                if config.timeoutAsKilled {
-                                                    resolved = Finding(item, .killed, "replayed", detail,
-                                                                       failedTests: ["timeout"],
-                                                                       reachedTests: reachedList)
-                                                } else {
-                                                    resolved = Finding(item, .timeout, "replayed", detail,
-                                                                       reachedTests: reachedList)
-                                                }
-                                            } else if narrowVerdict == .survivor, config.deterministic {
-                                                resolved = classifySurvivor(item, variant: variant, evidence: narrowEvidence,
-                                                                            inventory: narrowResult.inventory,
-                                                                            reachedTests: reachedList)
-                                            }
-                                        }
+                                workerBackends = [baseBackend0]
+                                let activeXCUIFiles = Set(xcuiOriginals.keys)
+                                for w in 1..<sharedWorkerCount {
+                                    if Interruptions.requested { break }
+                                    let workerLane = try workspace.makeLane("shared-\(w)")
+                                    _ = try Instrumentation.applyDetailed(candidates: sharedCandidatesForWorkers, sources: selection.sources, to: workerLane, excludedSites: excludedSites)
+                                    if config.xcode != nil, !activeXCUIFiles.isEmpty {
+                                        _ = try XCUIBridge.apply(in: workerLane, compiledFiles: activeXCUIFiles)
                                     }
-                                    if let resolved {
-                                        finding = resolved
-                                    } else {
-                                        let active = try traceDirectory(in: shared)
-                                        defer { try? FileManager.default.removeItem(at: active) }
-                                        let environment = traceEnvironment(for: active, extra: [
-                                            "TMT_SWIFT_RUN_VARIANT": String(variant.selector),
-                                            "TMT_SWIFT_RUN_SITE": variant.site
-                                        ])
-                                        stats.mutationReplays += 1
-                                        var replayWriteError = false
-                                        let result: TestResult
-                                        do {
-                                            if let direct {
-                                                stats.directReplays += 1
-                                                result = try telemetry.measure("shared-replay") {
-                                                    defer { replayWriteError = finishTraceRun() }
-                                                    return try direct.test(environment: environment)
-                                                }
-                                            } else {
-                                                result = try telemetry.measure("shared-replay") {
-                                                    defer { replayWriteError = finishTraceRun() }
-                                                    return try backend.test(shared, environment: environment)
-                                                }
-                                            }
-                                        } catch {
-                                            if Interruptions.requested {
-                                                fallback.append(item)
-                                                continue
-                                            }
-                                            throw error
-                                        }
-                                        let evidence = Observations(path: active)
-                                        let reached = observations.reached(variant.site)
-                                        let activated = evidence.activated(variant.selector)
-                                        if !replayWriteError,
-                                           let verdict = Assessment.shared(result, baseline: normalInventory, activated: activated,
-                                                                           reached: reached || !config.deterministic || observations.events.isEmpty) {
-                                            if verdict == .survivor {
-                                                finding = classifySurvivor(item, variant: variant, evidence: evidence,
-                                                                           inventory: result.inventory,
-                                                                           reachedTests: siteReachedTests)
-                                            } else if verdict == .timeout {
-                                                let detail = Self.formatTimeoutDetail(
-                                                    kind: .test,
-                                                    elapsed: result.elapsedSeconds,
-                                                    limit: backend.testTimeout,
-                                                    isAdaptive: backend.isAdaptiveTimeout,
-                                                    detail: result.detail
-                                                )
-                                                if config.timeoutAsKilled {
-                                                    finding = Finding(item, .killed, "replayed", detail,
-                                                                      failedTests: ["timeout"],
-                                                                      reachedTests: siteReachedTests)
-                                                } else {
-                                                    finding = Finding(item, .timeout, "replayed", detail,
-                                                                      reachedTests: siteReachedTests)
-                                                }
-                                            } else {
-                                                let detail: String? = verdict.incomplete ? result.detail : nil
-                                                finding = Finding(item, verdict, "replayed", detail,
-                                                                  failedTests: result.failedTests,
-                                                                  reachedTests: siteReachedTests)
-                                            }
-                                        } else {
-                                            sourceReasons[item.id] = result.state == .timedOut ? "shared-replay-timeout" :
-                                                (result.state == .passed || result.state == .failed ? "activation-unconfirmed" : "shared-replay-unconfirmed")
-                                            finding = nil
-                                        }
+                                    let workerXcode = config.xcode.map { xc in
+                                        let dest = sharedPool?.destinations[w] ?? xc.destination
+                                        return XcodeConfiguration(container: xc.container, scheme: xc.scheme, destination: dest)
                                     }
+                                    let wb = Backend(swift: backend.swift, xcode: workerXcode, filters: backend.filters, skipFilters: backend.skipFilters,
+                                                     buildTimeout: backend.buildTimeout, testTimeout: backend.testTimeout,
+                                                     isAdaptiveTimeout: backend.isAdaptiveTimeout, killGrace: backend.killGrace,
+                                                     buildJobs: max(1, config.jobs / sharedWorkerCount), swiftBuildSystem: backend.swiftBuildSystem,
+                                                     xcrun: backend.xcrun, buildLog: backend.buildLog, heartbeatInterval: backend.heartbeatInterval,
+                                                     escalations: escalations, abnormalExitHook: abnormalExitHook, failedTrialHook: failedTrialHook)
+                                    stats.builds += 1
+                                    let workerBuild = try telemetry.measure("shared-build") {
+                                        try wb.build(workerLane, phase: "Building shared test bundle (worker \(w + 1))", telemetry: telemetry)
+                                    }
+                                    guard workerBuild.success else { continue }
+                                    let wDirect: DirectSwiftTests? = config.xcode == nil ? (try? telemetry.measure("direct-validation") {
+                                        try DirectSwiftTests.validated(backend: wb, lane: workerLane, expected: normalInventory)
+                                    }) : nil
+                                    let wts: TraceServer? = config.xcode != nil ? try TraceServer() : nil
+                                    if let wts { extraTraceServers.append(wts) }
+                                    workerLanes.append(workerLane)
+                                    workerBackends.append(wb)
+                                    workerTraceServers.append(wts)
+                                    workerDirects.append(wDirect)
                                 }
-                                if let finding {
-                                    if let canonical, !finding.status.incomplete, semanticCache[canonical] == nil {
-                                        semanticCache[canonical] = (item.id, finding)
-                                    }
-                                    byID[item.id] = finding
-                                    if config.audit {
-                                        sourceReasons[item.id] = "source-audit"
-                                        fallback.append(item)
-                                    } else {
-                                        try journal?.record(finding)
-                                        telemetry.complete(progressFinding(finding, config: config), since: candidateStarted)
-                                        if let ownedAliases = aliasesByOwner[item.id] {
-                                            for alias in ownedAliases {
-                                                let replay = Finding(alias, finding.status, finding.evidence, finding.detail,
-                                                                     failedTests: finding.failedTests, reachedTests: finding.reachedTests,
-                                                                     routeReason: finding.routeReason, reusedFrom: item.id)
-                                                byID[alias.id] = replay
-                                                try journal?.record(replay)
-                                                telemetry.complete(progressFinding(replay, config: config))
-                                                reusedEdits += 1
-                                            }
-                                        }
-                                    }
-                                } else { fallback.append(item) }
                             }
-                            if semanticReused > 0 { stats.reusedEdits = (stats.reusedEdits ?? 0) + semanticReused }
-                            pending = fallback
+                            defer {
+                                for ts in extraTraceServers { ts.stop() }
+                            }
+                            let effectiveSharedWorkers = workerLanes.count
+                            let sharedQueue = SiblingGroupQueue(items: sharedItems, mode: config.skipSiblings)
+                            let immutableWorkerLanes = workerLanes
+                            let immutableWorkBackends = workerBackends
+                            let immutableWorkTraceServers = workerTraceServers
+                            let immutableWorkerDirects = workerDirects
+                            DispatchQueue.concurrentPerform(iterations: effectiveSharedWorkers) { worker in
+                                let wLane = immutableWorkerLanes[worker]
+                                let wBackend = immutableWorkBackends[worker]
+                                let wTraceServer = immutableWorkTraceServers[worker]
+                                let wDirect = immutableWorkerDirects[worker]
+                                func wTraceEnv(for directory: URL, extra: [String: String]) -> [String: String] {
+                                    var env = wTraceServer?.beginRun(traceDirectory: directory) ?? ["TMT_SWIFT_RUN_TRACE": directory.path]
+                                    for (k, v) in extra { env[k] = v }
+                                    return env
+                                }
+                                @discardableResult
+                                func wFinishTrace() -> Bool {
+                                    wTraceServer?.endRun() ?? false
+                                }
+                                while let group = sharedQueue.nextGroup() {
+                                    for item in group {
+                                        if sharedState.hasError { break }
+                                        guard !Interruptions.requested, let variant = frozenVariants[item.id] else {
+                                            sharedState.appendFallback(item)
+                                            continue
+                                        }
+                                        let candidateStarted = ContinuousClock.now
+                                        if let skipped = siblingTracker.skippedFinding(for: item) {
+                                            sharedState.recordSkipped(
+                                                item: item, skipped: skipped,
+                                                aliases: frozenAliasesByOwner[item.id],
+                                                journal: journal, telemetry: telemetry,
+                                                config: config, started: candidateStarted
+                                            )
+                                            continue
+                                        }
+                                        let finding: Finding?
+                                        let siteReachedTests = frozenReachedBySite?[variant.site]
+                                        let canonical: CanonicalComparison?
+                                        if config.deterministic, !config.audit, config.assumeStandardIntegerOperators,
+                                           item.schema?.staticIntComparison == true,
+                                           !frozenObservations.integer(variant.site).isEmpty, !frozenObservations.hasNonInt(variant.site) {
+                                            canonical = Observation.canonicalComparison(for: item, siteKey: variant.site)
+                                        } else {
+                                            canonical = nil
+                                        }
+                                        let decision = Observation.evaluate(
+                                            candidate: item, siteKey: variant.site, observations: frozenObservations,
+                                            assumeStandardIntegerOperators: config.assumeStandardIntegerOperators
+                                        )
+                                        if let canonical, let cached = sharedState.cachedSemantic(canonical) {
+                                            finding = Finding(item, cached.finding.status, cached.finding.evidence, cached.finding.detail,
+                                                              failedTests: cached.finding.failedTests, reachedTests: siteReachedTests,
+                                                              routeReason: cached.finding.routeReason, reusedFrom: cached.ownerID)
+                                            sharedState.incrementSemanticReused()
+                                        } else if config.deterministic, case .inputGap(let detail) = decision {
+                                            finding = Finding(item, .inputGap, "observed", detail, reachedTests: siteReachedTests)
+                                        } else if config.deterministic, !frozenObservations.events.isEmpty, !frozenObservations.reached(variant.site) {
+                                            let isComparison = item.schema?.resolvedKind == .comparison
+                                            let target = isComparison ? "comparison" : "expression"
+                                            finding = Finding(item, .unreached, "observed",
+                                                              "No test reached this \(target) (observed only; not replayed). If this code runs in a child process or without trace inheritance, verify with --conventional or --audit.",
+                                                              reachedTests: [])
+                                        } else {
+                                            var resolved: Finding? = nil
+                                            var threwError: Error? = nil
+                                            if !config.audit, let reachedList = siteReachedTests, !reachedList.isEmpty, reachedList.count < frozenActiveTests.count {
+                                                do {
+                                                    let narrowTrace = try traceDirectory(in: wLane)
+                                                    defer { try? FileManager.default.removeItem(at: narrowTrace) }
+                                                    let narrowEnv = wTraceEnv(for: narrowTrace, extra: [
+                                                        "TMT_SWIFT_RUN_VARIANT": String(variant.selector),
+                                                        "TMT_SWIFT_RUN_SITE": variant.site
+                                                    ])
+                                                    sharedState.incrementReplay(narrowed: true, direct: false)
+                                                    var narrowWriteError = false
+                                                    let narrowResult = try telemetry.measure("shared-narrow-replay") {
+                                                        defer { narrowWriteError = wFinishTrace() }
+                                                        return try wBackend.test(wLane, environment: narrowEnv, onlyTests: reachedList,
+                                                                                 xcodeFilterMap: frozenXcodeFilterMap)
+                                                    }
+                                                    let narrowEvidence = Observations(path: narrowTrace)
+                                                    let narrowActivated = narrowEvidence.activated(variant.selector)
+                                                    if !narrowWriteError,
+                                                       let narrowVerdict = Assessment.shared(narrowResult, baseline: reachedList,
+                                                                                             activated: narrowActivated, reached: true) {
+                                                        if narrowVerdict == .killed {
+                                                            resolved = Finding(item, .killed, "replayed", nil,
+                                                                               failedTests: narrowResult.failedTests,
+                                                                               reachedTests: reachedList)
+                                                        } else if narrowVerdict == .timeout {
+                                                            let detail = Self.formatTimeoutDetail(
+                                                                kind: .test,
+                                                                elapsed: narrowResult.elapsedSeconds,
+                                                                limit: wBackend.testTimeout,
+                                                                isAdaptive: wBackend.isAdaptiveTimeout,
+                                                                detail: narrowResult.detail
+                                                            )
+                                                            if config.timeoutAsKilled {
+                                                                resolved = Finding(item, .killed, "replayed", detail,
+                                                                                   failedTests: ["timeout"],
+                                                                                   reachedTests: reachedList)
+                                                            } else {
+                                                                resolved = Finding(item, .timeout, "replayed", detail,
+                                                                                   reachedTests: reachedList)
+                                                            }
+                                                        } else if narrowVerdict == .survivor, config.deterministic {
+                                                            resolved = classifySurvivor(item, variant, narrowEvidence,
+                                                                                        narrowResult.inventory, reachedList)
+                                                        }
+                                                    }
+                                                } catch {
+                                                    if Interruptions.requested {
+                                                        sharedState.appendFallback(item)
+                                                        continue
+                                                    }
+                                                    threwError = error
+                                                }
+                                            }
+                                            if let threwError {
+                                                sharedState.recordError(threwError)
+                                                break
+                                            }
+                                            if let resolved {
+                                                finding = resolved
+                                            } else {
+                                                do {
+                                                    let active = try traceDirectory(in: wLane)
+                                                    defer { try? FileManager.default.removeItem(at: active) }
+                                                    let environment = wTraceEnv(for: active, extra: [
+                                                        "TMT_SWIFT_RUN_VARIANT": String(variant.selector),
+                                                        "TMT_SWIFT_RUN_SITE": variant.site
+                                                    ])
+                                                    sharedState.incrementReplay(narrowed: false, direct: wDirect != nil)
+                                                    var replayWriteError = false
+                                                    let result: TestResult
+                                                    if let wDirect {
+                                                        result = try telemetry.measure("shared-replay") {
+                                                            defer { replayWriteError = wFinishTrace() }
+                                                            return try wDirect.test(environment: environment)
+                                                        }
+                                                    } else {
+                                                        result = try telemetry.measure("shared-replay") {
+                                                            defer { replayWriteError = wFinishTrace() }
+                                                            return try wBackend.test(wLane, environment: environment)
+                                                        }
+                                                    }
+                                                    let evidence = Observations(path: active)
+                                                    let reached = frozenObservations.reached(variant.site)
+                                                    let activated = evidence.activated(variant.selector)
+                                                    if !replayWriteError,
+                                                       let verdict = Assessment.shared(result, baseline: frozenNormalInventory, activated: activated,
+                                                                                       reached: reached || !config.deterministic || frozenObservations.events.isEmpty) {
+                                                        if verdict == .survivor {
+                                                            finding = classifySurvivor(item, variant, evidence,
+                                                                                       result.inventory, siteReachedTests)
+                                                        } else if verdict == .timeout {
+                                                            let detail = Self.formatTimeoutDetail(
+                                                                kind: .test,
+                                                                elapsed: result.elapsedSeconds,
+                                                                limit: wBackend.testTimeout,
+                                                                isAdaptive: wBackend.isAdaptiveTimeout,
+                                                                detail: result.detail
+                                                            )
+                                                            if config.timeoutAsKilled {
+                                                                finding = Finding(item, .killed, "replayed", detail,
+                                                                                  failedTests: ["timeout"],
+                                                                                  reachedTests: siteReachedTests)
+                                                            } else {
+                                                                finding = Finding(item, .timeout, "replayed", detail,
+                                                                                  reachedTests: siteReachedTests)
+                                                            }
+                                                        } else {
+                                                            let detail: String? = verdict.incomplete ? result.detail : nil
+                                                            finding = Finding(item, verdict, "replayed", detail,
+                                                                              failedTests: result.failedTests,
+                                                                              reachedTests: siteReachedTests)
+                                                        }
+                                                    } else {
+                                                        let reason = result.state == .timedOut ? "shared-replay-timeout" :
+                                                            (result.state == .passed || result.state == .failed ? "activation-unconfirmed" : "shared-replay-unconfirmed")
+                                                        sharedState.setSourceReason(item.id, reason)
+                                                        finding = nil
+                                                    }
+                                                } catch {
+                                                    if Interruptions.requested {
+                                                        sharedState.appendFallback(item)
+                                                        continue
+                                                    }
+                                                    sharedState.recordError(error)
+                                                    break
+                                                }
+                                            }
+                                        }
+                                        if let finding {
+                                            siblingTracker.recordIfSurviving(finding)
+                                            sharedState.recordCompleted(
+                                                item: item, finding: finding, canonical: canonical,
+                                                aliases: frozenAliasesByOwner[item.id],
+                                                journal: journal, telemetry: telemetry,
+                                                config: config, started: candidateStarted
+                                            )
+                                        } else {
+                                            sharedState.appendFallback(item)
+                                        }
+                                    }
+                                }
+                            }
+                            if let sharedError = sharedState.firstError { throw sharedError }
+                            stats.mutationReplays += sharedState.mutationReplays
+                            stats.directReplays += sharedState.directReplays
+                            if sharedState.narrowedReplays > 0 {
+                                stats.narrowedReplays = (stats.narrowedReplays ?? 0) + sharedState.narrowedReplays
+                            }
+                            for (id, reason) in sharedState.sourceReasons { sourceReasons[id] = reason }
+                            for (id, finding) in sharedState.byID { byID[id] = finding }
+                            reusedEdits += sharedState.reusedEdits
+                            siblingSkipped += sharedState.siblingSkipped
+                            if sharedState.semanticReused > 0 {
+                                stats.reusedEdits = (stats.reusedEdits ?? 0) + sharedState.semanticReused
+                            }
+                            pending = sharedState.fallback
                         }
                     }
                     if !pending.isEmpty {
@@ -1163,71 +1365,132 @@ public enum Campaign {
         }
 
         if !pending.isEmpty && !Interruptions.requested {
-            let workerCount = config.xcode == nil ? min(max(config.jobs, 1), pending.count) : 1
+            let requestedWorkers = config.workers ?? (config.xcode == nil ? config.jobs : 1)
+            let workerCount = min(max(requestedWorkers, 1), pending.count)
+            let sourcePool: SimulatorPool?
+            if let xcode = config.xcode, workerCount > 1 {
+                if let existing = simPool, existing.destinations.count >= workerCount {
+                    sourcePool = existing
+                } else {
+                    cleanupSimulatorPool()
+                    telemetry.phase("Preparing \(workerCount) Xcode worker destination(s)")
+                    let created = try telemetry.measure("simulator-pool-prepare") {
+                        try SimulatorPool.prepare(destination: xcode.destination, workers: workerCount, xcrun: config.xcrun)
+                    }
+                    simPool = created
+                    sourcePool = created
+                }
+            } else {
+                sourcePool = nil
+            }
             let sourcePerCandidate = lastBaselineBuildSeconds + lastBaselineTestSeconds
             telemetry.beginEvaluation(mode: "source", candidates: pending.count,
                                       perCandidateSeconds: sourcePerCandidate, parallelism: workerCount)
             var lanes = reusableLane.map { [$0] } ?? []
             for index in lanes.count..<workerCount { lanes.append(try workspace.makeLane("source-\(index)")) }
+            let sourceQueue = SiblingGroupQueue(items: pending, mode: config.skipSiblings)
             let output = WorkResults(pending)
             let inventory = normalInventory
             let workers = lanes
             let preliminary = byID
             let reasons = sourceReasons
             let ownerAliases = aliasesByOwner
-            let oracleBackend = Backend(swift: backend.swift, xcode: backend.xcode, filters: backend.filters, skipFilters: backend.skipFilters,
-                                        buildTimeout: backend.buildTimeout, testTimeout: backend.testTimeout,
-                                        isAdaptiveTimeout: backend.isAdaptiveTimeout,
-                                        killGrace: backend.killGrace,
-                                        buildJobs: max(1, config.jobs / workerCount), swiftBuildSystem: backend.swiftBuildSystem,
-                                        xcrun: backend.xcrun, buildLog: backend.buildLog, heartbeatInterval: backend.heartbeatInterval,
-                                        escalations: escalations, abnormalExitHook: abnormalExitHook, failedTrialHook: failedTrialHook)
+            let workerBackends: [Backend] = (0..<workerCount).map { w in
+                let workerXcode = backend.xcode.map { xc in
+                    let dest = sourcePool?.destinations[w] ?? xc.destination
+                    return XcodeConfiguration(container: xc.container, scheme: xc.scheme, destination: dest)
+                }
+                return Backend(swift: backend.swift, xcode: workerXcode, filters: backend.filters, skipFilters: backend.skipFilters,
+                               buildTimeout: backend.buildTimeout, testTimeout: backend.testTimeout,
+                               isAdaptiveTimeout: backend.isAdaptiveTimeout,
+                               killGrace: backend.killGrace,
+                               buildJobs: max(1, config.jobs / workerCount), swiftBuildSystem: backend.swiftBuildSystem,
+                               xcrun: backend.xcrun, buildLog: backend.buildLog, heartbeatInterval: backend.heartbeatInterval,
+                               escalations: escalations, abnormalExitHook: abnormalExitHook, failedTrialHook: failedTrialHook)
+            }
             DispatchQueue.concurrentPerform(iterations: workers.count) { worker in
-                while let item = output.next() {
-                    if Interruptions.requested {
-                        output.append(Finding(item, .error, "interrupted", "Interrupted before evaluation"), ran: false)
-                        continue
-                    }
-                    guard let source = selection.sources[item.file] else {
-                        output.append(Finding(item, .error, "source-replay", "Source snapshot missing"), ran: false)
-                        continue
-                    }
-                    let candidateStarted = ContinuousClock.now
-                    let result = sourceEdit(item, source: source, backend: oracleBackend,
-                                            lane: workers[worker], inventory: inventory,
-                                            timeoutAsKilled: config.timeoutAsKilled, telemetry: telemetry)
-                    let finding = (config.audit && result.evidence != "interrupted")
-                        ? reconcile(result, shared: preliminary[item.id])
-                        : result
-                    let final = Finding(item, finding.status, finding.evidence, finding.detail,
-                                        failedTests: finding.failedTests, reachedTests: finding.reachedTests,
-                                        routeReason: reasons[item.id])
-                    output.append(final, ran: true)
-                    do {
-                        try journal?.record(final)
-                        telemetry.complete(progressFinding(final, config: config), since: candidateStarted)
-                        if let ownedAliases = ownerAliases[item.id] {
-                            for alias in ownedAliases {
-                                let replay = Finding(alias, final.status, final.evidence, final.detail,
-                                                     failedTests: final.failedTests, reachedTests: final.reachedTests,
-                                                     routeReason: final.routeReason, reusedFrom: item.id)
-                                output.appendAlias(replay)
-                                try journal?.record(replay)
-                                telemetry.complete(progressFinding(replay, config: config))
-                            }
+                let oracleBackend = workerBackends[worker]
+                while let group = sourceQueue.nextGroup() {
+                    var restoreFailed = false
+                    for item in group {
+                        if Interruptions.requested {
+                            output.append(Finding(item, .error, "interrupted", "Interrupted before evaluation"), ran: false)
+                            continue
                         }
-                    } catch {
-                        output.recordError(String(describing: error))
-                        break
+                        let candidateStarted = ContinuousClock.now
+                        if let skipped = siblingTracker.skippedFinding(for: item) {
+                            output.append(skipped, ran: false, siblingSkipped: true)
+                            do {
+                                try journal?.record(skipped)
+                                telemetry.complete(progressFinding(skipped, config: config), since: candidateStarted)
+                                if let ownedAliases = ownerAliases[item.id] {
+                                    for alias in ownedAliases {
+                                        let replay = Finding(alias, skipped.status, skipped.evidence, skipped.detail,
+                                                             reusedFrom: item.id)
+                                        output.appendAlias(replay)
+                                        try journal?.record(replay)
+                                        telemetry.complete(progressFinding(replay, config: config))
+                                    }
+                                }
+                            } catch {
+                                output.recordError(String(describing: error))
+                                restoreFailed = true
+                                break
+                            }
+                            continue
+                        }
+                        guard let source = selection.sources[item.file] else {
+                            output.append(Finding(item, .error, "source-replay", "Source snapshot missing"), ran: false)
+                            continue
+                        }
+                        let result = sourceEdit(item, source: source, backend: oracleBackend,
+                                                lane: workers[worker], inventory: inventory,
+                                                timeoutAsKilled: config.timeoutAsKilled, telemetry: telemetry)
+                        let finding = (config.audit && result.evidence != "interrupted")
+                            ? reconcile(result, shared: preliminary[item.id])
+                            : result
+                        let final = Finding(item, finding.status, finding.evidence, finding.detail,
+                                            failedTests: finding.failedTests, reachedTests: finding.reachedTests,
+                                            routeReason: reasons[item.id])
+                        siblingTracker.recordIfSurviving(final)
+                        output.append(final, ran: true)
+                        do {
+                            try journal?.record(final)
+                            telemetry.complete(progressFinding(final, config: config), since: candidateStarted)
+                            if let ownedAliases = ownerAliases[item.id] {
+                                for alias in ownedAliases {
+                                    let replay = Finding(alias, final.status, final.evidence, final.detail,
+                                                         failedTests: final.failedTests, reachedTests: final.reachedTests,
+                                                         routeReason: final.routeReason, reusedFrom: item.id)
+                                    output.appendAlias(replay)
+                                    try journal?.record(replay)
+                                    telemetry.complete(progressFinding(replay, config: config))
+                                }
+                            }
+                        } catch {
+                            output.recordError(String(describing: error))
+                            restoreFailed = true
+                            break
+                        }
+                        if finding.status == .error && finding.evidence == "restore-failed" {
+                            restoreFailed = true
+                            break
+                        }
                     }
-                    if finding.status == .error && finding.evidence == "restore-failed" { break }
+                    if restoreFailed { break }
                 }
             }
             stats.sourceRuns += output.runs
             stats.builds += output.runs
+            siblingSkipped += output.siblingSkippedCount
             if let journalError = output.journalError { throw TMTError("Checkpoint write failed: \(journalError)") }
             let routes = Dictionary(grouping: output.findings.compactMap(\.routeReason), by: { $0 }).mapValues(\.count)
             stats.sourceRoutes = routes.isEmpty ? nil : routes
+            let ineligible = Dictionary(grouping: output.findings.compactMap { finding -> String? in
+                guard finding.routeReason == "no-shared-schema" else { return nil }
+                return finding.candidate.schemaIneligibleReason ?? "unknown"
+            }, by: { $0 }).mapValues(\.count)
+            stats.schemaIneligibleReasons = ineligible.isEmpty ? nil : ineligible
             for finding in output.findings { byID[finding.candidate.id] = finding }
             for aliasFinding in output.aliasFindings {
                 byID[aliasFinding.candidate.id] = aliasFinding
@@ -1238,6 +1501,7 @@ public enum Campaign {
                 byID[item.id] = Finding(item, .error, "interrupted", "Interrupted before evaluation")
             }
         }
+        if siblingSkipped > 0 { stats.siblingSkipped = siblingSkipped }
         for (candidate, owner) in aliases where byID[candidate.id] == nil {
             guard let result = byID[owner] else { continue }
             let replay = Finding(candidate, result.status, result.evidence, result.detail, failedTests: result.failedTests,
@@ -1564,7 +1828,7 @@ public enum Campaign {
         return "The set of observed comparison results changed." + scope
     }
 
-    private static func progressFinding(_ finding: Finding, config: Configuration) -> Finding {
+    fileprivate static func progressFinding(_ finding: Finding, config: Configuration) -> Finding {
         if config.auditIgnores, let reason = finding.candidate.suppression, !finding.status.incomplete {
             return Finding(finding.candidate, .suppressed, "directive", reason,
                            failedTests: finding.failedTests, reachedTests: finding.reachedTests,
@@ -1746,7 +2010,6 @@ private struct ReplayEdit: Hashable {
     let range: Range<Int>
     let before: Data
     let after: Data
-    let site: SchemaSite?
     let distinguishingBuckets: Set<String>?
 
     init(_ candidate: Candidate, usesSchema: Bool, observesIntegers: Bool) {
@@ -1754,7 +2017,6 @@ private struct ReplayEdit: Hashable {
         range = candidate.start..<candidate.end
         before = Data(candidate.before.utf8)
         after = Data(candidate.after.utf8)
-        site = usesSchema ? candidate.schema : nil
         distinguishingBuckets = usesSchema && observesIntegers ? Observation.distinguishingBuckets(for: candidate) : nil
     }
 }
@@ -1766,6 +2028,7 @@ private final class WorkResults: @unchecked Sendable {
     private(set) var findings: [Finding] = []
     private(set) var aliasFindings: [Finding] = []
     private(set) var runs = 0
+    private(set) var siblingSkippedCount = 0
     private(set) var journalError: String?
 
     init(_ items: [Candidate]) { self.items = items }
@@ -1784,16 +2047,235 @@ private final class WorkResults: @unchecked Sendable {
         if journalError == nil { journalError = description }
     }
 
-    func append(_ finding: Finding, ran: Bool) {
+    func append(_ finding: Finding, ran: Bool, siblingSkipped: Bool = false) {
         lock.lock()
         defer { lock.unlock() }
         findings.append(finding)
         if ran { runs += 1 }
+        if siblingSkipped { siblingSkippedCount += 1 }
     }
 
     func appendAlias(_ finding: Finding) {
         lock.lock()
         defer { lock.unlock() }
         aliasFindings.append(finding)
+    }
+}
+
+private struct SiblingKey: Hashable, Sendable {
+    let file: String
+    let start: Int
+    let end: Int
+    let rule: String
+
+    static func make(for candidate: Candidate, mode: SiblingSkipMode) -> SiblingKey? {
+        switch mode {
+        case .off:
+            return nil
+        case .expression:
+            return SiblingKey(file: candidate.file, start: candidate.start, end: candidate.end, rule: candidate.rule)
+        case .statement:
+            let s = candidate.statementStart ?? candidate.start
+            let e = candidate.statementEnd ?? candidate.end
+            return SiblingKey(file: candidate.file, start: s, end: e, rule: candidate.rule)
+        }
+    }
+}
+
+private final class SiblingTracker: @unchecked Sendable {
+    private let mode: SiblingSkipMode
+    private let baselineIDs: Set<String>
+    private let baselineReasons: [String: String]
+    private let ignoreLikelyEquivalent: Bool
+    private let lock = NSLock()
+    private var survivors: [SiblingKey: (id: String, verdict: Verdict)] = [:]
+
+    init(mode: SiblingSkipMode, config: Configuration) {
+        self.mode = mode
+        self.baselineIDs = config.baselineIDs
+        self.baselineReasons = config.baselineReasons
+        self.ignoreLikelyEquivalent = config.ignoreLikelyEquivalent
+    }
+
+    func recordIfSurviving(_ finding: Finding) {
+        guard mode != .off,
+              finding.status == .survivor || finding.status == .assertionGap || finding.status == .inputGap else {
+            return
+        }
+        let item = finding.candidate
+        if item.suppression != nil { return }
+        if baselineIDs.contains(item.id) || baselineReasons[item.id] != nil { return }
+        if let legacy = item.legacyID, baselineIDs.contains(legacy) || baselineReasons[legacy] != nil { return }
+        if ignoreLikelyEquivalent, item.likelyEquivalent != nil { return }
+        guard let key = SiblingKey.make(for: item, mode: mode) else { return }
+        lock.lock()
+        if survivors[key] == nil {
+            survivors[key] = (item.id, finding.status)
+        }
+        lock.unlock()
+    }
+
+    func skippedFinding(for item: Candidate) -> Finding? {
+        guard let key = SiblingKey.make(for: item, mode: mode) else { return nil }
+        lock.lock()
+        let owner = survivors[key]
+        lock.unlock()
+        guard let owner, owner.id != item.id else { return nil }
+        return Finding(item, .suppressed, "sibling-survivor",
+                       "Skipped because sibling candidate \(owner.id) survived (\(owner.verdict.rawValue))")
+    }
+}
+
+private final class SiblingGroupQueue: @unchecked Sendable {
+    private let lock = NSLock()
+    private let groups: [[Candidate]]
+    private var index = 0
+
+    init(items: [Candidate], mode: SiblingSkipMode) {
+        if mode == .off {
+            self.groups = items.map { [$0] }
+        } else {
+            var order: [SiblingKey] = []
+            var grouped: [SiblingKey: [Candidate]] = [:]
+            var ungrouped: [[Candidate]] = []
+            for item in items {
+                if let key = SiblingKey.make(for: item, mode: mode) {
+                    if grouped[key] == nil { order.append(key) }
+                    grouped[key, default: []].append(item)
+                } else {
+                    ungrouped.append([item])
+                }
+            }
+            self.groups = order.compactMap { grouped[$0] } + ungrouped
+        }
+    }
+
+    func nextGroup() -> [Candidate]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard index < groups.count else { return nil }
+        defer { index += 1 }
+        return groups[index]
+    }
+}
+
+private final class SharedReplayState: @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var fallback: [Candidate]
+    private(set) var byID: [String: Finding] = [:]
+    private(set) var sourceReasons: [String: String] = [:]
+    private var semanticCache: [CanonicalComparison: (ownerID: String, finding: Finding)] = [:]
+    private(set) var semanticReused = 0
+    private(set) var reusedEdits = 0
+    private(set) var siblingSkipped = 0
+    private(set) var mutationReplays = 0
+    private(set) var directReplays = 0
+    private(set) var narrowedReplays = 0
+    private(set) var firstError: Error? = nil
+
+    init(initialFallback: [Candidate]) {
+        self.fallback = initialFallback
+    }
+
+    var hasError: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return firstError != nil
+    }
+
+    func recordError(_ error: Error) {
+        lock.lock()
+        if firstError == nil { firstError = error }
+        lock.unlock()
+    }
+
+    func appendFallback(_ item: Candidate) {
+        lock.lock()
+        fallback.append(item)
+        lock.unlock()
+    }
+
+    func setSourceReason(_ id: String, _ reason: String) {
+        lock.lock()
+        sourceReasons[id] = reason
+        lock.unlock()
+    }
+
+    func cachedSemantic(_ canonical: CanonicalComparison) -> (ownerID: String, finding: Finding)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return semanticCache[canonical]
+    }
+
+    func incrementSemanticReused() {
+        lock.lock()
+        semanticReused += 1
+        lock.unlock()
+    }
+
+    func incrementReplay(narrowed: Bool, direct: Bool) {
+        lock.lock()
+        mutationReplays += 1
+        if narrowed { narrowedReplays += 1 }
+        if direct { directReplays += 1 }
+        lock.unlock()
+    }
+
+    func recordSkipped(item: Candidate, skipped: Finding, aliases: [Candidate]?,
+                       journal: Journal?, telemetry: Telemetry, config: Configuration,
+                       started: ContinuousClock.Instant) {
+        lock.lock()
+        defer { lock.unlock() }
+        byID[item.id] = skipped
+        siblingSkipped += 1
+        do {
+            try journal?.record(skipped)
+            telemetry.complete(Campaign.progressFinding(skipped, config: config), since: started)
+            if let aliases {
+                for alias in aliases {
+                    let replay = Finding(alias, skipped.status, skipped.evidence, skipped.detail,
+                                         reusedFrom: item.id)
+                    byID[alias.id] = replay
+                    try journal?.record(replay)
+                    telemetry.complete(Campaign.progressFinding(replay, config: config))
+                    reusedEdits += 1
+                }
+            }
+        } catch {
+            if firstError == nil { firstError = error }
+        }
+    }
+
+    func recordCompleted(item: Candidate, finding: Finding, canonical: CanonicalComparison?,
+                         aliases: [Candidate]?, journal: Journal?, telemetry: Telemetry,
+                         config: Configuration, started: ContinuousClock.Instant) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let canonical, !finding.status.incomplete, semanticCache[canonical] == nil {
+            semanticCache[canonical] = (item.id, finding)
+        }
+        byID[item.id] = finding
+        if config.audit {
+            sourceReasons[item.id] = "source-audit"
+            fallback.append(item)
+        } else {
+            do {
+                try journal?.record(finding)
+                telemetry.complete(Campaign.progressFinding(finding, config: config), since: started)
+                if let aliases {
+                    for alias in aliases {
+                        let replay = Finding(alias, finding.status, finding.evidence, finding.detail,
+                                             failedTests: finding.failedTests, reachedTests: finding.reachedTests,
+                                             routeReason: finding.routeReason, reusedFrom: item.id)
+                        byID[alias.id] = replay
+                        try journal?.record(replay)
+                        telemetry.complete(Campaign.progressFinding(replay, config: config))
+                        reusedEdits += 1
+                    }
+                }
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
     }
 }

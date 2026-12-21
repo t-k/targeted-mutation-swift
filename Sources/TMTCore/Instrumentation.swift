@@ -384,21 +384,49 @@ enum Observation {
     }
 }
 
+struct InstrumentationResult: Sendable {
+    let variants: [String: Variant]
+    let siteLinesByFile: [String: [(site: SchemaSite, lines: ClosedRange<Int>)]]
+    let overlappingIDs: Set<String>
+}
+
 enum Instrumentation {
     static func apply(candidates: [Candidate], sources: [String: SourceFile], to lane: Lane) throws -> [String: Variant] {
+        try applyDetailed(candidates: candidates, sources: sources, to: lane).variants
+    }
+
+    static func applyDetailed(candidates: [Candidate], sources: [String: SourceFile], to lane: Lane,
+                              excludedSites: [String: Set<SchemaSite>] = [:]) throws -> InstrumentationResult {
         var variants: [String: Variant] = [:]
+        var siteLinesByFile: [String: [(site: SchemaSite, lines: ClosedRange<Int>)]] = [:]
+        var overlappingIDs: Set<String> = []
         var counter = 1
         let files = Dictionary(grouping: candidates.filter { $0.schema != nil }, by: \.file)
         for (index, file) in files.keys.sorted().enumerated() {
             guard let source = sources[file]?.text, let choices = files[file] else { continue }
-            let groups = Dictionary(grouping: choices, by: { $0.schema! }).sorted { $0.key.start < $1.key.start }
+            let excluded = excludedSites[file] ?? []
+            let groups = Dictionary(grouping: choices, by: { $0.schema! }).sorted { lhs, rhs in
+                if lhs.key.start != rhs.key.start { return lhs.key.start < rhs.key.start }
+                if lhs.key.end != rhs.key.end { return lhs.key.end > rhs.key.end }
+                let lExpr = lhs.key.resolvedKind == .expression ? 1 : 0
+                let rExpr = rhs.key.resolvedKind == .expression ? 1 : 0
+                if lExpr != rExpr { return lExpr < rExpr }
+                return lhs.key.comparisonOperator < rhs.key.comparisonOperator
+            }
             let prefix = "__tmt_\(fingerprint([file, source]).prefix(12))"
             guard !source.contains(prefix) else { continue }
             let map = SourceMap(source)
             var output: [UInt8] = []
             output.reserveCapacity(map.bytes.count + 512 * groups.count)
             var cursor = 0
-            for (site, options) in groups where site.start >= cursor {
+            var currentLine = 1
+            var fileSiteLines: [(site: SchemaSite, lines: ClosedRange<Int>)] = []
+            for (site, options) in groups {
+                if excluded.contains(site) { continue }
+                guard site.start >= cursor else {
+                    for option in options { overlappingIDs.insert(option.id) }
+                    continue
+                }
                 let original = map.text(site.start..<site.end)
                 guard !original.contains(where: \.isNewline), !original.contains("//"), !original.contains("/*") else { continue }
                 let key = "\(index)_\(site.start)"
@@ -434,6 +462,19 @@ enum Instrumentation {
                     }
                     guard counter > first else { continue }
                     replacement = "\(prefix).nilCoalescing(\"\(key)\", \(first), \(counter), fallbackVariant: \(fallbackV), left: { (\(leftText)) }, right: { (\(rightText)) })"
+                } else if kind == .expression {
+                    guard options.count <= 4 else { continue }
+                    var pairs: [(selector: Int, text: String)] = []
+                    for option in options {
+                        let new = try replacing(in: original, range: (option.start - site.start)..<(option.end - site.start),
+                                                expected: option.before, with: option.after)
+                        variants[option.id] = Variant(candidate: option, selector: counter, site: key)
+                        pairs.append((counter, new))
+                        counter += 1
+                    }
+                    guard !pairs.isEmpty else { continue }
+                    let args = pairs.map { "\($0.selector), (\($0.text))" }.joined(separator: ", ")
+                    replacement = "\(prefix).choose(\"\(key)\", \(first), \(counter), (\(original)), \(args))"
                 } else {
                     var cases = ""
                     let type = kind == .scalarInt ? "Int" : "Bool"
@@ -472,17 +513,25 @@ enum Instrumentation {
                     let end = "default: \(baselineReturn) } }())"
                     replacement = start + cases + end
                 }
-                output += map.bytes[cursor..<site.start]
-                output += replacement.utf8
+                let prefixSlice = map.bytes[cursor..<site.start]
+                currentLine += prefixSlice.count { $0 == 10 }
+                let startLine = currentLine
+                let replBytes = Array(replacement.utf8)
+                let endLine = startLine + replBytes.count { $0 == 10 }
+                fileSiteLines.append((site, startLine...endLine))
+                currentLine = endLine
+                output += prefixSlice
+                output += replBytes
                 cursor = site.end
             }
             if cursor > 0 {
                 output += map.bytes[cursor...]
                 output += runtime.replacingOccurrences(of: "__PREFIX__", with: prefix).utf8
                 try Data(output).write(to: lane.source(file), options: .atomic)
+                siteLinesByFile[file] = fileSiteLines
             }
         }
-        return variants
+        return InstrumentationResult(variants: variants, siteLinesByFile: siteLinesByFile, overlappingIDs: overlappingIDs)
     }
 
     private static let runtime = #"""
@@ -736,6 +785,54 @@ enum Instrumentation {
             }
             if let value { return value }
             return right()
+        }
+
+        static func choose<T>(_ site: Swift.String, _ lower: Swift.Int, _ upper: Swift.Int,
+                              _ original: @autoclosure () -> T,
+                              _ v1: Swift.Int, _ a1: @autoclosure () -> T) -> T {
+            let picked = pick(site, lower, upper)
+            if picked == v1 { return a1() }
+            if active == 0, hasSink { state.emit("r-" + site) }
+            return original()
+        }
+
+        static func choose<T>(_ site: Swift.String, _ lower: Swift.Int, _ upper: Swift.Int,
+                              _ original: @autoclosure () -> T,
+                              _ v1: Swift.Int, _ a1: @autoclosure () -> T,
+                              _ v2: Swift.Int, _ a2: @autoclosure () -> T) -> T {
+            let picked = pick(site, lower, upper)
+            if picked == v1 { return a1() }
+            if picked == v2 { return a2() }
+            if active == 0, hasSink { state.emit("r-" + site) }
+            return original()
+        }
+
+        static func choose<T>(_ site: Swift.String, _ lower: Swift.Int, _ upper: Swift.Int,
+                              _ original: @autoclosure () -> T,
+                              _ v1: Swift.Int, _ a1: @autoclosure () -> T,
+                              _ v2: Swift.Int, _ a2: @autoclosure () -> T,
+                              _ v3: Swift.Int, _ a3: @autoclosure () -> T) -> T {
+            let picked = pick(site, lower, upper)
+            if picked == v1 { return a1() }
+            if picked == v2 { return a2() }
+            if picked == v3 { return a3() }
+            if active == 0, hasSink { state.emit("r-" + site) }
+            return original()
+        }
+
+        static func choose<T>(_ site: Swift.String, _ lower: Swift.Int, _ upper: Swift.Int,
+                              _ original: @autoclosure () -> T,
+                              _ v1: Swift.Int, _ a1: @autoclosure () -> T,
+                              _ v2: Swift.Int, _ a2: @autoclosure () -> T,
+                              _ v3: Swift.Int, _ a3: @autoclosure () -> T,
+                              _ v4: Swift.Int, _ a4: @autoclosure () -> T) -> T {
+            let picked = pick(site, lower, upper)
+            if picked == v1 { return a1() }
+            if picked == v2 { return a2() }
+            if picked == v3 { return a3() }
+            if picked == v4 { return a4() }
+            if active == 0, hasSink { state.emit("r-" + site) }
+            return original()
         }
 
         static func observe<T, U>(_ site: Swift.String, _ left: T, _ right: U, relative: Swift.Bool) {

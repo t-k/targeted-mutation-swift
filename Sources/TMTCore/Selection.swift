@@ -330,7 +330,8 @@ final class Journal: @unchecked Sendable {
                              String(configuration.assumeStandardIntegerOperators),
                              configuration.timeout.map { "explicit:\($0)" } ?? "adaptive",
                              String(configuration.timeoutAsKilled),
-                             String(configuration.buildTimeout)]
+                             String(configuration.buildTimeout),
+                             "skip_siblings:\(configuration.skipSiblings.rawValue)"]
         }
         var hashes = [executableHash] + optionHashes
         var toolchainHashes: [String] = []

@@ -417,16 +417,19 @@ private final class Catalogue: SyntaxVisitor {
     }
 
     private func append(_ node: some SyntaxProtocol, rule: String, after: String,
-                        schema: SchemaSite? = nil, suggestion: String? = nil,
+                        schema: SchemaSite? = nil, schemaIneligibleReason: String? = nil,
+                        suggestion: String? = nil,
                         expression: String? = nil, likelyEquivalent: String? = nil,
                         isMessageString: Bool = false) {
-        add(range(node), rule: rule, after: after, schema: schema, suggestion: suggestion,
+        add(range(node), rule: rule, after: after, schema: schema,
+            schemaIneligibleReason: schemaIneligibleReason, suggestion: suggestion,
             expression: expression, likelyEquivalent: likelyEquivalent,
             isMessageString: isMessageString, context: Syntax(node))
     }
 
     private func add(_ edit: Range<Int>, rule: String, after: String,
-                     schema: SchemaSite? = nil, suggestion: String? = nil,
+                     schema: SchemaSite? = nil, schemaIneligibleReason: String? = nil,
+                     suggestion: String? = nil,
                      expression: String? = nil, expressionMultiline: Bool = false,
                      likelyEquivalent: String? = nil,
                      isMessageString: Bool = false, context: Syntax) {
@@ -460,13 +463,56 @@ private final class Catalogue: SyntaxVisitor {
                                                rule: rule, before: before, after: after, directives: directives)
         if let matched { matchedDirectiveIDs.insert(matched.id) }
         let suppression = matched?.reason
+        let resolvedIneligibleReason: String?
+        if schema != nil {
+            resolvedIneligibleReason = nil
+        } else if let explicit = schemaIneligibleReason {
+            resolvedIneligibleReason = explicit
+        } else {
+            resolvedIneligibleReason = inferSchemaIneligibleReason(rule: rule, context: context)
+        }
+        let stmtRange = enclosingStatementRange(for: context)
         candidates.append(Candidate(id: fingerprint([key, String(n)]), file: file,
             line: start.line, column: start.byte, utf16Column: start.utf16,
             endLine: end.line, endUTF16Column: end.utf16, rule: rule, before: before, after: after,
             suggestion: suggestion, suppression: suppression, expression: expression,
             likelyEquivalent: likelyEquivalent, start: edit.lowerBound, end: edit.upperBound,
-            schema: schema, isMessageString: isMessageString, suppressionLine: matched?.line,
-            legacyID: legacyID))
+            schema: schema, schemaIneligibleReason: resolvedIneligibleReason,
+            isMessageString: isMessageString, suppressionLine: matched?.line,
+            legacyID: legacyID, statementStart: stmtRange?.lowerBound, statementEnd: stmtRange?.upperBound))
+    }
+
+    private func enclosingStatementRange(for context: Syntax) -> Range<Int>? {
+        var cursor: Syntax? = context
+        while let current = cursor {
+            if let item = current.as(CodeBlockItemSyntax.self) {
+                return range(item)
+            }
+            cursor = current.parent
+        }
+        return nil
+    }
+
+    private func inferSchemaIneligibleReason(rule: String, context: Syntax) -> String {
+        if let disallowed = schemaDisallowedReason(context) {
+            return disallowed
+        }
+        let raw = map.text(range(context))
+        if raw.contains(where: \.isNewline) || raw.contains("//") || raw.contains("/*") {
+            return "multiline"
+        }
+        if let expr = context.as(ExprSyntax.self), !isClosureSafeExpr(expr) {
+            return "unsafe-expr"
+        }
+        switch rule {
+        case "comparison-boundary", "comparison-negation", "comparison-operator", "comparison-margin",
+             "comparison-constant", "integer-threshold", "condition-constant", "condition-negation",
+             "logical-operator", "logical-operand", "ternary-branch", "ternary-swap",
+             "nil-coalescing-fallback", "remove-not":
+            return "context-unsupported"
+        default:
+            return "rule-unsupported"
+        }
     }
 
     private func queue(_ edits: [ParityEdit], in context: some SyntaxProtocol, returnSchema: SchemaSite? = nil) {
@@ -1190,21 +1236,146 @@ private final class Catalogue: SyntaxVisitor {
                           rightText: right.trimmedDescription)
     }
 
-    private func hasDisallowedAncestor(_ node: Syntax) -> Bool {
-        var parent = node.parent
-        while let current = parent {
-            if current.is(IfConfigDeclSyntax.self) || current.is(ClosureExprSyntax.self) ||
-                current.is(AttributedTypeSyntax.self) || current.is(StringLiteralExprSyntax.self) ||
-                current.is(AccessorDeclSyntax.self) || current.is(VariableDeclSyntax.self) { return true }
-            if let decl = current.as(FunctionDeclSyntax.self), !decl.attributes.isEmpty { return true }
-            if let decl = current.as(StructDeclSyntax.self), !decl.attributes.isEmpty { return true }
-            if let decl = current.as(ClassDeclSyntax.self), !decl.attributes.isEmpty { return true }
-            if let decl = current.as(EnumDeclSyntax.self), !decl.attributes.isEmpty { return true }
-            if let decl = current.as(ActorDeclSyntax.self), !decl.attributes.isEmpty { return true }
-            if let decl = current.as(ExtensionDeclSyntax.self), !decl.attributes.isEmpty { return true }
-            parent = current.parent
+    private static let safeDeclarationAttributes: Set<String> = [
+        "MainActor", "Observable", "Sendable", "nonisolated", "available", "objc",
+        "discardableResult", "frozen", "preconcurrency", "unchecked",
+        "Test", "Suite", "Published", "State", "Binding", "Environment",
+        "AppStorage", "FocusState", "GestureState", "ObservationIgnored",
+        "ObservationTracked", "Model"
+    ]
+
+    private func disallowedAttributeReason(_ attributes: AttributeListSyntax) -> String? {
+        for element in attributes {
+            guard let attr = element.as(AttributeSyntax.self) else { return "attribute" }
+            let rawName = attr.attributeName.trimmedDescription
+            let baseName = rawName.split(separator: ".").last.map(String.init) ?? rawName
+            if baseName == "inlinable" || baseName == "usableFromInline" {
+                return "inlinable"
+            }
+            if baseName.hasSuffix("Builder") {
+                return "result-builder"
+            }
+            if !Self.safeDeclarationAttributes.contains(baseName) {
+                return "attribute"
+            }
+        }
+        return nil
+    }
+
+    private func isInsideExecutableBody(_ node: Syntax) -> Bool {
+        var cursor = node.parent
+        while let current = cursor {
+            if current.is(FunctionDeclSyntax.self) || current.is(InitializerDeclSyntax.self) ||
+                current.is(AccessorDeclSyntax.self) || current.is(DeinitializerDeclSyntax.self) ||
+                current.is(SubscriptDeclSyntax.self) {
+                return true
+            }
+            if current.is(MemberBlockSyntax.self) || current.is(SourceFileSyntax.self) {
+                return false
+            }
+            cursor = current.parent
         }
         return false
+    }
+
+    private func schemaDisallowedReason(_ node: Syntax) -> String? {
+        var parent = node.parent
+        while let current = parent {
+            if current.is(IfConfigDeclSyntax.self) { return "if-config" }
+            if current.is(ClosureExprSyntax.self) { return "closure" }
+            if current.is(AttributedTypeSyntax.self) { return "attributed-type" }
+            if current.is(StringLiteralExprSyntax.self) { return "string-interpolation" }
+            if current.is(AttributeSyntax.self) { return "attribute" }
+            if current.is(EnumCaseElementSyntax.self) { return "enum-raw-value" }
+            if current.is(ExpressionPatternSyntax.self) || current.is(SwitchCaseLabelSyntax.self) { return "pattern" }
+            if current.is(GenericArgumentClauseSyntax.self) { return "generic-arg" }
+            if current.is(FunctionParameterSyntax.self) { return "default-argument" }
+
+            if let accessor = current.as(AccessorDeclSyntax.self) {
+                if let attrReason = disallowedAttributeReason(accessor.attributes) { return attrReason }
+            }
+            if let decl = current.as(VariableDeclSyntax.self) {
+                if let attrReason = disallowedAttributeReason(decl.attributes) { return attrReason }
+                // Check if we came from an accessor block (computed property) vs an initializer.
+                let cameFromAccessor = decl.bindings.contains { binding in
+                    guard let block = binding.accessorBlock else { return false }
+                    return node.id == block.id || isDescendant(node, of: Syntax(block))
+                }
+                if cameFromAccessor {
+                    // Reject opaque `some View` / SwiftUI-like computed properties that may implicitly use a result builder.
+                    for binding in decl.bindings {
+                        if let type = binding.typeAnnotation?.type, type.is(SomeOrAnyTypeSyntax.self) {
+                            let desc = type.trimmedDescription
+                            if desc.contains("View") || desc.contains("Scene") || desc.contains("ToolbarContent") || desc.contains("Commands") {
+                                return "result-builder"
+                            }
+                        }
+                    }
+                } else {
+                    // Initializer of a variable declaration: allow local variables inside functions/methods/accessors,
+                    // disallow type-level stored properties and top-level globals.
+                    if !isInsideExecutableBody(Syntax(decl)) {
+                        return decl.parent?.is(CodeBlockItemSyntax.self) == true ? "top-level-var" : "stored-property"
+                    }
+                }
+            }
+            if let decl = current.as(FunctionDeclSyntax.self) {
+                if let attrReason = disallowedAttributeReason(decl.attributes) { return attrReason }
+                if let ret = decl.signature.returnClause?.type, ret.is(SomeOrAnyTypeSyntax.self) {
+                    let desc = ret.trimmedDescription
+                    if desc.contains("View") || desc.contains("Scene") || desc.contains("ToolbarContent") || desc.contains("Commands") {
+                        return "result-builder"
+                    }
+                }
+            }
+            if let decl = current.as(InitializerDeclSyntax.self),
+               let attrReason = disallowedAttributeReason(decl.attributes) { return attrReason }
+            if let decl = current.as(SubscriptDeclSyntax.self),
+               let attrReason = disallowedAttributeReason(decl.attributes) { return attrReason }
+            if let decl = current.as(StructDeclSyntax.self),
+               let attrReason = disallowedAttributeReason(decl.attributes) { return attrReason }
+            if let decl = current.as(ClassDeclSyntax.self),
+               let attrReason = disallowedAttributeReason(decl.attributes) { return attrReason }
+            if let decl = current.as(EnumDeclSyntax.self),
+               let attrReason = disallowedAttributeReason(decl.attributes) { return attrReason }
+            if let decl = current.as(ActorDeclSyntax.self),
+               let attrReason = disallowedAttributeReason(decl.attributes) { return attrReason }
+            if let decl = current.as(ExtensionDeclSyntax.self),
+               let attrReason = disallowedAttributeReason(decl.attributes) { return attrReason }
+
+            parent = current.parent
+        }
+        return nil
+    }
+
+    private func isDescendant(_ node: Syntax, of ancestor: Syntax) -> Bool {
+        var cursor = node.parent
+        while let current = cursor {
+            if current.id == ancestor.id { return true }
+            cursor = current.parent
+        }
+        return false
+    }
+
+    private func hasDisallowedAncestor(_ node: Syntax) -> Bool {
+        schemaDisallowedReason(node) != nil
+    }
+
+    private func expressionSchema(for node: ExprSyntax) -> (schema: SchemaSite?, reason: String?) {
+        if let disallowed = schemaDisallowedReason(Syntax(node)) {
+            return (nil, disallowed)
+        }
+        let position = range(node)
+        let raw = map.text(position)
+        if raw.contains(where: \.isNewline) || raw.contains("//") || raw.contains("/*") {
+            return (nil, "multiline")
+        }
+        if !isClosureSafeExpr(node) {
+            return (nil, "unsafe-expr")
+        }
+        return (SchemaSite(start: position.lowerBound, end: position.upperBound,
+                           comparisonOperator: "expr", integerParameter: nil, threshold: nil,
+                           kind: .expression), nil)
     }
 
     private func isExplicitIntParameter(_ name: String, in function: FunctionDeclSyntax?) -> Bool {
@@ -1375,28 +1546,88 @@ private final class Catalogue: SyntaxVisitor {
     }
 
     override func visit(_ node: BooleanLiteralExprSyntax) -> SyntaxVisitorContinueKind {
-        if full { append(node.literal, rule: "boolean-literal", after: node.literal.text == "true" ? "false" : "true") }
+        if full {
+            let (site, reason) = expressionSchema(for: ExprSyntax(node))
+            append(node.literal, rule: "boolean-literal", after: node.literal.text == "true" ? "false" : "true",
+                   schema: site, schemaIneligibleReason: reason)
+        }
         return .visitChildren
     }
 
     override func visit(_ node: IntegerLiteralExprSyntax) -> SyntaxVisitorContinueKind {
         if full {
-            let site = node.parent?.parent?.as(SequenceExprSyntax.self).flatMap { sequence in
+            let comparison = node.parent?.parent?.as(SequenceExprSyntax.self).flatMap { sequence in
                 sequence.elements.last?.id == node.id ? comparisonSchema(for: ExprSyntax(sequence)) : nil
             }
-            for new in ["0", "1"] { append(node, rule: "integer-literal", after: new, schema: site) }
+            let site: SchemaSite?
+            let reason: String?
+            if let comparison {
+                site = comparison
+                reason = nil
+            } else {
+                let expr = expressionSchema(for: ExprSyntax(node))
+                site = expr.schema
+                reason = expr.reason
+            }
+            for new in ["0", "1"] {
+                append(node, rule: "integer-literal", after: new, schema: site, schemaIneligibleReason: reason)
+            }
         }
         return .visitChildren
     }
 
     override func visit(_ node: FloatLiteralExprSyntax) -> SyntaxVisitorContinueKind {
-        if full { for new in ["0.0", "1.0"] { append(node, rule: "float-literal", after: new) } }
+        if full {
+            let (site, reason) = expressionSchema(for: ExprSyntax(node))
+            for new in ["0.0", "1.0"] {
+                append(node, rule: "float-literal", after: new, schema: site, schemaIneligibleReason: reason)
+            }
+        }
         return .visitChildren
+    }
+
+    private static let localizedStringCallNames: Set<String> = [
+        "Text", "Label", "Button", "Toggle", "NavigationLink", "Section", "Picker",
+        "TextField", "SecureField", "Link", "Menu", "DisclosureGroup", "LabeledContent",
+        "LocalizedStringKey", "LocalizedStringResource"
+    ]
+
+    private static func isLocalizedStringSensitiveArgument(_ node: StringLiteralExprSyntax) -> Bool {
+        guard let arg = node.parent?.as(LabeledExprSyntax.self),
+              let argList = arg.parent?.as(LabeledExprListSyntax.self),
+              let call = argList.parent?.as(FunctionCallExprSyntax.self) else {
+            return false
+        }
+        let callee: String?
+        if let ref = call.calledExpression.as(DeclReferenceExprSyntax.self) {
+            callee = ref.baseName.text
+        } else if let member = call.calledExpression.as(MemberAccessExprSyntax.self) {
+            callee = member.declName.baseName.text
+        } else {
+            callee = nil
+        }
+        guard let callee else { return false }
+        return localizedStringCallNames.contains(callee)
     }
 
     override func visit(_ node: StringLiteralExprSyntax) -> SyntaxVisitorContinueKind {
         if full, node.segments.contains(where: { !$0.trimmedDescription.isEmpty }) {
-            append(node, rule: "string-empty", after: "\"\"", isMessageString: Self.isMessageStringArgument(node))
+            let isMessage = Self.isMessageStringArgument(node)
+            let site: SchemaSite?
+            let reason: String?
+            if isMessage {
+                site = nil
+                reason = "static-string-risk"
+            } else if Self.isLocalizedStringSensitiveArgument(node) {
+                site = nil
+                reason = "localized-string-risk"
+            } else {
+                let expr = expressionSchema(for: ExprSyntax(node))
+                site = expr.schema
+                reason = expr.reason
+            }
+            append(node, rule: "string-empty", after: "\"\"", schema: site, schemaIneligibleReason: reason,
+                   isMessageString: isMessage)
         }
         return .visitChildren
     }

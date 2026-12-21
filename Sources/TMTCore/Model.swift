@@ -1,7 +1,13 @@
 import Foundation
 
 public enum TMTVersion {
-    public static let current = "0.9.7"
+    public static let current = "0.9.9"
+}
+
+public enum SiblingSkipMode: String, Codable, Hashable, Sendable {
+    case off
+    case expression
+    case statement
 }
 
 public struct TMTError: Error, CustomStringConvertible, Sendable {
@@ -79,12 +85,47 @@ public struct Candidate: Codable, Hashable, Sendable {
     let start: Int
     let end: Int
     let schema: SchemaSite?
+    public let schemaIneligibleReason: String?
     var isMessageString: Bool = false
     var suppressionLine: Int? = nil
     var legacyID: String? = nil
+    var statementStart: Int? = nil
+    var statementEnd: Int? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case id, file, line, column, utf16Column, endLine, endUTF16Column, rule, before, after, suggestion, suppression, expression, likelyEquivalent, start, end, schema
+        case id, file, line, column, utf16Column, endLine, endUTF16Column, rule, before, after, suggestion, suppression, expression, likelyEquivalent, start, end, schema, schemaIneligibleReason
+    }
+
+    init(id: String, file: String, line: Int, column: Int, utf16Column: Int,
+         endLine: Int, endUTF16Column: Int, rule: String, before: String, after: String,
+         suggestion: String?, suppression: String?, expression: String?,
+         likelyEquivalent: String?, start: Int, end: Int, schema: SchemaSite?,
+         schemaIneligibleReason: String? = nil,
+         isMessageString: Bool = false, suppressionLine: Int? = nil, legacyID: String? = nil,
+         statementStart: Int? = nil, statementEnd: Int? = nil) {
+        self.id = id
+        self.file = file
+        self.line = line
+        self.column = column
+        self.utf16Column = utf16Column
+        self.endLine = endLine
+        self.endUTF16Column = endUTF16Column
+        self.rule = rule
+        self.before = before
+        self.after = after
+        self.suggestion = suggestion
+        self.suppression = suppression
+        self.expression = expression
+        self.likelyEquivalent = likelyEquivalent
+        self.start = start
+        self.end = end
+        self.schema = schema
+        self.schemaIneligibleReason = schemaIneligibleReason
+        self.isMessageString = isMessageString
+        self.suppressionLine = suppressionLine
+        self.legacyID = legacyID
+        self.statementStart = statementStart
+        self.statementEnd = statementEnd
     }
 
     public static func == (lhs: Candidate, rhs: Candidate) -> Bool {
@@ -93,7 +134,8 @@ public struct Candidate: Codable, Hashable, Sendable {
         lhs.rule == rhs.rule && lhs.before == rhs.before && lhs.after == rhs.after &&
         lhs.suggestion == rhs.suggestion && lhs.suppression == rhs.suppression &&
         lhs.expression == rhs.expression && lhs.likelyEquivalent == rhs.likelyEquivalent &&
-        lhs.start == rhs.start && lhs.end == rhs.end && lhs.schema == rhs.schema
+        lhs.start == rhs.start && lhs.end == rhs.end && lhs.schema == rhs.schema &&
+        lhs.schemaIneligibleReason == rhs.schemaIneligibleReason
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -114,6 +156,7 @@ public struct Candidate: Codable, Hashable, Sendable {
         hasher.combine(start)
         hasher.combine(end)
         hasher.combine(schema)
+        hasher.combine(schemaIneligibleReason)
     }
 
     public func applying(to source: String) throws -> String {
@@ -163,7 +206,9 @@ public struct Candidate: Codable, Hashable, Sendable {
                   endLine: endLine, endUTF16Column: endUTF16Column, rule: rule, before: before,
                   after: after, suggestion: suggestion, suppression: reason, expression: expression,
                   likelyEquivalent: likelyEquivalent, start: start, end: end,
-                  schema: schema, isMessageString: isMessageString, suppressionLine: line, legacyID: legacyID)
+                  schema: schema, schemaIneligibleReason: schemaIneligibleReason,
+                  isMessageString: isMessageString, suppressionLine: line, legacyID: legacyID,
+                  statementStart: statementStart, statementEnd: statementEnd)
     }
 }
 
@@ -174,6 +219,7 @@ enum SiteKind: String, Codable, Hashable, Sendable {
     case scalarInt
     case ternary
     case nilCoalescing
+    case expression
 }
 
 struct SchemaSite: Codable, Hashable, Sendable {
@@ -277,6 +323,8 @@ public struct RunStats: Codable, Sendable {
     public internal(set) var resumed = 0
     public internal(set) var timing: [String: PhaseTiming]?
     public internal(set) var sourceRoutes: [String: Int]?
+    public internal(set) var schemaIneligibleReasons: [String: Int]?
+    public internal(set) var siblingSkipped: Int?
     public internal(set) var reusedEdits: Int?
     public internal(set) var buildCache: String?
     public internal(set) var buildCacheDetail: String?
@@ -304,6 +352,8 @@ public struct RunStats: Codable, Sendable {
         resumed = try c.decodeIfPresent(Int.self, forKey: .resumed) ?? 0
         timing = try c.decodeIfPresent([String: PhaseTiming].self, forKey: .timing)
         sourceRoutes = try c.decodeIfPresent([String: Int].self, forKey: .sourceRoutes)
+        schemaIneligibleReasons = try c.decodeIfPresent([String: Int].self, forKey: .schemaIneligibleReasons)
+        siblingSkipped = try c.decodeIfPresent(Int.self, forKey: .siblingSkipped)
         reusedEdits = try c.decodeIfPresent(Int.self, forKey: .reusedEdits)
         buildCache = try c.decodeIfPresent(String.self, forKey: .buildCache)
         buildCacheDetail = try c.decodeIfPresent(String.self, forKey: .buildCacheDetail)

@@ -8,7 +8,7 @@ import Glibc
 
 @main
 struct SwiftTMT {
-    static let version = "0.9.8"
+    static let version = "0.9.9"
 
     static func main() {
         Interruptions.install()
@@ -157,6 +157,15 @@ struct SwiftTMT {
             case "--jobs", "-j":
                 guard let n = Int(try value()), (1...64).contains(n) else { throw TMTError("Set --jobs between 1 and 64") }
                 config.jobs = n; cliSet.insert("jobs")
+            case "--workers", "-w":
+                guard let n = Int(try value()), (1...16).contains(n) else { throw TMTError("Set --workers between 1 and 16") }
+                config.workers = n; cliSet.insert("workers")
+            case "--skip-siblings":
+                let raw = try value()
+                guard let mode = SiblingSkipMode(rawValue: raw) else {
+                    throw TMTError("--skip-siblings expects off, expression, or statement")
+                }
+                config.skipSiblings = mode; cliSet.insert("skip_siblings")
             case "--timeout": config.timeout = try interval(); cliSet.insert("timeout")
             case "--timeout-as-killed": try flag(); config.timeoutAsKilled = true; cliSet.insert("timeout_as_killed")
             case "--build-timeout": config.buildTimeout = try interval(); cliSet.insert("build_timeout")
@@ -229,6 +238,8 @@ struct SwiftTMT {
             }
             if !cliSet.contains("workspace_root"), let v = fc.workspaceRoot { config.workspace = resolveRel(v) }
             if !cliSet.contains("jobs"), let v = fc.jobs { config.jobs = v }
+            if !cliSet.contains("workers"), let v = fc.workers { config.workers = v }
+            if !cliSet.contains("skip_siblings"), let v = fc.skipSiblings { config.skipSiblings = v }
             if !cliSet.contains("timeout"), let v = fc.timeout { config.timeout = v }
             if !cliSet.contains("timeout_as_killed"), let v = fc.timeoutAsKilled { config.timeoutAsKilled = v }
             if !cliSet.contains("build_timeout"), let v = fc.buildTimeout { config.buildTimeout = v }
@@ -301,6 +312,12 @@ struct SwiftTMT {
         }
         if config.undoChanges, config.since == nil { throw TMTError("--undo-changes requires --since") }
         if config.audit, config.sourceOnly { throw TMTError("--audit requires the shared execution route") }
+        if config.skipSiblings != .off, config.minScore != nil {
+            throw TMTError("--skip-siblings cannot be combined with --min-score because skipped siblings produce a partial evaluation")
+        }
+        if config.skipSiblings != .off, config.audit {
+            throw TMTError("--skip-siblings cannot be combined with --audit")
+        }
         if config.buildCache != nil, isList { throw TMTError("--build-cache is not supported with list") }
         if emitTodos != nil, isList { throw TMTError("--emit-todos is not supported with list") }
         if replaceBaseline, writeBaseline == nil { throw TMTError("--replace-baseline requires --write-baseline") }
@@ -489,7 +506,7 @@ struct SwiftTMT {
         "--filter", "--test", "--skip-filter", "--swift", "--swift-build-system", "--workspace-root", "--checkpoint",
         "--baseline", "--write-baseline", "--replace-baseline", "--format", "--out", "--emit-todos",
         "--verbose", "-v", "--markdown-summary", "--ignore-likely-equivalent", "--text-out", "--json-out", "--jsonl-out", "--sarif-out", "--markdown-out",
-        "--html-out", "--jobs", "-j", "--timeout", "--timeout-as-killed", "--build-timeout", "--kill-grace",
+        "--html-out", "--jobs", "-j", "--workers", "-w", "--skip-siblings", "--timeout", "--timeout-as-killed", "--build-timeout", "--kill-grace",
         "--after-abnormal-exit", "--after-failed-trial", "--min-score", "--build-cache", "--build-log",
         "--shard", "--xcode", "--scheme", "--destination"
     ]
@@ -606,7 +623,9 @@ struct SwiftTMT {
       --destination DESTINATION        Xcode destination (default platform=macOS)
       --swift PATH                     SwiftPM driver (or TMT_SWIFT_DRIVER)
       --swift-build-system SYSTEM      SwiftPM build system override
-      --jobs N, -j N                   Total SwiftPM build concurrency
+      --jobs N, -j N                   Total build concurrency (1..64)
+      --workers N, -w N                Parallel candidate evaluation workers (1..16; clones Xcode Simulators automatically)
+      --skip-siblings MODE             Skip remaining siblings after a survivor: off|expression|statement (incompatible with --min-score)
       --timeout SECONDS                Test timeout (baseline default 120s; mutant replays default adaptive 5s + 5x baseline, capped at 120s)
       --timeout-as-killed              Count mutant test timeouts as killed instead of incomplete (build/baseline timeouts stay unaffected)
       --build-timeout SECONDS          Build timeout (default 600)
