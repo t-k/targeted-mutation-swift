@@ -2,6 +2,17 @@ import Foundation
 import Testing
 @testable import TMTCore
 
+private var v099SwiftDriver: String {
+    if let env = ProcessInfo.processInfo.environment["TMT_SWIFT_DRIVER"], !env.isEmpty {
+        return env
+    }
+    #if os(macOS)
+    return "/usr/bin/swift"
+    #else
+    return "swift"
+    #endif
+}
+
 private final class MockSimulatorClient: SimulatorClient, @unchecked Sendable {
     private let lock = NSLock()
     var devices: [SimulatorDevice]
@@ -254,7 +265,7 @@ private final class MockSimulatorClient: SimulatorClient, @unchecked Sendable {
     }
     """.write(to: project.appendingPathComponent("Tests/DemoTests/GeometryTests.swift"), atomically: true, encoding: .utf8)
 
-    var config = Configuration(project: project, swift: "/usr/bin/swift")
+    var config = Configuration(project: project, swift: v099SwiftDriver)
     config.full = true
     config.deterministic = true
     config.rules = ["float-literal", "string-empty", "boolean-literal"]
@@ -392,7 +403,7 @@ private final class MockSimulatorClient: SimulatorClient, @unchecked Sendable {
     """.write(to: project.appendingPathComponent("Tests/DemoTests/CoordsTests.swift"), atomically: true, encoding: .utf8)
 
     // 1. --skip-siblings with --min-score must be rejected.
-    var rejected = Configuration(project: project, swift: "/usr/bin/swift")
+    var rejected = Configuration(project: project, swift: v099SwiftDriver)
     rejected.skipSiblings = .expression
     rejected.minScore = 80
     #expect(throws: TMTError.self) {
@@ -402,7 +413,7 @@ private final class MockSimulatorClient: SimulatorClient, @unchecked Sendable {
     // 2. Expression mode: 0.4 has 2 mutations (0.0, 1.0) -> 1 survives, 1 skipped;
     //    0.6 is a separate expression on the same statement -> 1 survives, 1 skipped;
     //    0.8 is killed -> neither mutation skipped.
-    var exprConfig = Configuration(project: project, swift: "/usr/bin/swift")
+    var exprConfig = Configuration(project: project, swift: v099SwiftDriver)
     exprConfig.full = true
     exprConfig.rules = ["float-literal"]
     exprConfig.skipSiblings = .expression
@@ -414,7 +425,7 @@ private final class MockSimulatorClient: SimulatorClient, @unchecked Sendable {
 
     // 3. Statement mode: 0.4 and 0.6 are in the same statement -> 1 survives, 3 skipped;
     //    0.8 is killed -> 2 killed.
-    var stmtConfig = Configuration(project: project, swift: "/usr/bin/swift")
+    var stmtConfig = Configuration(project: project, swift: v099SwiftDriver)
     stmtConfig.full = true
     stmtConfig.rules = ["float-literal"]
     stmtConfig.skipSiblings = .statement
@@ -514,7 +525,7 @@ private final class MockSimulatorClient: SimulatorClient, @unchecked Sendable {
     #expect(applied.overlappingIDs.contains(leadingLit.id), "Leading literal sharing start offset must be recorded as overlapping-site")
 
     // 3. --skip-siblings + --audit must be rejected.
-    var badAudit = Configuration(project: tmp, swift: "/usr/bin/swift")
+    var badAudit = Configuration(project: tmp, swift: v099SwiftDriver)
     badAudit.skipSiblings = .expression
     badAudit.audit = true
     #expect(throws: TMTError.self) { _ = try Campaign.run(badAudit) }
@@ -573,7 +584,7 @@ private final class MockSimulatorClient: SimulatorClient, @unchecked Sendable {
     }
     """.write(to: project.appendingPathComponent("Tests/DemoTests/MixedTests.swift"), atomically: true, encoding: .utf8)
 
-    var config = Configuration(project: project, swift: "/usr/bin/swift")
+    var config = Configuration(project: project, swift: v099SwiftDriver)
     config.full = true
     config.rules = ["float-literal"]
     let report = try Campaign.run(config)
