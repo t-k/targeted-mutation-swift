@@ -176,18 +176,42 @@ public enum Campaign {
         let started = ContinuousClock.now
         let telemetry = Telemetry(progress)
         telemetry.phase("Creating workspace snapshot")
-        let workspace = try telemetry.measure("snapshot") {
+        var workspace = try telemetry.measure("snapshot") {
             let excluded = (config.checkpoint.map { [$0] } ?? []) + (config.buildLog.map { [$0] } ?? []) + config.excludedOutputPaths
             return try Workspace(project: config.project, workspace: config.workspace ?? config.project, excludingPaths: excluded)
         }
         do {
+            if config.buildCache != nil { try workspace.excludeBaseline(ids: config.baselineIDs) }
             let result = try evaluate(config, workspace: workspace, started: started, telemetry: telemetry)
-            try workspace.cleanup()
-            return result
+            return finish(result, root: workspace.root, cleanup: workspace.cleanup)
         } catch {
             try? workspace.cleanup()
             throw error
         }
+    }
+
+    /// Removes the temporary workspace without ever losing a finished report. A process that outlived an interrupted run
+    /// can still be writing into the workspace, so removal is retried before it is reported as a warning.
+    static func finish(_ report: Report, root: URL, attempts: Int = 3, retryDelay: TimeInterval = 0.2,
+                       cleanup: () throws -> Void) -> Report {
+        var failure = ""
+        for attempt in 1...max(1, attempts) {
+            do {
+                try cleanup()
+                return report
+            } catch {
+                if !FileManager.default.fileExists(atPath: root.path) { return report }
+                failure = String(describing: error)
+                if attempt < attempts { Thread.sleep(forTimeInterval: retryDelay) }
+            }
+        }
+        let warning = "Could not remove the temporary workspace \(root.path): \(failure)"
+        try? FileHandle.standardError.write(contentsOf: Data("targeted-mutation-swift: Warning: \(Reporting.safe(warning))\n".utf8))
+        var stats = report.stats
+        stats.warnings = (stats.warnings ?? []) + [warning]
+        return Report(findings: report.findings, stats: stats, elapsedSeconds: report.elapsedSeconds,
+                      minScore: report.minScore, evaluation: report.evaluation,
+                      ignoreLikelyEquivalent: report.ignoreLikelyEquivalent == true, capabilities: report.capabilities)
     }
 
     private struct Plan {
@@ -797,7 +821,7 @@ public enum Campaign {
                 defer {
                     traceServer?.stop()
                     for (path, original) in xcuiOriginals {
-                        try? original.write(to: shared.source(path), atomically: true, encoding: .utf8)
+                        try? FileTimes.write(original, to: shared.source(path))
                     }
                 }
                 func traceEnvironment(for directory: URL, extra: [String: String] = [:]) -> [String: String] {
@@ -819,7 +843,7 @@ public enum Campaign {
                         if !failingUI.isEmpty {
                             for path in failingUI {
                                 if let original = xcuiOriginals.removeValue(forKey: path) {
-                                    try original.write(to: shared.source(path), atomically: true, encoding: .utf8)
+                                    try FileTimes.write(original, to: shared.source(path))
                                 }
                             }
                             telemetry.phase("Retrying shared test bundle without XCUI bridge on \(failingUI.count) file(s)")
@@ -845,7 +869,7 @@ public enum Campaign {
                         if excludedSiteCount > 0, excludedSiteCount < totalSites {
                             for path in instrumentedFiles {
                                 guard let source = selection.sources[path] else { throw TMTError("Missing source: \(path)") }
-                                try source.text.write(to: shared.source(path), atomically: true, encoding: .utf8)
+                                try FileTimes.write(source.text, to: shared.source(path))
                             }
                             for (id, variant) in variants {
                                 if let site = variant.candidate.schema, excludedSites[variant.candidate.file]?.contains(site) == true {
@@ -872,7 +896,7 @@ public enum Campaign {
                         if !failing.isEmpty, failing.count < instrumentedFiles.count {
                             for path in instrumentedFiles {
                                 guard let source = selection.sources[path] else { throw TMTError("Missing source: \(path)") }
-                                try source.text.write(to: shared.source(path), atomically: true, encoding: .utf8)
+                                try FileTimes.write(source.text, to: shared.source(path))
                             }
                             for (id, variant) in variants where failing.contains(variant.candidate.file) {
                                 sourceReasons[id] = "shared-build-failed"
@@ -906,6 +930,9 @@ public enum Campaign {
                         var controlPassed = false
                         var observations = Observations(path: trace)
 
+                        // Xcode forwards the trace settings through the test runner, and an app launched by a UI test may not
+                        // inherit them. There an empty trace stays inconclusive and the candidates are replayed.
+                        if config.xcode == nil { try Observations.arm(trace) }
                         telemetry.phase("Validating shared test bundle")
                         var controlWriteError = false
                         let controlStart = ContinuousClock.now
@@ -916,6 +943,8 @@ public enum Campaign {
                         }
                         let controlDuration = controlStart.duration(to: .now).components
                         let controlElapsed = Double(controlDuration.seconds) + Double(controlDuration.attoseconds) / 1e18
+                        // A child process can fail to write its trace without failing the test that started it.
+                        if run.detail.contains("Could not write targeted-mutation-swift trace") { controlWriteError = true }
                         if !controlWriteError, run.state == .passed, run.inventory == normalInventory {
                             observations = Observations(path: trace)
                             controlPassed = true
@@ -1162,7 +1191,7 @@ public enum Campaign {
                                             sharedState.incrementSemanticReused()
                                         } else if config.deterministic, case .inputGap(let detail) = decision {
                                             finding = Finding(item, .inputGap, "observed", detail, reachedTests: siteReachedTests)
-                                        } else if config.deterministic, !frozenObservations.events.isEmpty, !frozenObservations.reached(variant.site) {
+                                        } else if config.deterministic, frozenObservations.provesReachability, !frozenObservations.reached(variant.site) {
                                             let isComparison = item.schema?.resolvedKind == .comparison
                                             let target = isComparison ? "comparison" : "expression"
                                             finding = Finding(item, .unreached, "observed",
@@ -1257,7 +1286,7 @@ public enum Campaign {
                                                     let activated = evidence.activated(variant.selector)
                                                     if !replayWriteError,
                                                        let verdict = Assessment.shared(result, baseline: frozenNormalInventory, activated: activated,
-                                                                                       reached: reached || !config.deterministic || frozenObservations.events.isEmpty) {
+                                                                                       reached: reached || !config.deterministic || !frozenObservations.provesReachability) {
                                                         if verdict == .survivor {
                                                             finding = classifySurvivor(item, variant, evidence,
                                                                                        result.inventory, siteReachedTests)
@@ -1332,10 +1361,10 @@ public enum Campaign {
                     if !pending.isEmpty {
                         for path in instrumentedFiles {
                             guard let source = selection.sources[path] else { throw TMTError("Missing source: \(path)") }
-                            try source.text.write(to: shared.source(path), atomically: true, encoding: .utf8)
+                            try FileTimes.write(source.text, to: shared.source(path))
                         }
                         for (path, original) in xcuiOriginals {
-                            try original.write(to: shared.source(path), atomically: true, encoding: .utf8)
+                            try FileTimes.write(original, to: shared.source(path))
                         }
                         xcuiOriginals.removeAll()
                     }
@@ -1957,7 +1986,7 @@ public enum Campaign {
             let current = try String(contentsOf: file, encoding: .utf8)
             guard current == source.text else { throw TMTError("Source checkout changed between mutants") }
             let mutated = try item.applying(to: source.text)
-            try mutated.write(to: file, atomically: true, encoding: .utf8)
+            try FileTimes.write(mutated, to: file)
             let buildStart = ContinuousClock.now
             let build = try telemetry.measure("source-build") { try backend.build(lane, phase: "Building source mutant \(item.file):\(item.line)", telemetry: telemetry) }
             let buildDuration = buildStart.duration(to: .now).components
@@ -1999,7 +2028,7 @@ public enum Campaign {
                 result = Finding(item, .error, "source-replay", String(describing: error))
             }
         }
-        do { try source.text.write(to: file, atomically: true, encoding: .utf8) }
+        do { try FileTimes.write(source.text, to: file) }
         catch { return Finding(item, .error, "restore-failed", String(describing: error)) }
         return result
     }

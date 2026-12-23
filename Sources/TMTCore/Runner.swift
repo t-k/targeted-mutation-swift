@@ -240,7 +240,9 @@ struct CommandResult: Sendable {
         guard trimmed.count > limit else { return trimmed }
         let tail = String(trimmed.suffix(limit)).trimmingCharacters(in: .whitespacesAndNewlines)
         let lines = trimmed.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-        guard let errorIndex = lines.firstIndex(where: { isDiagnosticErrorLine($0) }) else {
+        // The reason for a crash outranks earlier assertion failures, and its backtrace can fill the whole tail.
+        let crashIndex = RuntimeTrap.mayBeReported(in: trimmed) ? lines.firstIndex { RuntimeTrap.isReportLine($0) } : nil
+        guard let errorIndex = crashIndex ?? lines.firstIndex(where: { isToolErrorLine($0) }) else {
             return tail
         }
         let errorLine = String(lines[errorIndex])
@@ -270,8 +272,13 @@ struct CommandResult: Sendable {
         return head + separator + shortTail
     }
 
-    private static func isDiagnosticErrorLine(_ line: Substring) -> Bool {
+    static func isDiagnosticErrorLine(_ line: Substring) -> Bool {
+        RuntimeTrap.isReportLine(line) || isToolErrorLine(line)
+    }
+
+    private static func isToolErrorLine(_ line: Substring) -> Bool {
         if line.contains(": error:") || line.contains(": fatal error:") { return true }
+        if line.contains(RuntimeTrap.exitSignalPrefix) { return true }
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         return trimmed.hasPrefix("error:") || trimmed.hasPrefix("fatal error:")
     }
@@ -467,6 +474,56 @@ private final class HeartbeatGuard: @unchecked Sendable {
     }
 }
 
+/// Evidence that a test process was stopped by a Swift runtime trap.
+///
+/// `swift test` reports a child that died from a signal as its own exit code 1, so the signal alone is not enough.
+enum RuntimeTrap {
+    static let signals: Set<Int32> = [SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGSEGV]
+    static let exitSignalPrefix = "Exited with unexpected signal code "
+    // SIGBUS is 7 on Linux and 10 on Apple platforms. Accept both because the log can come from either.
+    private static let reportedSignals: Set<Int> = [4, 5, 6, 7, 10, 11]
+    private static let markers = ["Fatal error:", "Swift runtime failure:", "*** Program crashed:",
+                                  "Precondition failed:", "Assertion failed:"]
+    private static let bareMessages = ["Fatal error", "Precondition failed", "Assertion failed"]
+
+    static func isReported(in output: String) -> Bool {
+        mayBeReported(in: output) && output.split(whereSeparator: \.isNewline).contains { isReportLine($0) }
+    }
+
+    /// Byte search that rules out ordinary logs, so multi-megabyte build output is not matched line by line.
+    static func mayBeReported(in output: String) -> Bool {
+        var output = output
+        return output.withUTF8 { text in (markers + bareMessages).contains { contains(text, Array($0.utf8)) } }
+    }
+
+    private static func contains(_ text: UnsafeBufferPointer<UInt8>, _ phrase: [UInt8]) -> Bool {
+        guard var cursor = text.baseAddress.map({ UnsafeRawPointer($0) }), let first = phrase.first else { return false }
+        let end = cursor + text.count
+        while cursor + phrase.count <= end,
+              let hit = memchr(cursor, Int32(first), cursor.distance(to: end) - phrase.count + 1) {
+            if memcmp(hit, phrase, phrase.count) == 0 { return true }
+            cursor = UnsafeRawPointer(hit) + 1
+        }
+        return false
+    }
+
+    /// `precondition(false)` without a message prints "File.swift:3: Precondition failed" with no trailing colon.
+    /// That form must end the line and follow the location, so prose containing the words does not match.
+    static func isReportLine(_ line: Substring) -> Bool {
+        if markers.contains(where: { line.contains($0) }) { return true }
+        let text = line.trimmingCharacters(in: .whitespaces)
+        return bareMessages.contains { text == $0 || text.hasSuffix(": " + $0) }
+    }
+
+    /// SwiftPM can print this line in the middle of a backtrace line, so it is not anchored to the line start.
+    static func hasTrapExitSignal(in output: String) -> Bool {
+        output.split(whereSeparator: \.isNewline).contains { line in
+            guard let prefix = line.range(of: exitSignalPrefix) else { return false }
+            return Int(line[prefix.upperBound...].prefix(while: \.isNumber)).map(reportedSignals.contains) ?? false
+        }
+    }
+}
+
 enum TestState: Sendable {
     case passed, failed, crashed, timedOut, nonViable, unconfirmed
 }
@@ -568,20 +625,17 @@ struct TestResult: Sendable {
         }
 
         var lastStartedTest: String?
+        var xctestStarted = false
+        var swiftTestingStarted = false
         for line in result.output.split(whereSeparator: \.isNewline) {
             let text = line.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("Test Case '"), let closing = line.dropFirst(11).firstIndex(of: "'") {
-                let caseName = String(line[line.index(line.startIndex, offsetBy: 11)..<closing])
-                let afterQuote = line[line.index(after: closing)...]
-                if afterQuote.hasPrefix(" started.") {
-                    lastStartedTest = caseName
-                }
-            } else if line.hasPrefix("◇ Test "), let startedRange = line.range(of: " started.") {
-                let testName = String(line[line.index(line.startIndex, offsetBy: 7)..<startedRange.lowerBound])
-                if !testName.isEmpty && !testName.hasPrefix("run ") {
-                    lastStartedTest = testName
-                }
+            if text.hasPrefix("Test Suite 'All tests' started") || text.hasPrefix("Test Suite 'Selected tests' started") ||
+                text.hasPrefix("Test Case '") {
+                xctestStarted = true
+            } else if text.hasPrefix("◇ Test ") {
+                swiftTestingStarted = true
             }
+            if let name = startedTestName(in: line) { lastStartedTest = name }
             if text.hasPrefix("Test Suite 'All tests' ") || text.hasPrefix("Test Suite 'Selected tests' ") {
                 xctestRootEnded = text.contains("' passed at ") || text.contains("' failed at ")
                 if xctestRootEnded { xcFailed = text.contains("' failed at ") }
@@ -618,11 +672,14 @@ struct TestResult: Sendable {
         let names = Dictionary(grouping: inventory) { $0.hasPrefix("xctest:") }
         let xcNamed = names[true]?.count ?? 0
         let swiftNamed = names[false]?.count ?? 0
+        // A framework that started but never printed its summary died midway, even if the other one finished.
+        let xctestUnfinished = xctestStarted && xctestCount == nil
+        let swiftTestingUnfinished = swiftTestingStarted && swiftCount == nil && !swiftEventCompleted
         let completed = (xctestCount != nil || swiftCount != nil || swiftEventCompleted) &&
+            !xctestUnfinished && !swiftTestingUnfinished &&
             xcNamed == (xctestCount ?? 0) && swiftNamed == (swiftCount ?? 0) &&
             Set(inventory).count == inventory.count
         let state: TestState
-        let trapSignals: Set<Int32> = [SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGSEGV]
         let suiteStarted = result.output.contains("◇ Test run started.") ||
             result.output.contains("Test Suite 'All tests' started") ||
             result.output.contains("Test Suite 'Selected tests' started") ||
@@ -630,9 +687,9 @@ struct TestResult: Sendable {
             result.output.contains("◇ Test ")
         let traceWriteFailed = result.output.contains("Could not write targeted-mutation-swift trace")
         let runtimeTrap = !completed && suiteStarted && !result.success && !traceWriteFailed && (
-            trapSignals.contains(result.signal) ||
-            result.output.contains("Fatal error:") ||
-            result.output.contains("Swift runtime failure:")
+            RuntimeTrap.signals.contains(result.signal) ||
+            RuntimeTrap.isReported(in: result.output) ||
+            RuntimeTrap.hasTrapExitSignal(in: result.output)
         )
         if result.timedOut { state = .timedOut }
         else if completed, !result.success, !failures.isEmpty, result.signal == 0,
@@ -658,21 +715,25 @@ struct TestResult: Sendable {
         return TestResult(state: state, inventory: inventory.sorted(), failedTests: failures.sorted(), detail: detail)
     }
 
+    /// Name of the test announced by a "started" line. XCTest ends the line with "started." on Apple platforms
+    /// and with "started at <date>" on Linux.
+    private static func startedTestName(in line: Substring) -> String? {
+        if line.hasPrefix("Test Case '"), let closing = line.dropFirst(11).firstIndex(of: "'") {
+            let afterQuote = line[line.index(after: closing)...]
+            guard afterQuote.hasPrefix(" started.") || afterQuote.hasPrefix(" started at ") else { return nil }
+            return String(line[line.index(line.startIndex, offsetBy: 11)..<closing])
+        }
+        guard line.hasPrefix("◇ Test "), let startedRange = line.range(of: " started.") else { return nil }
+        let testName = String(line[line.index(line.startIndex, offsetBy: 7)..<startedRange.lowerBound])
+        // "◇ Test run started." announces the whole run, not a test named "run".
+        guard !testName.isEmpty, testName != "run", !testName.hasPrefix("run ") else { return nil }
+        return testName
+    }
+
     static func extractLastStartedTest(from output: String) -> String? {
         var lastStartedTest: String?
         for line in output.split(whereSeparator: \.isNewline) {
-            if line.hasPrefix("Test Case '"), let closing = line.dropFirst(11).firstIndex(of: "'") {
-                let caseName = String(line[line.index(line.startIndex, offsetBy: 11)..<closing])
-                let afterQuote = line[line.index(after: closing)...]
-                if afterQuote.hasPrefix(" started.") {
-                    lastStartedTest = caseName
-                }
-            } else if line.hasPrefix("◇ Test "), let startedRange = line.range(of: " started.") {
-                let testName = String(line[line.index(line.startIndex, offsetBy: 7)..<startedRange.lowerBound])
-                if !testName.isEmpty && !testName.hasPrefix("run ") {
-                    lastStartedTest = testName
-                }
-            }
+            if let name = startedTestName(in: line) { lastStartedTest = name }
         }
         return lastStartedTest
     }
@@ -1010,10 +1071,8 @@ struct Backend: Sendable {
         let traceWriteFailed = results.output.contains("Could not write targeted-mutation-swift trace")
         let suiteStarted = results.output.contains("Test Suite '") || results.output.contains("Test Case '") ||
             results.output.contains("◇ Test run started.")
-        let xcodeTrap = !results.success && results.signal == 0 && !traceWriteFailed && suiteStarted && (
-            results.output.contains("Fatal error:") ||
-            results.output.contains("Swift runtime failure:")
-        )
+        let xcodeTrap = !results.success && results.signal == 0 && !traceWriteFailed && suiteStarted &&
+            RuntimeTrap.isReported(in: results.output)
         func classifyUnconfirmed(zeroTests: Bool = false) -> TestResult {
             if let editedFile, BuildClassifier.verdict(results, file: editedFile, projectRoot: lane.project) == .nonViable {
                 return TestResult(state: .nonViable, inventory: [], failedTests: [], detail: results.brief)

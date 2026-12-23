@@ -17,6 +17,19 @@ struct Observations: Sendable {
         events = Set((try? FileManager.default.contentsOfDirectory(atPath: path.path)) ?? [])
     }
 
+    /// Written by the tool before a control run. If it is still there afterwards, an empty trace means
+    /// that no site was reached, not that tracing did not work.
+    static let readyMarker = "trace-ready"
+
+    static func arm(_ directory: URL) throws {
+        guard FileManager.default.createFile(atPath: directory.appendingPathComponent(readyMarker).path, contents: nil) else {
+            throw TMTError("Could not write the trace directory: \(directory.path)")
+        }
+    }
+
+    /// Whether a missing `r-` event proves that a site was not reached.
+    var provesReachability: Bool { !events.isEmpty }
+
     func reached(_ site: String) -> Bool { events.contains("r-\(site)") }
     func activated(_ selector: Int) -> Bool { events.contains("a-\(selector)") }
     func diverged(_ site: String) -> Bool { events.contains("d-\(site)") }
@@ -527,7 +540,7 @@ enum Instrumentation {
             if cursor > 0 {
                 output += map.bytes[cursor...]
                 output += runtime.replacingOccurrences(of: "__PREFIX__", with: prefix).utf8
-                try Data(output).write(to: lane.source(file), options: .atomic)
+                try FileTimes.write(Data(output), to: lane.source(file))
                 siteLinesByFile[file] = fileSiteLines
             }
         }
@@ -876,7 +889,7 @@ enum XCUIBridge {
                   source.contains("XCTest"), source.contains(".launch") else { continue }
             guard let rewritten = instrument(source: source, file: relative) else { continue }
             originals[relative] = source
-            try rewritten.write(to: url, atomically: true, encoding: .utf8)
+            try FileTimes.write(rewritten, to: url)
         }
         return originals
     }

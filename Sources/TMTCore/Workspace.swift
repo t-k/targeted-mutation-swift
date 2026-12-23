@@ -6,6 +6,72 @@ import Darwin
 import Glibc
 #endif
 
+/// Build systems decide what to recompile from modification times, so copies must keep them and edits must change them.
+enum FileTimes {
+    private static func status(_ path: String) -> stat? {
+        var info = stat()
+        return lstat(path, &info) == 0 ? info : nil
+    }
+
+    static func modification(of url: URL) -> timespec? { status(url.path).map(modification) }
+
+    private static func modification(_ info: stat) -> timespec {
+        #if canImport(Darwin)
+        info.st_mtimespec
+        #else
+        info.st_mtim
+        #endif
+    }
+
+    private static func access(_ info: stat) -> timespec {
+        #if canImport(Darwin)
+        info.st_atimespec
+        #else
+        info.st_atim
+        #endif
+    }
+
+    private static func set(_ path: String, access: timespec, modification: timespec) -> Bool {
+        utimensat(AT_FDCWD, path, [access, modification], AT_SYMLINK_NOFOLLOW) == 0
+    }
+
+    /// Copies the nanosecond timestamps of one file, which `FileManager.copyItem` drops on Linux.
+    /// Best effort: on a file system that rejects it, the copy is still correct and only costs extra compilation.
+    static func restore(from source: URL, to destination: URL) {
+        guard let info = status(source.path) else { return }
+        _ = set(destination.path, access: access(info), modification: modification(info))
+    }
+
+    /// Copies the timestamps of a whole tree. Symlinks are not followed.
+    static func restoreTree(from source: URL, to destination: URL) {
+        if let info = status(source.path), info.st_mode & S_IFMT == S_IFDIR {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: source.path)) ?? [] {
+                restoreTree(from: source.appendingPathComponent(name), to: destination.appendingPathComponent(name))
+            }
+        }
+        // A directory comes after its children so that nothing changes its time again.
+        restore(from: source, to: destination)
+    }
+
+    /// Replaces a file and guarantees a strictly newer modification time, even when both writes fall into one clock tick
+    /// or the previous time lies in the future.
+    static func write(_ data: Data, to url: URL) throws {
+        let previous = modification(of: url)
+        try data.write(to: url, options: .atomic)
+        guard let previous, let info = status(url.path) else { return }
+        let current = modification(info)
+        if (current.tv_sec, current.tv_nsec) <= (previous.tv_sec, previous.tv_nsec) {
+            // Not best effort: with an unchanged time the build could silently test the previous source.
+            guard set(url.path, access: access(info),
+                      modification: timespec(tv_sec: previous.tv_sec + 1, tv_nsec: previous.tv_nsec)) else {
+                throw TMTError("Could not advance the modification time of \(url.path): \(String(cString: strerror(errno)))")
+            }
+        }
+    }
+
+    static func write(_ text: String, to url: URL) throws { try write(Data(text.utf8), to: url) }
+}
+
 struct Lane: Sendable {
     let root: URL
     let checkout: URL
@@ -33,6 +99,8 @@ struct Workspace {
     let root: URL
     let seed: URL
     let projectPath: String
+    /// Output files left out of the snapshot, relative to the workspace root.
+    private(set) var excludedOutputs: Set<String> = []
 
     init(project: URL, workspace: URL, excluding: URL? = nil) throws {
         try self.init(project: project, workspace: workspace, excludingPaths: excluding.map { [$0] } ?? [])
@@ -69,6 +137,42 @@ struct Workspace {
             try? FileManager.default.removeItem(at: root)
             throw error
         }
+        excludedOutputs = Set(excludingPaths.compactMap { path in
+            // An output that does not exist yet has no canonical path, but its directory usually has one.
+            let parent = Self.canonical(path.deletingLastPathComponent())
+            return Self.relative(parent.appendingPathComponent(path.lastPathComponent), to: original)
+        })
+    }
+
+    /// Drops the baseline selected with `--baseline` from the snapshot, as `--write-baseline` already does for its file.
+    /// Otherwise writing a baseline inside the project invalidates the build cache of the next run.
+    /// Only the parsed entries are configured, so the file is recognized by holding exactly those candidate IDs.
+    mutating func excludeBaseline(ids: Set<String>) throws {
+        let manager = FileManager.default
+        guard !ids.isEmpty,
+              let files = manager.enumerator(at: seed, includingPropertiesForKeys: [.isRegularFileKey]) else { return }
+        for case let file as URL in files where file.pathExtension.lowercased() == "json" {
+            guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
+                  let path = Self.relative(file, to: seed),
+                  let entries = try? Reporting.baselineEntries(from: file), Set(entries.map(\.id)) == ids else { continue }
+            try manager.removeItem(at: file)
+            excludedOutputs.insert(path)
+        }
+    }
+
+    /// Snapshot directories that exist only to hold excluded outputs. Creating one must not look like a source change.
+    func outputOnlyDirectories() -> Set<String> {
+        var result: Set<String> = []
+        for output in excludedOutputs {
+            var directory = (output as NSString).deletingLastPathComponent
+            while !directory.isEmpty {
+                let contents = try? FileManager.default.contentsOfDirectory(atPath: seed.appendingPathComponent(directory).path)
+                guard let contents, contents.allSatisfy({ result.contains(directory + "/" + $0) }) else { break }
+                result.insert(directory)
+                directory = (directory as NSString).deletingLastPathComponent
+            }
+        }
+        return result
     }
 
     func cleanup() throws { try FileManager.default.removeItem(at: root) }
@@ -152,7 +256,10 @@ struct Workspace {
                          excluding: excluding, requiredAncestors: requiredAncestors,
                          applyExclusions: applyExclusions, rootExclusionBases: bases)
             } else if properties.isRegularFile == true {
-                if tmt_clone_file(entry.path, output.path) != 0 { try fm.copyItem(at: entry, to: output) }
+                if tmt_clone_file(entry.path, output.path) != 0 {
+                    try fm.copyItem(at: entry, to: output)
+                    FileTimes.restore(from: entry, to: output)
+                }
             }
         }
     }

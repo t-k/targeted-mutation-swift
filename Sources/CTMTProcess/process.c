@@ -220,6 +220,156 @@ static int group_has_other_live_members(pid_t group, pid_t leader) {
     return found;
 }
 #else
+typedef struct {
+    pid_t pid;
+    pid_t ppid;
+    pid_t pgid;
+    char state;
+    long num_threads;
+    // Field 22 of /proc/<pid>/stat: together with the PID it identifies a process across PID reuse.
+    unsigned long long start_time;
+} ProcessStat;
+
+typedef struct {
+    ProcessStat *items;
+    int count;
+    int capacity;
+} ProcessList;
+
+// Returns 1 when the record was read, 0 when the process is gone, and -1 when it exists but could not be inspected.
+static int process_stat(pid_t pid, ProcessStat *record) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%ld/stat", (long)pid);
+    FILE *f = fopen(path, "re");
+    if (!f) return errno == ENOENT || errno == ESRCH ? 0 : -1;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    int read_err = ferror(f);
+    fclose(f);
+    if (read_err || n == 0) {
+        return kill(pid, 0) == 0 || errno != ESRCH ? -1 : 0;
+    }
+    buf[n] = '\0';
+    // The command name may contain spaces and parentheses, so parse from the last closing one.
+    char *rparen = strrchr(buf, ')');
+    if (!rparen || rparen[1] != ' ' || rparen[2] == '\0' || rparen[3] != ' ') return -1;
+    long ppid = 0, pgid = 0, num_threads = 1;
+    unsigned long long start_time = 0;
+    int parsed = sscanf(
+        rparen + 4,
+        "%ld %ld %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %ld %*d %llu",
+        &ppid, &pgid, &num_threads, &start_time
+    );
+    if (parsed != 4) return -1;
+    record->pid = pid;
+    record->ppid = (pid_t)ppid;
+    record->pgid = (pid_t)pgid;
+    record->state = rparen[2];
+    record->num_threads = num_threads;
+    record->start_time = start_time;
+    return 1;
+}
+
+static int stat_is_live(const ProcessStat *record) {
+    if (record->state == 'X') return 0;
+    // A zombie leader can still have running threads.
+    return record->state != 'Z' || record->num_threads > 1;
+}
+
+static int process_is_current(const ProcessStat *expected) {
+    ProcessStat actual;
+    return process_stat(expected->pid, &actual) == 1 && actual.start_time == expected->start_time &&
+        stat_is_live(&actual);
+}
+
+static int list_append(ProcessList *list, const ProcessStat *record, int limit) {
+    if (list->count >= list->capacity) {
+        int next = list->capacity == 0 ? 64 : list->capacity * 2;
+        if (next > limit) return 0;
+        ProcessStat *grown = realloc(list->items, (size_t)next * sizeof(*grown));
+        if (!grown) return 0;
+        list->items = grown;
+        list->capacity = next;
+    }
+    list->items[list->count++] = *record;
+    return 1;
+}
+
+static int list_contains(const ProcessList *list, const ProcessStat *record) {
+    for (int i = 0; i < list->count; ++i) {
+        if (list->items[i].pid == record->pid && list->items[i].start_time == record->start_time) return 1;
+    }
+    return 0;
+}
+
+// Reads the numeric entries of /proc. Unlike macOS there is no unprivileged call that lists the children of one process.
+static void snapshot_processes(ProcessList *all) {
+    all->count = 0;
+    DIR *dir = opendir("/proc");
+    if (!dir) return;
+    struct dirent *ent;
+    while ((ent = readdir(dir))) {
+        char *end = NULL;
+        long pid = strtol(ent->d_name, &end, 10);
+        ProcessStat record;
+        if (!end || *end != '\0' || pid <= 0 || process_stat((pid_t)pid, &record) != 1) continue;
+        if (!list_append(all, &record, 1 << 20)) break;
+    }
+    closedir(dir);
+}
+
+// Adds every live descendant of the leader, or of an already tracked process, that moved to another process group.
+// Tracked processes stay roots of the search because an orphan is reparented and is no longer below the leader.
+static void record_detached_descendants(const ProcessStat *leader, ProcessList *tracked) {
+    ProcessList all = {0};
+    ProcessList family = {0};
+    snapshot_processes(&all);
+    for (int i = 0; i < all.count; ++i) {
+        const ProcessStat *record = &all.items[i];
+        int is_leader = record->pid == leader->pid && record->start_time == leader->start_time;
+        if (is_leader || list_contains(tracked, record)) list_append(&family, record, 1 << 20);
+    }
+    // The family grows while it is scanned, so this visits the whole tree in breadth-first order.
+    for (int parent = 0; parent < family.count; ++parent) {
+        pid_t parent_pid = family.items[parent].pid;
+        for (int i = 0; i < all.count; ++i) {
+            const ProcessStat *record = &all.items[i];
+            if (record->ppid != parent_pid || list_contains(&family, record)) continue;
+            if (!list_append(&family, record, 1 << 20)) break;
+            if (record->pgid != leader->pid && stat_is_live(record)) list_append(tracked, record, 4096);
+        }
+    }
+    free(family.items);
+    free(all.items);
+}
+
+static int any_tracked_alive(const ProcessList *tracked) {
+    for (int i = 0; i < tracked->count; ++i) {
+        if (process_is_current(&tracked->items[i])) return 1;
+    }
+    return 0;
+}
+
+static void signal_tracked(const ProcessList *tracked, int from, int signal_number) {
+    for (int i = tracked->count - 1; i >= from; --i) {
+        if (process_is_current(&tracked->items[i])) kill(tracked->items[i].pid, signal_number);
+    }
+}
+
+// Stops detached descendants before looking for their children, so none of them can fork between the scan and SIGKILL.
+static void kill_detached_descendants(const ProcessStat *leader, ProcessList *tracked) {
+    // Nothing was seen outside the group, and the children of an exited leader are already reparented.
+    if (tracked->count == 0 && !process_is_current(leader)) return;
+    int stopped = 0;
+    for (int pass = 0; pass < 16; ++pass) {
+        signal_tracked(tracked, stopped, SIGSTOP);
+        stopped = tracked->count;
+        record_detached_descendants(leader, tracked);
+        if (tracked->count == stopped) break;
+    }
+    signal_tracked(tracked, 0, SIGKILL);
+}
+
 static int group_has_other_live_members(pid_t group, pid_t leader) {
     DIR *dir = opendir("/proc");
     if (!dir) return 1;
@@ -235,49 +385,14 @@ static int group_has_other_live_members(pid_t group, pid_t leader) {
         char *end = NULL;
         long pid_val = strtol(ent->d_name, &end, 10);
         if (!end || *end != '\0' || pid_val <= 0 || (pid_t)pid_val == leader) continue;
-        char path[64];
-        snprintf(path, sizeof(path), "/proc/%ld/stat", pid_val);
-        FILE *f = fopen(path, "r");
-        if (!f) {
-            if (errno != ENOENT && errno != ESRCH) {
-                found = 1;
-                break;
-            }
-            continue;
-        }
-        char buf[512];
-        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-        int read_err = ferror(f);
-        fclose(f);
-        if (read_err || n == 0) {
-            if (kill((pid_t)pid_val, 0) == 0 || errno != ESRCH) {
-                found = 1;
-                break;
-            }
-            continue;
-        }
-        buf[n] = '\0';
-        char *rparen = strrchr(buf, ')');
-        if (!rparen || rparen[1] != ' ') {
+        ProcessStat record;
+        int status = process_stat((pid_t)pid_val, &record);
+        if (status == 0) continue;
+        // A process that cannot be inspected is treated as a live member.
+        if (status < 0 || (record.pgid == group && stat_is_live(&record))) {
             found = 1;
             break;
         }
-        char state = rparen[2];
-        long ppid = 0, pgrp = 0, num_threads = 1;
-        int parsed = sscanf(
-            rparen + 4,
-            "%ld %ld %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %ld",
-            &ppid, &pgrp, &num_threads
-        );
-        if (parsed < 2) {
-            found = 1;
-            break;
-        }
-        if ((pid_t)pgrp != group) continue;
-        if (state == 'X') continue;
-        if (state == 'Z' && parsed == 3 && num_threads <= 1) continue;
-        found = 1;
-        break;
     }
     closedir(dir);
     return found;
@@ -341,6 +456,11 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
             struct proc_bsdinfo initial_leader;
             int has_leader = process_info(child, &initial_leader);
             int poll_ticks = 0;
+#else
+            ProcessList tracked = {0};
+            ProcessStat leader;
+            int has_leader = process_stat(child, &leader) == 1;
+            uint64_t next_scan = start + 50;
 #endif
             int leader_exited = 0;
             int exited_during_grace = 0;
@@ -363,6 +483,8 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
                         if (has_leader && process_is_current(child, &initial_leader)) {
                             record_descendants(child, &initial_leader, child, 1, &tracked);
                         }
+#else
+                        if (has_leader) record_detached_descendants(&leader, &tracked);
 #endif
                         kill(-child, SIGTERM);
                         uint64_t grace_start = elapsed_ms();
@@ -378,6 +500,8 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
                                 if (has_leader && (grace_ticks % 4 == 0) && process_is_current(child, &initial_leader)) {
                                     record_descendants(child, &initial_leader, child, 1, &tracked);
                                 }
+#else
+                                if (has_leader && grace_ticks % 25 == 24) record_detached_descendants(&leader, &tracked);
 #endif
                                 siginfo_t grace_info = {0};
                                 int grace_pending = waitid(P_PID, child, &grace_info, WEXITED | WNOHANG | WNOWAIT);
@@ -395,15 +519,10 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
                             }
                             if (leader_exited) {
                                 if (!group_has_other_live_members(child, child)) {
-#ifdef __APPLE__
                                     if (!any_tracked_alive(&tracked)) {
                                         exited_during_grace = 1;
                                         break;
                                     }
-#else
-                                    exited_during_grace = 1;
-                                    break;
-#endif
                                 }
                             }
                             grace_ticks += 1;
@@ -424,11 +543,14 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
                             if (process_info(child, &leader)) kill_detached_descendants(child, &leader, child);
                         }
 #else
+                        // Record helpers in other groups while their parents are still attached.
+                        if (has_leader) record_detached_descendants(&leader, &tracked);
                         if (!exceeded && kill_grace_ms == 0) {
                             kill(-child, SIGTERM);
                             struct timespec grace = {.tv_nsec = 100000000};
                             nanosleep(&grace, NULL);
                         }
+                        kill(-child, SIGSTOP);
 #endif
                     }
                     break;
@@ -438,12 +560,25 @@ TMTProcessResult tmt_run_process(const char *command, char *const argv[], char *
                     record_detached_descendants(child, &initial_leader, child, &tracked);
                 }
                 poll_ticks += 1;
+#else
+                // Remember helpers early: once their parent exits they can no longer be traced back to the leader.
+                if (has_leader && elapsed_ms() >= next_scan) {
+                    uint64_t scan_start = elapsed_ms();
+                    record_detached_descendants(&leader, &tracked);
+                    uint64_t scan_end = elapsed_ms();
+                    // A full /proc scan is costly on busy hosts; keep it below roughly 5% of the wait.
+                    uint64_t pause = (scan_end - scan_start) * 20;
+                    next_scan = scan_end + (pause > 50 ? pause : 50);
+                }
 #endif
                 nanosleep(&short_wait, NULL);
             }
             // The leader remains waitable until the group is cleaned up, so its PID/PGID cannot be reused.
 #ifdef __APPLE__
             kill_tracked_detached(&tracked);
+            free(tracked.items);
+#else
+            if (has_leader) kill_detached_descendants(&leader, &tracked);
             free(tracked.items);
 #endif
             // Always send a final SIGKILL to the process group before reaping the leader so no

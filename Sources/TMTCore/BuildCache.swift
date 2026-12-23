@@ -41,10 +41,13 @@ final class BaselineBuildCache {
         guard let entries = manager.enumerator(at: workspace.seed, includingPropertiesForKeys: [.isSymbolicLinkKey]) else {
             throw TMTError("Could not fingerprint build cache input permissions")
         }
+        let outputOnlyDirectories = workspace.outputOnlyDirectories()
         var permissions: [String] = []
         for case let entry as URL in entries {
             if try entry.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true { continue }
-            guard let path = Workspace.relative(entry, to: workspace.seed),
+            let relative = Workspace.relative(entry, to: workspace.seed)
+            if let relative, outputOnlyDirectories.contains(relative) { continue }
+            guard let path = relative,
                   let mode = try manager.attributesOfItem(atPath: entry.path)[.posixPermissions] as? NSNumber else {
                 throw TMTError("Could not read build cache input permissions")
             }
@@ -156,6 +159,7 @@ final class BaselineBuildCache {
     private func copyArtifacts(from source: URL, to destination: URL) throws {
         if tmt_clone_file(source.path, destination.path) != 0 {
             try manager.copyItem(at: source, to: destination)
+            FileTimes.restoreTree(from: source, to: destination)
         }
     }
 }

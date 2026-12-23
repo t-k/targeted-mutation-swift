@@ -97,8 +97,8 @@ final class XCrunSimulatorClient: SimulatorClient, @unchecked Sendable {
         let tmpDir = fm.temporaryDirectory
         let outURL = tmpDir.appendingPathComponent("tmt-simctl-out-\(UUID().uuidString)")
         let errURL = tmpDir.appendingPathComponent("tmt-simctl-err-\(UUID().uuidString)")
-        fm.createFile(atPath: outURL.path, contents: nil)
-        fm.createFile(atPath: errURL.path, contents: nil)
+        _ = fm.createFile(atPath: outURL.path, contents: nil)
+        _ = fm.createFile(atPath: errURL.path, contents: nil)
         defer {
             try? fm.removeItem(at: outURL)
             try? fm.removeItem(at: errURL)

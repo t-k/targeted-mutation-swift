@@ -17,18 +17,13 @@ struct DirectSwiftTests {
     static func validated(backend: Backend, lane: Lane, expected: [String]) throws -> DirectSwiftTests? {
         guard backend.filters.isEmpty, backend.skipFilters.isEmpty,
               !expected.isEmpty, expected.count == Set(expected).count else { return nil }
-        let manager = FileManager.default
-        let directories = ["out/Products/Debug", "debug"]
-        let products = directories.lazy.map { lane.build.appendingPathComponent($0) }
-            .compactMap { try? manager.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil) }
-            .first { $0.contains(where: { $0.pathExtension == "xctest" }) } ?? []
-        let bundles = products.filter { $0.pathExtension == "xctest" }.sorted { $0.path < $1.path }
+        let bundles = testBundles(in: lane.build)
         guard !bundles.isEmpty else { return nil }
         let commands: [Invocation]
         #if os(macOS)
         let tool = try backend.runner.run("/usr/bin/xcrun", ["--find", "xctest"], at: lane.project, timeout: 15)
         let path = tool.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard tool.success, manager.isExecutableFile(atPath: path) else { return nil }
+        guard tool.success, FileManager.default.isExecutableFile(atPath: path) else { return nil }
         commands = bundles.map { Invocation(executable: path, arguments: [$0.path]) }
         #else
         commands = bundles.flatMap { bundle -> [Invocation] in
@@ -48,6 +43,15 @@ struct DirectSwiftTests {
                                       failedTrialHook: backend.failedTrialHook)
         let control = try direct.test(environment: [:])
         return control.state == .passed && control.inventory == expected ? direct : nil
+    }
+
+    /// SwiftPM exposes `debug` as a symlink to `<triple>/debug`, and Foundation on Linux does not list through a symlink.
+    static func testBundles(in build: URL) -> [URL] {
+        let directories = ["out/Products/Debug", "debug"]
+        let products = directories.lazy.map { build.appendingPathComponent($0).resolvingSymlinksInPath() }
+            .compactMap { try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil) }
+            .first { $0.contains(where: { $0.pathExtension == "xctest" }) } ?? []
+        return products.filter { $0.pathExtension == "xctest" }.sorted { $0.path < $1.path }
     }
 
     func test(environment: [String: String]) throws -> TestResult {
