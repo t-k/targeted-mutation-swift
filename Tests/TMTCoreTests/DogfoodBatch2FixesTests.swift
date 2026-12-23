@@ -134,7 +134,7 @@ private func function(_ name: String) -> String { "func \(name)(_ x: Int) -> Boo
     ("true || false && false", true, false), ("false && false || true", true, false),
     ("CUSTOM_FLAG", true, true), ("!CUSTOM_FLAG", true, true), ("DEBUG && os(Windows)", false, true),
     ("os(Windows) && DEBUG", false, true), ("DEBUG && os(Linux)", true, true), ("DEBUG || os(Linux)", true, false),
-    ("DEBUG || os(Windows)", true, true), ("canImport(Darwin)", true, true), ("hasFeature(Embedded)", true, true),
+    ("DEBUG || os(Windows)", true, true), ("canImport(Darwin)", false, true), ("hasFeature(Embedded)", true, true),
     ("targetEnvironment(simulator)", true, true)
 ])
 func ifConfigConditionSelectsClauses(condition: String, keepsIf: Bool, keepsElse: Bool) throws {

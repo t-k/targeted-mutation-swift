@@ -53,14 +53,15 @@ enum FileTimes {
         restore(from: source, to: destination)
     }
 
-    /// Replaces a file and guarantees a strictly newer modification time, even when both writes fall into one clock tick
-    /// or the previous time lies in the future.
+    /// Replaces a file and guarantees a modification time in a later second, even when both writes fall into one second
+    /// or the previous time lies in the future. `swift build` compares whole seconds, so newer nanoseconds are not enough:
+    /// a build and test that finish within one second would otherwise run the previous binary.
     static func write(_ data: Data, to url: URL) throws {
         let previous = modification(of: url)
         try data.write(to: url, options: .atomic)
         guard let previous, let info = status(url.path) else { return }
         let current = modification(info)
-        if (current.tv_sec, current.tv_nsec) <= (previous.tv_sec, previous.tv_nsec) {
+        if current.tv_sec <= previous.tv_sec {
             // Not best effort: with an unchanged time the build could silently test the previous source.
             guard set(url.path, access: access(info),
                       modification: timespec(tv_sec: previous.tv_sec + 1, tv_nsec: previous.tv_nsec)) else {

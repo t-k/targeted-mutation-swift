@@ -361,10 +361,10 @@ public enum Campaign {
         let environment = sources.contains { $0.text.contains("#if") }
             ? conditionalCompilationEnvironment(config, checkout: checkout) : .host
         for source in sources {
-            if requested.isEmpty, !config.lines.isEmpty,
-               !config.lines.contains(where: { $0.file == source.path }) { continue }
+            let named = config.lines.contains { $0.file == source.path }
+            if requested.isEmpty, !config.lines.isEmpty, !named { continue }
             let scannedResult = try Scanner.scanWithDiagnostics(file: source.path, source: source.text,
-                full: config.full || config.sourceOnly || config.replayIDs != nil, environment: environment)
+                full: config.full || config.sourceOnly || config.replayIDs != nil, named: named, environment: environment)
             let scanned = scannedResult.candidates
             for w in scannedResult.warnings where seenWarnings.insert(w).inserted {
                 warnings.append(w)

@@ -1,18 +1,20 @@
 import Foundation
 
 struct DirectSwiftTests {
-    private struct Invocation {
+    struct Invocation {
         let executable: String
         let arguments: [String]
+        /// Swift Testing prints only short names, which differ from those of `swift test` and can repeat across suites.
+        var writesEventStream = false
     }
 
-    private let invocations: [Invocation]
-    private let lane: Lane
-    private let timeout: Double
-    private let killGrace: Double
-    private let escalations: EscalationCounter
-    private let abnormalExitHook: AbnormalExitHookRunner?
-    private let failedTrialHook: FailedTrialHookRunner?
+    let invocations: [Invocation]
+    let lane: Lane
+    let timeout: Double
+    let killGrace: Double
+    let escalations: EscalationCounter
+    let abnormalExitHook: AbnormalExitHookRunner?
+    let failedTrialHook: FailedTrialHookRunner?
 
     static func validated(backend: Backend, lane: Lane, expected: [String]) throws -> DirectSwiftTests? {
         guard backend.filters.isEmpty, backend.skipFilters.isEmpty,
@@ -26,16 +28,7 @@ struct DirectSwiftTests {
         guard tool.success, FileManager.default.isExecutableFile(atPath: path) else { return nil }
         commands = bundles.map { Invocation(executable: path, arguments: [$0.path]) }
         #else
-        commands = bundles.flatMap { bundle -> [Invocation] in
-            var runs: [Invocation] = []
-            if expected.contains(where: { $0.hasPrefix("xctest:") }) {
-                runs.append(Invocation(executable: bundle.path, arguments: []))
-            }
-            if expected.contains(where: { $0.hasPrefix("swift-testing:") }) {
-                runs.append(Invocation(executable: bundle.path, arguments: ["--testing-library", "swift-testing"]))
-            }
-            return runs
-        }
+        commands = executableBundleInvocations(bundles, expected: expected)
         #endif
         let direct = DirectSwiftTests(invocations: commands, lane: lane, timeout: backend.testTimeout,
                                       killGrace: backend.killGrace, escalations: backend.escalations,
@@ -43,6 +36,21 @@ struct DirectSwiftTests {
                                       failedTrialHook: backend.failedTrialHook)
         let control = try direct.test(environment: [:])
         return control.state == .passed && control.inventory == expected ? direct : nil
+    }
+
+    /// On Linux a test bundle is an executable that runs one framework per launch.
+    static func executableBundleInvocations(_ bundles: [URL], expected: [String]) -> [Invocation] {
+        bundles.flatMap { bundle -> [Invocation] in
+            var runs: [Invocation] = []
+            if expected.contains(where: { $0.hasPrefix("xctest:") }) {
+                runs.append(Invocation(executable: bundle.path, arguments: []))
+            }
+            if expected.contains(where: { $0.hasPrefix("swift-testing:") }) {
+                runs.append(Invocation(executable: bundle.path, arguments: ["--testing-library", "swift-testing"],
+                                       writesEventStream: true))
+            }
+            return runs
+        }
     }
 
     /// SwiftPM exposes `debug` as a symlink to `<triple>/debug`, and Foundation on Linux does not list through a symlink.
@@ -101,10 +109,33 @@ struct DirectSwiftTests {
                 return finalize(TestResult(state: .timedOut, inventory: [], failedTests: [], detail: "Replay deadline exceeded"))
             }
             launchedAny = true
-            let result = try ProcessRunner().run(command.executable, command.arguments, at: targetLane.project,
+            let eventLog = targetLane.root.appendingPathComponent("events-\(UUID().uuidString).jsonl")
+            defer { try? FileManager.default.removeItem(at: eventLog) }
+            let arguments = command.arguments + (command.writesEventStream ? EventStream.arguments(eventLog) : [])
+            let result = try ProcessRunner().run(command.executable, arguments, at: targetLane.project,
                                                  timeout: remaining, killGrace: killGrace, escalations: escalations,
-                                                 environment: environment)
-            let decoded = TestResult.parse(result)
+                                                 environment: TestEnvironment.withDefaults(environment))
+            let eventStream: Data?
+            let eventStreamReadFailed: Bool
+            if command.writesEventStream {
+                do {
+                    eventStream = try EventStream.read(eventLog)
+                    eventStreamReadFailed = false
+                } catch {
+                    eventStream = nil
+                    eventStreamReadFailed = true
+                }
+            } else {
+                eventStream = nil
+                eventStreamReadFailed = false
+            }
+            let parsed = TestResult.parse(result, eventStream: eventStream)
+            let decoded: TestResult
+            if eventStreamReadFailed && parsed.state != .timedOut && parsed.state != .crashed {
+                decoded = TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: parsed.detail)
+            } else {
+                decoded = parsed
+            }
             if abnormalReason == nil {
                 abnormalReason = AbnormalExitHookRunner.reason(command: result, parsed: decoded)
             }

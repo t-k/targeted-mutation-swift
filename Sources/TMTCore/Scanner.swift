@@ -176,11 +176,16 @@ public enum Scanner {
     }
 
     /// Scans one file. A file that cannot be parsed yields no candidates and one warning, so the other files stay usable.
+    /// With `named`, the caller asked for this very file through `--lines`, and skipping it would look like a clean result.
     public static func scanWithDiagnostics(file: String, source: String, full: Bool, excludeMessageStrings: Bool = false,
+                                           named: Bool = false,
                                            environment: ConditionalCompilationEnvironment = .host) throws -> (candidates: [Candidate], warnings: [String]) {
         let tree = Parser.parse(source: source)
         guard !tree.hasError else {
             let line = firstErrorLine(in: tree, source: source)
+            if named {
+                throw TMTError("Source file in --lines could not be parsed by SwiftSyntax: \(file) (first error at line \(line))")
+            }
             return ([], ["Skipped \(file): SwiftSyntax could not parse file (first error at line \(line))"])
         }
         return scan(tree, file: file, source: source, full: full, excludeMessageStrings: excludeMessageStrings,
@@ -383,6 +388,23 @@ enum ConditionalCompilation {
         "arm64", "x86_64", "i386", "arm", "arm64_32", "powerpc64", "powerpc64le", "s390x", "riscv64", "wasm32"
     ]
     private static let platformAliases = ["OSX": "macOS", "xrOS": "visionOS"]
+    private static let applePlatforms: Set<String> = ["macOS", "iOS", "tvOS", "watchOS", "visionOS"]
+    private static let otherPlatforms: Set<String> = ["Linux", "Windows", "Android", "FreeBSD", "OpenBSD", "WASI"]
+    /// Platforms where a system module certainly does not exist. Every module and platform missing here stays unknown.
+    /// `CoreFoundation` is missing on purpose: Linux toolchains ship it as part of swift-corelibs-foundation.
+    private static let platformsWithoutModule: [String: Set<String>] = {
+        let everywhere = applePlatforms.union(otherPlatforms)
+        var table: [String: Set<String>] = [
+            "WinSDK": everywhere.subtracting(["Windows"]), "ucrt": everywhere.subtracting(["Windows"]),
+            "WASILibc": everywhere.subtracting(["WASI"]), "Android": everywhere.subtracting(["Android"])
+        ]
+        for module in ["Darwin", "Darwin.C", "UIKit", "AppKit", "SwiftUI", "WatchKit", "ObjectiveC", "MachO", "Security", "Combine"] {
+            table[module] = otherPlatforms
+        }
+        // Android and the BSDs have used the Glibc module name too.
+        for module in ["Glibc", "Musl"] { table[module] = applePlatforms.union(["Windows", "WASI"]) }
+        return table
+    }()
     /// `swift(...)` tests the language mode, and 4 is the oldest mode any supported compiler accepts.
     private static let oldestLanguageMode = [4]
 
@@ -412,21 +434,32 @@ enum ConditionalCompilation {
         guard elements.count % 2 == 1 else { return nil }
         var alternatives: [Bool?] = []
         var conjunction = evaluate(elements[0], in: environment)
+        var operands = [elements[0].trimmedDescription]
         for index in stride(from: 1, to: elements.count, by: 2) {
             let operand = evaluate(elements[index + 1], in: environment)
             switch elements[index].as(BinaryOperatorExprSyntax.self)?.operator.text {
             case "&&":
                 conjunction = conjunction == false || operand == false ? false
                     : (conjunction == nil || operand == nil ? nil : true)
+                operands.append(elements[index + 1].trimmedDescription)
+                if requiresPartialFoundation(operands, in: environment) { conjunction = false }
             case "||":
                 alternatives.append(conjunction)
                 conjunction = operand
+                operands = [elements[index + 1].trimmedDescription]
             default: return nil
             }
         }
         alternatives.append(conjunction)
         if alternatives.contains(true) { return true }
         return alternatives.contains(nil) ? nil : false
+    }
+
+    /// Linux toolchains ship `CoreFoundation` and, since Swift 6.0, `FoundationEssentials` together. Neither module is
+    /// decided on its own, but the first without the second is impossible there.
+    private static func requiresPartialFoundation(_ operands: [String], in environment: ConditionalCompilationEnvironment) -> Bool {
+        environment.os == "Linux" && environment.compilerVersion.flatMap { reaches($0, [6]) } == true &&
+            operands.contains("canImport(CoreFoundation)") && operands.contains("!canImport(FoundationEssentials)")
     }
 
     private static func evaluate(_ call: FunctionCallExprSyntax, in environment: ConditionalCompilationEnvironment) -> Bool? {
@@ -440,6 +473,10 @@ enum ConditionalCompilation {
         case "arch":
             guard let arch = environment.arch, architectures.contains(text) else { return nil }
             return text == arch
+        case "canImport":
+            // Only absence is certain. A module that the platform has can still be missing from the SDK in use.
+            guard let os = environment.os, platformsWithoutModule[text]?.contains(os) == true else { return nil }
+            return false
         case "compiler", "swift":
             guard let (isMinimum, version) = versionRequirement(text) else { return nil }
             let satisfied = name == "compiler"

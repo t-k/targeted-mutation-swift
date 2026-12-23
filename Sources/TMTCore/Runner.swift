@@ -524,6 +524,33 @@ enum RuntimeTrap {
     }
 }
 
+enum TestEnvironment {
+    /// Adds the defaults for running tests. On Linux `swift-backtrace` sometimes hangs after a trap, which turns a killed
+    /// mutant into a timeout. The runtime still prints the fatal error itself. A value set by the user always wins.
+    static func withDefaults(_ environment: [String: String],
+                             inherited: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+        guard environment["SWIFT_BACKTRACE"] == nil, inherited["SWIFT_BACKTRACE"] == nil else { return environment }
+        return environment.merging(["SWIFT_BACKTRACE": "enable=no"]) { current, _ in current }
+    }
+}
+
+/// The file that Swift Testing writes for `--event-stream-output-path`.
+enum EventStream {
+    static func arguments(_ file: URL) -> [String] { ["--event-stream-output-path", file.path] }
+
+    /// Returns `nil` when the run did not create the file.
+    static func read(_ file: URL) throws -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        let length = (try? handle.seekToEnd()) ?? 0
+        if length > 64 * 1024 * 1024 {
+            throw TMTError("Swift Testing event stream exceeded 64 MiB")
+        }
+        try? handle.seek(toOffset: 0)
+        return try? handle.readToEnd()
+    }
+}
+
 enum TestState: Sendable {
     case passed, failed, crashed, timedOut, nonViable, unconfirmed
 }
@@ -909,7 +936,7 @@ struct Backend: Sendable {
             }
             let eventLog = lane.root.appendingPathComponent("events-\(UUID().uuidString).jsonl")
             defer { try? FileManager.default.removeItem(at: eventLog) }
-            var args = swiftArgs("test", lane: lane) + ["--skip-build", "--event-stream-output-path", eventLog.path]
+            var args = swiftArgs("test", lane: lane) + ["--skip-build"] + EventStream.arguments(eventLog)
             if let onlyTests {
                 guard let regex = TestFilter.swiftPMRegex(for: onlyTests) else {
                     return TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: "Could not build SwiftPM test filter")
@@ -938,24 +965,12 @@ struct Backend: Sendable {
             }
             launched = true
             let testStart = ContinuousClock.now
-            let cmd = try runner.run(swift, args, at: lane.project, timeout: testTimeout, killGrace: killGrace, escalations: escalations, environment: environment)
+            let cmd = try runner.run(swift, args, at: lane.project, timeout: testTimeout, killGrace: killGrace, escalations: escalations, environment: TestEnvironment.withDefaults(environment))
             let testDuration = testStart.duration(to: .now).components
             let testElapsed = Double(testDuration.seconds) + Double(testDuration.attoseconds) / 1e18
             abnormalReason = AbnormalExitHookRunner.reason(command: cmd)
             failedOutcome = abnormalReason ?? "unconfirmed"
-            let streamData: Data?
-            if let handle = try? FileHandle(forReadingFrom: eventLog) {
-                defer { try? handle.close() }
-                let length = (try? handle.seekToEnd()) ?? 0
-                if length > 64 * 1024 * 1024 {
-                    throw TMTError("Swift Testing event stream exceeded 64 MiB")
-                }
-                try? handle.seek(toOffset: 0)
-                streamData = try? handle.readToEnd()
-            } else {
-                streamData = nil
-            }
-            let parsed = TestResult.parse(cmd, eventStream: streamData).withElapsedSeconds(testElapsed)
+            let parsed = TestResult.parse(cmd, eventStream: try EventStream.read(eventLog)).withElapsedSeconds(testElapsed)
             if abnormalReason == nil {
                 abnormalReason = AbnormalExitHookRunner.reason(command: cmd, parsed: parsed)
             }
