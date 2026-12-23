@@ -1,7 +1,7 @@
 import Foundation
 
 public enum TMTVersion {
-    public static let current = "0.9.10"
+    public static let current = "0.9.11"
 }
 
 public enum SiblingSkipMode: String, Codable, Hashable, Sendable {
