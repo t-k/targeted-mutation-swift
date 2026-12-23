@@ -164,21 +164,55 @@ public enum Scanner {
         return prev[b.count]
     }
 
-    public static func scan(file: String, source: String, full: Bool, excludeMessageStrings: Bool = false) throws -> [Candidate] {
-        try scanWithDiagnostics(file: file, source: source, full: full, excludeMessageStrings: excludeMessageStrings).candidates
+    /// Scans one file and throws when it cannot be parsed, because this variant has no way to report a warning.
+    public static func scan(file: String, source: String, full: Bool, excludeMessageStrings: Bool = false,
+                            environment: ConditionalCompilationEnvironment = .host) throws -> [Candidate] {
+        let tree = Parser.parse(source: source)
+        guard !tree.hasError else {
+            throw TMTError("SwiftSyntax could not parse \(file) (first error at line \(firstErrorLine(in: tree, source: source)))")
+        }
+        return scan(tree, file: file, source: source, full: full, excludeMessageStrings: excludeMessageStrings,
+                    environment: environment).candidates
     }
 
-    public static func scanWithDiagnostics(file: String, source: String, full: Bool, excludeMessageStrings: Bool = false) throws -> (candidates: [Candidate], warnings: [String]) {
+    /// Scans one file. A file that cannot be parsed yields no candidates and one warning, so the other files stay usable.
+    public static func scanWithDiagnostics(file: String, source: String, full: Bool, excludeMessageStrings: Bool = false,
+                                           environment: ConditionalCompilationEnvironment = .host) throws -> (candidates: [Candidate], warnings: [String]) {
         let tree = Parser.parse(source: source)
-        guard !tree.hasError else { throw TMTError("SwiftSyntax could not parse \(file)") }
+        guard !tree.hasError else {
+            let line = firstErrorLine(in: tree, source: source)
+            return ([], ["Skipped \(file): SwiftSyntax could not parse file (first error at line \(line))"])
+        }
+        return scan(tree, file: file, source: source, full: full, excludeMessageStrings: excludeMessageStrings,
+                    environment: environment)
+    }
+
+    private static func scan(_ tree: SourceFileSyntax, file: String, source: String, full: Bool, excludeMessageStrings: Bool,
+                             environment: ConditionalCompilationEnvironment) -> (candidates: [Candidate], warnings: [String]) {
         let visitor = Catalogue(tree: tree, file: file, source: source, full: full)
         visitor.walk(tree)
         visitor.appendSupplementalEdits()
         let sorted = visitor.candidates.sorted {
             ($0.start, $0.end, $0.rule, $0.after) < ($1.start, $1.end, $1.rule, $1.after)
         }
-        let filtered = excludeMessageStrings ? sorted.filter { !$0.isMessageString } : sorted
+        // Inactive edits are dropped after the walk, not skipped during it: candidate IDs count repeated edits, so they
+        // must not depend on the platform or compiler that runs the scan.
+        let regions = InactiveRegions(environment: environment)
+        regions.walk(tree)
+        let filtered = sorted.filter { candidate in
+            !(excludeMessageStrings && candidate.isMessageString) &&
+                !regions.ranges.contains { $0.lowerBound <= candidate.start && candidate.end <= $0.upperBound }
+        }
         return (filtered, visitor.collectIgnoreWarnings())
+    }
+
+    private static func firstErrorLine(in tree: SourceFileSyntax, source: String) -> Int {
+        var node = Syntax(tree)
+        while !node.is(UnexpectedNodesSyntax.self),
+              let child = node.children(viewMode: .all).first(where: { $0.hasError || $0.is(UnexpectedNodesSyntax.self) }) {
+            node = child
+        }
+        return SourceMap(source).location(node.positionAfterSkippingLeadingTrivia.utf8Offset).line
     }
 
     static func ignoreDirectives(in source: String, file: String = "<source>") -> [Int: [IgnoreDirective]] {
@@ -336,6 +370,137 @@ public enum Scanner {
                             directives: [Int: [IgnoreDirective]]) -> String? {
         suppressionMatch(atLine: line, column: column,
                          rule: rule, before: before, after: after, directives: directives)?.reason
+    }
+}
+
+/// Three-valued evaluation of `#if` conditions. `nil` means the result depends on something only the build knows.
+enum ConditionalCompilation {
+    private static let platforms: Set<String> = [
+        "macOS", "OSX", "iOS", "tvOS", "watchOS", "visionOS", "xrOS", "Linux", "Windows", "Android",
+        "FreeBSD", "OpenBSD", "WASI", "Cygwin", "Haiku", "PS4"
+    ]
+    private static let architectures: Set<String> = [
+        "arm64", "x86_64", "i386", "arm", "arm64_32", "powerpc64", "powerpc64le", "s390x", "riscv64", "wasm32"
+    ]
+    private static let platformAliases = ["OSX": "macOS", "xrOS": "visionOS"]
+    /// `swift(...)` tests the language mode, and 4 is the oldest mode any supported compiler accepts.
+    private static let oldestLanguageMode = [4]
+
+    static func evaluate(_ condition: ExprSyntax, in environment: ConditionalCompilationEnvironment) -> Bool? {
+        if let literal = condition.as(BooleanLiteralExprSyntax.self) {
+            return literal.literal.tokenKind == .keyword(.true)
+        }
+        if let tuple = condition.as(TupleExprSyntax.self) {
+            guard tuple.elements.count == 1, let element = tuple.elements.first, element.label == nil else { return nil }
+            return evaluate(element.expression, in: environment)
+        }
+        if let prefix = condition.as(PrefixOperatorExprSyntax.self) {
+            guard prefix.operator.text == "!" else { return nil }
+            return evaluate(prefix.expression, in: environment).map { !$0 }
+        }
+        if let sequence = condition.as(SequenceExprSyntax.self) {
+            return evaluate(Array(sequence.elements), in: environment)
+        }
+        if let call = condition.as(FunctionCallExprSyntax.self) {
+            return evaluate(call, in: environment)
+        }
+        return nil
+    }
+
+    /// `&&` binds tighter than `||`, as in the compiler.
+    private static func evaluate(_ elements: [ExprSyntax], in environment: ConditionalCompilationEnvironment) -> Bool? {
+        guard elements.count % 2 == 1 else { return nil }
+        var alternatives: [Bool?] = []
+        var conjunction = evaluate(elements[0], in: environment)
+        for index in stride(from: 1, to: elements.count, by: 2) {
+            let operand = evaluate(elements[index + 1], in: environment)
+            switch elements[index].as(BinaryOperatorExprSyntax.self)?.operator.text {
+            case "&&":
+                conjunction = conjunction == false || operand == false ? false
+                    : (conjunction == nil || operand == nil ? nil : true)
+            case "||":
+                alternatives.append(conjunction)
+                conjunction = operand
+            default: return nil
+            }
+        }
+        alternatives.append(conjunction)
+        if alternatives.contains(true) { return true }
+        return alternatives.contains(nil) ? nil : false
+    }
+
+    private static func evaluate(_ call: FunctionCallExprSyntax, in environment: ConditionalCompilationEnvironment) -> Bool? {
+        guard let name = call.calledExpression.as(DeclReferenceExprSyntax.self)?.baseName.text,
+              call.arguments.count == 1, let argument = call.arguments.first, argument.label == nil else { return nil }
+        let text = argument.expression.trimmedDescription
+        switch name {
+        case "os":
+            guard let os = environment.os, platforms.contains(text) else { return nil }
+            return platformAliases[text, default: text] == os
+        case "arch":
+            guard let arch = environment.arch, architectures.contains(text) else { return nil }
+            return text == arch
+        case "compiler", "swift":
+            guard let (isMinimum, version) = versionRequirement(text) else { return nil }
+            let satisfied = name == "compiler"
+                ? environment.compilerVersion.flatMap { reaches($0, version) }
+                : languageModeReaches(version, compiler: environment.compilerVersion)
+            return satisfied.map { $0 == isMinimum }
+        default: return nil
+        }
+    }
+
+    /// Parses `>=6.2` or `<6.2`, the only forms the compiler accepts.
+    private static func versionRequirement(_ text: String) -> (isMinimum: Bool, version: [Int])? {
+        let isMinimum = text.hasPrefix(">=")
+        guard isMinimum || text.hasPrefix("<") else { return nil }
+        let parts = text.dropFirst(isMinimum ? 2 : 1).trimmingCharacters(in: .whitespaces)
+            .split(separator: ".", omittingEmptySubsequences: false).map { Int($0) }
+        guard !parts.contains(nil) else { return nil }
+        return (isMinimum, parts.compactMap { $0 })
+    }
+
+    /// Whether `version >= required`. Components missing from `version` were not reported, so they cannot decide it.
+    private static func reaches(_ version: [Int], _ required: [Int]) -> Bool? {
+        for (index, needed) in required.enumerated() {
+            guard index < version.count else {
+                if needed > 0 { return nil }
+                continue
+            }
+            if version[index] != needed { return version[index] > needed }
+        }
+        return true
+    }
+
+    /// The language mode is set per target and never exceeds the compiler version, so only the bounds are certain.
+    private static func languageModeReaches(_ required: [Int], compiler: [Int]?) -> Bool? {
+        if reaches(oldestLanguageMode, required) == true { return true }
+        guard let compiler, reaches(compiler, required) == false else { return nil }
+        return false
+    }
+}
+
+/// Collects the byte ranges of `#if` clauses that are certainly not compiled.
+private final class InactiveRegions: SyntaxVisitor {
+    private let environment: ConditionalCompilationEnvironment
+    private(set) var ranges: [Range<Int>] = []
+
+    init(environment: ConditionalCompilationEnvironment) {
+        self.environment = environment
+        super.init(viewMode: .sourceAccurate)
+    }
+
+    override func visit(_ node: IfConfigDeclSyntax) -> SyntaxVisitorContinueKind {
+        var earlierClauseIsActive = false
+        for clause in node.clauses {
+            // `#else` has no condition and is taken unless an earlier clause was.
+            let value = clause.condition.map { ConditionalCompilation.evaluate($0, in: environment) } ?? true
+            if earlierClauseIsActive || value == false, let elements = clause.elements {
+                ranges.append(elements.position.utf8Offset..<elements.endPosition.utf8Offset)
+            }
+            if value == true { earlierClauseIsActive = true }
+        }
+        return .visitChildren
     }
 }
 
@@ -1238,7 +1403,7 @@ private final class Catalogue: SyntaxVisitor {
 
     private static let safeDeclarationAttributes: Set<String> = [
         "MainActor", "Observable", "Sendable", "nonisolated", "available", "objc",
-        "discardableResult", "frozen", "preconcurrency", "unchecked",
+        "discardableResult", "frozen", "preconcurrency", "unchecked", "usableFromInline", "inline",
         "Test", "Suite", "Published", "State", "Binding", "Environment",
         "AppStorage", "FocusState", "GestureState", "ObservationIgnored",
         "ObservationTracked", "Model"
@@ -1249,9 +1414,8 @@ private final class Catalogue: SyntaxVisitor {
             guard let attr = element.as(AttributeSyntax.self) else { return "attribute" }
             let rawName = attr.attributeName.trimmedDescription
             let baseName = rawName.split(separator: ".").last.map(String.init) ?? rawName
-            if baseName == "inlinable" || baseName == "usableFromInline" {
-                return "inlinable"
-            }
+            // `@usableFromInline` alone only widens symbol visibility; the body still stays inside the module.
+            if baseName == "inlinable" { return "inlinable" }
             if baseName.hasSuffix("Builder") {
                 return "result-builder"
             }

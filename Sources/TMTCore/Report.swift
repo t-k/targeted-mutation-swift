@@ -94,6 +94,7 @@ public enum Reporting {
                 summaryLine += " (\(report.likelyEquivalentGaps) likely-equivalent)"
             }
             let showGateScore = report.ignoreLikelyEquivalent == true && (report.likelyEquivalentGaps > 0 || report.minScore != nil)
+            let incomplete = report.findings.count { $0.status.incomplete }
             if let score = report.mutationScore {
                 var qualifiers: [String] = []
                 if showGateScore {
@@ -103,6 +104,7 @@ public enum Reporting {
                 if let minScore = report.minScore {
                     qualifiers.append(String(format: "min %.1f%%", minScore))
                 }
+                if incomplete > 0 { qualifiers.append("\(incomplete) incomplete") }
                 let suffix = qualifiers.isEmpty ? "" : " (\(qualifiers.joined(separator: ", ")))"
                 summaryLine += String(format: "  score %.1f%%%@", score, suffix)
             } else if showGateScore {
@@ -110,6 +112,7 @@ public enum Reporting {
                 if let minScore = report.minScore {
                     qualifiers.append(String(format: "min %.1f%%", minScore))
                 }
+                if incomplete > 0 { qualifiers.append("\(incomplete) incomplete") }
                 summaryLine += "  score N/A (\(qualifiers.joined(separator: ", ")))"
             }
             lines.append(summaryLine)
@@ -1150,7 +1153,8 @@ public enum Reporting {
         } else if let suggestion = c.suggestion, !suggestion.isEmpty {
             lines.append("  Suggested test: \(safe(suggestion))")
         }
-        if let hint = c.ignoreComment() {
+        // An incomplete verdict is no evidence of equivalence, so it must not suggest silencing the candidate.
+        if !matched.status.incomplete, let hint = c.ignoreComment() {
             lines.append("  Ignore hint: \(safe(hint))")
         }
         return Data((lines.joined(separator: "\n") + "\n").utf8)

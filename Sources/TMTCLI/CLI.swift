@@ -37,8 +37,10 @@ struct SwiftTMT {
             return try invokeExplain(Array(args))
         }
         var isList = false
+        var hasSubcommand = true
         if args.first == "analyze" { args.removeFirst() }
         else if args.first == "list" { args.removeFirst(); isList = true }
+        else { hasSubcommand = false }
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
         #if os(macOS)
         let swift = "/usr/bin/swift"
@@ -73,7 +75,12 @@ struct SwiftTMT {
         while let word = args.popFirst() {
             if word == "--", !endOptions { endOptions = true; continue }
             if !word.hasPrefix("-") || endOptions {
-                guard project == nil else { throw TMTError("Exactly one project path is accepted") }
+                if let first = project {
+                    let message = "Exactly one project path is accepted"
+                    guard !hasSubcommand, !FileManager.default.fileExists(atPath: location(first).path),
+                          let suggestion = closestOption(to: first, in: ["analyze", "list", "explain"]) else { throw TMTError(message) }
+                    throw TMTError("\(message), and '\(first)' is not a known command. Did you mean '\(suggestion)'?")
+                }
                 project = word
                 continue
             }
@@ -100,8 +107,8 @@ struct SwiftTMT {
             case "--no-config": try flag(); noConfig = true
             case "--full": try flag(); config.full = true; cliSet.insert("full")
             case "--source-only": try flag(); config.sourceOnly = true; cliSet.insert("source_only")
-            case "--conventional": try flag(); config.deterministic = false; cliSet.insert("deterministic")
-            case "--deterministic": try flag(); config.deterministic = true; cliSet.insert("deterministic")
+            case "--conventional": try flag(); config.deterministic = false; cliSet.formUnion(["deterministic", "--conventional"])
+            case "--deterministic": try flag(); config.deterministic = true; cliSet.formUnion(["deterministic", "--deterministic"])
             case "--per-test-reachability": try flag(); config.perTestReachability = true; cliSet.insert("per_test_reachability")
             case "--assume-standard-integer-operators": try flag(); config.assumeStandardIntegerOperators = true; cliSet.insert("assume_standard_integer_operators")
             case "--audit": try flag(); config.audit = true; cliSet.insert("audit")
@@ -203,6 +210,9 @@ struct SwiftTMT {
                 throw TMTError("Unknown option: \(option)")
             }
         }
+        if cliSet.isSuperset(of: ["--deterministic", "--conventional"]) {
+            throw TMTError("--deterministic and --conventional cannot be combined")
+        }
         if let project { config.project = location(project) }
         if configPath != nil && noConfig { throw TMTError("--config and --no-config cannot be combined") }
         let fileConfig: ProjectConfig?
@@ -282,10 +292,17 @@ struct SwiftTMT {
         let resolvedMarkdownSummary = markdownSummary ?? false
         let resolvedProgress = showProgress ?? false
         let resolvedDestination = destination ?? "platform=macOS"
+        if isList {
+            // Rendering an empty list rejects formats that need evaluated findings before any source is scanned.
+            for selected in [resolvedFormat] + extraOutputs.map(\.format) { _ = try Reporting.candidates([], as: selected) }
+        }
+        if let output { try requireWritableDestination(output, option: "--out") }
+        for extra in extraOutputs { try requireWritableDestination(extra.path, option: "--\(extra.format.rawValue)-out") }
         if let xcode {
             #if !os(macOS)
+            _ = xcode
             throw TMTError("Xcode analysis requires macOS")
-            #endif
+            #else
             guard !xcode.hasPrefix("/"), !xcode.split(separator: "/").contains(".."),
                   (xcode.hasSuffix(".xcodeproj") || xcode.hasSuffix(".xcworkspace")),
                   let scheme, !scheme.hasPrefix("-"),
@@ -293,6 +310,7 @@ struct SwiftTMT {
                 throw TMTError("--xcode requires a project-relative .xcodeproj or .xcworkspace and --scheme")
             }
             config.xcode = XcodeConfiguration(container: xcode, scheme: scheme, destination: resolvedDestination)
+            #endif
         } else if scheme != nil || resolvedDestination != "platform=macOS" {
             throw TMTError("--scheme and --destination require --xcode")
         } else {
@@ -364,7 +382,8 @@ struct SwiftTMT {
                 throw TMTError("Refusing to overwrite existing path for --emit-todos: \(emitTodos.path)")
             }
         }
-        config.excludedOutputPaths = ([output, writeBaseline, config.buildLog].compactMap { $0 }) + extraOutputs.map(\.path)
+        // A baseline inside the project is configuration, not a build input: editing it must keep the build cache valid.
+        config.excludedOutputPaths = ([output, baseline, writeBaseline, config.buildLog].compactMap { $0 }) + extraOutputs.map(\.path)
         if let baseline {
             let entries = try Reporting.baselineEntries(from: baseline)
             var reasons: [String: String] = [:]
@@ -490,6 +509,9 @@ struct SwiftTMT {
                 throw TMTError("explain requires --from FILE or a JSON/JSONL report piped on stdin")
             }
             data = try FileHandle.standardInput.readToEnd() ?? Data()
+            guard data.contains(where: { ![9, 10, 13, 32].contains($0) }) else {
+                throw TMTError("explain received no report on stdin; pass --from <PATH> with a JSON or JSONL report")
+            }
         }
         let report = try Reporting.decodeExplainReport(data)
         let explanation = try Reporting.explain(query: query, in: report)
@@ -542,6 +564,21 @@ struct SwiftTMT {
             swap(&prev, &curr)
         }
         return prev[b.count]
+    }
+
+    /// Reports are written after the whole run, so an unusable destination has to be rejected before it starts.
+    private static func requireWritableDestination(_ url: URL, option: String) throws {
+        let manager = FileManager.default
+        let parent = url.deletingLastPathComponent().path
+        var isDirectory: ObjCBool = false
+        guard manager.fileExists(atPath: parent, isDirectory: &isDirectory) else {
+            throw TMTError("Output directory for \(option) does not exist: \(parent)")
+        }
+        guard isDirectory.boolValue else { throw TMTError("Output location for \(option) is not a directory: \(parent)") }
+        guard access(parent, W_OK | X_OK) == 0 else { throw TMTError("Output directory for \(option) is not writable: \(parent)") }
+        if manager.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
+            throw TMTError("Output path for \(option) is a directory: \(url.path)")
+        }
     }
 
     private static func writeProgress(_ message: String) {

@@ -19,6 +19,117 @@ public struct TMTError: Error, CustomStringConvertible, Sendable {
     }
 }
 
+/// The build configuration used to decide which `#if` clauses the compiler really sees.
+/// A `nil` property is unknown: conditions that depend on it are never treated as inactive.
+public struct ConditionalCompilationEnvironment: Equatable, Sendable {
+    /// Platform name as written in `os(...)`, for example `macOS` or `Linux`.
+    public var os: String?
+    /// Architecture name as written in `arch(...)`, for example `arm64`.
+    public var arch: String?
+    public var compilerVersion: [Int]?
+
+    public init(os: String?, arch: String?, compilerVersion: [Int]?) {
+        self.os = os
+        self.arch = arch
+        self.compilerVersion = compilerVersion
+    }
+
+    /// The platform and compiler this tool was built with.
+    public static let host = ConditionalCompilationEnvironment(os: hostOS, arch: hostArch, compilerVersion: hostCompilerVersion)
+
+    /// Reads the output of `swift --version`. Whatever the output does not mention keeps its `host` value.
+    init(swiftVersionOutput output: String) {
+        self = .host
+        if let match = output.range(of: #"Swift version [0-9]+(\.[0-9]+)*"#, options: .regularExpression) {
+            let numbers = output[match].dropFirst("Swift version ".count).split(separator: ".").map { Int($0) }
+            compilerVersion = numbers.contains(nil) ? nil : numbers.compactMap { $0 }
+        }
+        if let match = output.range(of: #"(?m)^Target: \S+"#, options: .regularExpression) {
+            let triple = output[match].dropFirst("Target: ".count).split(separator: "-").map(String.init)
+            arch = triple.first.flatMap(Self.archName(inTriple:))
+            os = triple.count >= 3 ? Self.osName(inTriple: triple[2], abi: triple.count > 3 ? triple[3] : "") : nil
+        }
+    }
+
+    /// Platform selected by an `xcodebuild -destination` value, or `nil` when it does not name one.
+    static func os(forXcodeDestination destination: String) -> String? {
+        var platform: String?
+        var variant: String?
+        for field in destination.split(separator: ",") {
+            let pair = field.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard pair.count == 2 else { continue }
+            if pair[0] == "platform" || pair[0] == "generic/platform" { platform = pair[1] }
+            if pair[0] == "variant" { variant = pair[1] }
+        }
+        guard var name = platform else { return nil }
+        if name.hasSuffix(" Simulator") { name.removeLast(" Simulator".count) }
+        guard ["macOS", "iOS", "tvOS", "watchOS", "visionOS"].contains(name) else { return nil }
+        guard name == "macOS", let variant else { return name }
+        // Mac Catalyst and iPad apps on a Mac are compiled for iOS.
+        return variant.contains("Catalyst") || variant.hasPrefix("Designed for") ? "iOS" : nil
+    }
+
+    private static func archName(inTriple name: String) -> String? {
+        switch name {
+        case "arm64", "aarch64": return "arm64"
+        case "x86_64", "amd64": return "x86_64"
+        case "i386", "i486", "i586", "i686": return "i386"
+        case "arm", "armv6", "armv7", "armv7a": return "arm"
+        case "powerpc64le", "s390x", "riscv64", "wasm32": return name
+        default: return nil
+        }
+    }
+
+    private static func osName(inTriple name: String, abi: String) -> String? {
+        if abi == "macabi" { return "iOS" }
+        if name.hasPrefix("linux") { return abi.hasPrefix("android") ? "Android" : "Linux" }
+        let names = [("macos", "macOS"), ("ios", "iOS"), ("tvos", "tvOS"), ("watchos", "watchOS"), ("xros", "visionOS"),
+                     ("windows", "Windows"), ("freebsd", "FreeBSD"), ("openbsd", "OpenBSD"), ("wasi", "WASI")]
+        return names.first { name.hasPrefix($0.0) }?.1
+    }
+
+    private static var hostOS: String? {
+        #if os(macOS)
+        return "macOS"
+        #elseif os(Linux)
+        return "Linux"
+        #elseif os(Windows)
+        return "Windows"
+        #else
+        return nil
+        #endif
+    }
+
+    private static var hostArch: String? {
+        #if arch(arm64)
+        return "arm64"
+        #elseif arch(x86_64)
+        return "x86_64"
+        #else
+        return nil
+        #endif
+    }
+
+    private static var hostCompilerVersion: [Int]? {
+        // A newer compiler than this list knows is unknown rather than misreported.
+        #if compiler(>=6.6)
+        return nil
+        #elseif compiler(>=6.5)
+        return [6, 5]
+        #elseif compiler(>=6.4)
+        return [6, 4]
+        #elseif compiler(>=6.3)
+        return [6, 3]
+        #elseif compiler(>=6.2)
+        return [6, 2]
+        #elseif compiler(>=6.1)
+        return [6, 1]
+        #else
+        return [6, 0]
+        #endif
+    }
+}
+
 struct SourceMap {
     let bytes: [UInt8]
     let starts: [Int]

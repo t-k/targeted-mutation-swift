@@ -359,11 +359,13 @@ public enum Campaign {
         func lineMatches(_ candidate: Candidate) -> Bool {
             config.lines.isEmpty || config.lines.contains { $0.contains(candidate) }
         }
+        let environment = sources.contains { $0.text.contains("#if") }
+            ? conditionalCompilationEnvironment(config, checkout: checkout) : .host
         for source in sources {
             if requested.isEmpty, !config.lines.isEmpty,
                !config.lines.contains(where: { $0.file == source.path }) { continue }
             let scannedResult = try Scanner.scanWithDiagnostics(file: source.path, source: source.text,
-                full: config.full || config.sourceOnly || config.replayIDs != nil)
+                full: config.full || config.sourceOnly || config.replayIDs != nil, environment: environment)
             let scanned = scannedResult.candidates
             for w in scannedResult.warnings where seenWarnings.insert(w).inserted {
                 warnings.append(w)
@@ -452,6 +454,19 @@ public enum Campaign {
         return Plan(sources: Dictionary(uniqueKeysWithValues: sources.map { ($0.path, $0) }),
                     candidates: candidates, staleReplayIDs: staleReplayIDs, emptyScopeReason: emptyReason,
                     warnings: warnings)
+    }
+
+    /// Describes the build that will compile the sources. A toolchain that cannot be queried falls back to this tool's own.
+    static func conditionalCompilationEnvironment(_ config: Configuration, checkout: URL) -> ConditionalCompilationEnvironment {
+        let (tool, arguments) = config.xcode == nil ? (config.swift, ["--version"]) : (config.xcrun, ["swiftc", "--version"])
+        let version = try? ProcessRunner().run(tool, arguments, at: checkout, timeout: 30)
+        var environment = version.flatMap { $0.success ? ConditionalCompilationEnvironment(swiftVersionOutput: $0.output) : nil } ?? .host
+        if let xcode = config.xcode {
+            // The compiler reports its default target; the destination decides the real one and may build several architectures.
+            environment.os = ConditionalCompilationEnvironment.os(forXcodeDestination: xcode.destination)
+            environment.arch = nil
+        }
+        return environment
     }
 
     private static func evaluate(_ config: Configuration, workspace: Workspace, started: ContinuousClock.Instant,
@@ -1485,7 +1500,9 @@ public enum Campaign {
                         output.append(final, ran: true)
                         do {
                             try journal?.record(final)
-                            telemetry.complete(progressFinding(final, config: config), since: candidateStarted)
+                            if !isUnevaluated(final) {
+                                telemetry.complete(progressFinding(final, config: config), since: candidateStarted)
+                            }
                             if let ownedAliases = ownerAliases[item.id] {
                                 for alias in ownedAliases {
                                     let replay = Finding(alias, final.status, final.evidence, final.detail,
@@ -1493,7 +1510,9 @@ public enum Campaign {
                                                          routeReason: final.routeReason, reusedFrom: item.id)
                                     output.appendAlias(replay)
                                     try journal?.record(replay)
-                                    telemetry.complete(progressFinding(replay, config: config))
+                                    if !isUnevaluated(replay) {
+                                        telemetry.complete(progressFinding(replay, config: config))
+                                    }
                                 }
                             }
                         } catch {
@@ -1554,7 +1573,11 @@ public enum Campaign {
         for warning in finalized.auditWarnings {
             appendWarning(warning)
         }
-        if Interruptions.requested { stats.interrupted = true }
+        if Interruptions.requested {
+            stats.interrupted = true
+            let total = selection.candidates.count
+            telemetry.phase("Interrupted: \(total - finalized.unevaluatedCount)/\(total) candidates evaluated, \(finalized.unevaluatedCount) unevaluated")
+        }
         if finalized.unevaluatedCount > 0 { stats.unevaluated = finalized.unevaluatedCount }
         syncProcessStats()
         stats.timing = telemetry.snapshot()
@@ -1596,6 +1619,11 @@ public enum Campaign {
         let auditWarnings: [String]
     }
 
+    /// Placeholder findings for candidates that never got a verdict. Progress must not count them as completed.
+    private static func isUnevaluated(_ finding: Finding) -> Bool {
+        finding.status == .error && ["interrupted", "campaign", "checkpoint-report"].contains(finding.evidence)
+    }
+
     private static func finalizeFindings(candidates: [Candidate],
                                          byID: [String: Finding],
                                          config: Configuration,
@@ -1618,16 +1646,15 @@ public enum Campaign {
             } else {
                 raw = Finding(item, .error, "campaign", "Candidate was not evaluated")
             }
-            if raw.status == .error && (raw.evidence == "interrupted" || raw.evidence == "campaign" || raw.evidence == "checkpoint-report") {
-                unevaluatedCount += 1
-            }
+            let unevaluated = isUnevaluated(raw)
+            if unevaluated { unevaluatedCount += 1 }
             if config.auditIgnores, let reason = item.suppression {
                 if raw.status.incomplete {
                     let (finding, warning) = applyBaselineWithWarning(raw, config: config)
                     if let warning, seenBaselineWarnings.insert(warning).inserted {
                         baselineWarnings.append(warning)
                     }
-                    telemetry.complete(finding, countedForETA: false)
+                    if !unevaluated { telemetry.complete(finding, countedForETA: false) }
                     return finding
                 }
                 if raw.status.distinguishing {
@@ -1644,7 +1671,7 @@ public enum Campaign {
             if let warning, seenBaselineWarnings.insert(warning).inserted {
                 baselineWarnings.append(warning)
             }
-            telemetry.complete(finding, countedForETA: false)
+            if !unevaluated { telemetry.complete(finding, countedForETA: false) }
             return finding
         }
         var auditWarnings: [String] = baselineWarnings
