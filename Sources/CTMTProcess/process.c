@@ -18,6 +18,7 @@
 #include <dirent.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/syscall.h>
 #endif
 
 static volatile sig_atomic_t interrupted;
@@ -352,7 +353,20 @@ static int any_tracked_alive(const ProcessList *tracked) {
 
 static void signal_tracked(const ProcessList *tracked, int from, int signal_number) {
     for (int i = tracked->count - 1; i >= from; --i) {
-        if (process_is_current(&tracked->items[i])) kill(tracked->items[i].pid, signal_number);
+        const ProcessStat *item = &tracked->items[i];
+        if (!process_is_current(item)) continue;
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
+        int pidfd = (int)syscall(SYS_pidfd_open, item->pid, 0);
+        if (pidfd >= 0) {
+            if (process_is_current(item)) {
+                (void)syscall(SYS_pidfd_send_signal, pidfd, signal_number, NULL, 0);
+            }
+            close(pidfd);
+            continue;
+        }
+        if (errno != ENOSYS && errno != EPERM) continue;
+#endif
+        if (process_is_current(item)) kill(item->pid, signal_number);
     }
 }
 

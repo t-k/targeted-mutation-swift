@@ -176,12 +176,11 @@ public enum Campaign {
         let started = ContinuousClock.now
         let telemetry = Telemetry(progress)
         telemetry.phase("Creating workspace snapshot")
-        var workspace = try telemetry.measure("snapshot") {
+        let workspace = try telemetry.measure("snapshot") {
             let excluded = (config.checkpoint.map { [$0] } ?? []) + (config.buildLog.map { [$0] } ?? []) + config.excludedOutputPaths
             return try Workspace(project: config.project, workspace: config.workspace ?? config.project, excludingPaths: excluded)
         }
         do {
-            if config.buildCache != nil { try workspace.excludeBaseline(ids: config.baselineIDs) }
             let result = try evaluate(config, workspace: workspace, started: started, telemetry: telemetry)
             return finish(result, root: workspace.root, cleanup: workspace.cleanup)
         } catch {
@@ -456,11 +455,12 @@ public enum Campaign {
                     warnings: warnings)
     }
 
-    /// Describes the build that will compile the sources. A toolchain that cannot be queried falls back to this tool's own.
+    /// Describes the build that will compile the sources. Unverifiable toolchain properties stay unknown (nil)
+    /// so active `#if` clauses are never dropped due to a failed or partial `--version` query.
     static func conditionalCompilationEnvironment(_ config: Configuration, checkout: URL) -> ConditionalCompilationEnvironment {
         let (tool, arguments) = config.xcode == nil ? (config.swift, ["--version"]) : (config.xcrun, ["swiftc", "--version"])
         let version = try? ProcessRunner().run(tool, arguments, at: checkout, timeout: 30)
-        var environment = version.flatMap { $0.success ? ConditionalCompilationEnvironment(swiftVersionOutput: $0.output) : nil } ?? .host
+        var environment = version.flatMap { $0.success ? ConditionalCompilationEnvironment(swiftVersionOutput: $0.output) : nil } ?? .unknown
         if let xcode = config.xcode {
             // The compiler reports its default target; the destination decides the real one and may build several architectures.
             environment.os = ConditionalCompilationEnvironment.os(forXcodeDestination: xcode.destination)

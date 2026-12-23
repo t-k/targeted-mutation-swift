@@ -38,8 +38,8 @@ Conventional mutation testing tools mutate syntax blindly (`>=` → `>`), rebuil
 Tagged releases publish prebuilt binaries for macOS (`arm64`) and Linux (`x86_64`, statically linked Swift stdlib), a Homebrew formula (`targeted-mutation-swift.rb`), a SwiftPM Artifact Bundle (`targeted-mutation-swift.artifactbundle.zip`), and a standalone `.binaryTarget` plugin package (`targeted-mutation-swift-plugin-<tag>.tar.gz`) on [GitHub Releases](https://github.com/t-k/targeted-mutation-swift/releases):
 
 ```sh
-# Download and install a prebuilt release tarball (example: macOS arm64)
-TAG="v0.9.7"
+# Download and install a prebuilt release tarball (example: macOS arm64; Linux arm64 builds from source below)
+TAG="v0.9.10"
 curl -fsSL "https://github.com/t-k/targeted-mutation-swift/releases/download/${TAG}/targeted-mutation-swift-${TAG}-macos-arm64.tar.gz" \
   | tar -xz -C ~/.local/bin targeted-mutation-swift
 targeted-mutation-swift --version

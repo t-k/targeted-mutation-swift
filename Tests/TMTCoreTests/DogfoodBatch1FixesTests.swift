@@ -452,24 +452,21 @@ func baselineInsideTheProjectDoesNotChangeTheBuildCacheKey(path: String) throws 
         let config = Configuration(project: project, swift: compiler.path)
         let baseline = project.appendingPathComponent(path)
 
-        func key(writing output: URL? = nil, reading ids: Set<String> = []) throws -> String {
-            var workspace = try Workspace(project: project, workspace: project, excludingPaths: output.map { [$0] } ?? [])
+        func key(excluding excluded: URL? = nil) throws -> String {
+            let workspace = try Workspace(project: project, workspace: project, excludingPaths: excluded.map { [$0] } ?? [])
             defer { try? workspace.cleanup() }
-            try workspace.excludeBaseline(ids: ids)
             return try BaselineBuildCache.key(workspace: workspace, config: config)
         }
 
-        let first = try key(writing: baseline)
+        let first = try key(excluding: baseline)
         try write("""
         {"schema":1,"entries":[{"id":"abc","file":"Sources/Pkg/A.swift","line":1,"rule":"r","before":"1","after":"2"}]}
         """, to: baseline)
-        #expect(try key(writing: baseline) == first)
-        #expect(try key(reading: ["abc"]) == first)
-        // A file that was not selected as the baseline is an ordinary input.
-        #expect(try key(reading: ["other"]) != first)
+        #expect(try key(excluding: baseline) == first)
+        // A non-excluded file (even with identical JSON content) remains a real build input.
         #expect(try key() != first)
         // Real inputs still invalidate the cache.
         try write("[\"changed\"]\n", to: project.appendingPathComponent("Fixtures/ids.json"))
-        #expect(try key(reading: ["abc"]) != first)
+        #expect(try key(excluding: baseline) != first)
     }
 }

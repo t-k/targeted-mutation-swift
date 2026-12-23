@@ -144,22 +144,6 @@ struct Workspace {
         })
     }
 
-    /// Drops the baseline selected with `--baseline` from the snapshot, as `--write-baseline` already does for its file.
-    /// Otherwise writing a baseline inside the project invalidates the build cache of the next run.
-    /// Only the parsed entries are configured, so the file is recognized by holding exactly those candidate IDs.
-    mutating func excludeBaseline(ids: Set<String>) throws {
-        let manager = FileManager.default
-        guard !ids.isEmpty,
-              let files = manager.enumerator(at: seed, includingPropertiesForKeys: [.isRegularFileKey]) else { return }
-        for case let file as URL in files where file.pathExtension.lowercased() == "json" {
-            guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
-                  let path = Self.relative(file, to: seed),
-                  let entries = try? Reporting.baselineEntries(from: file), Set(entries.map(\.id)) == ids else { continue }
-            try manager.removeItem(at: file)
-            excludedOutputs.insert(path)
-        }
-    }
-
     /// Snapshot directories that exist only to hold excluded outputs. Creating one must not look like a source change.
     func outputOnlyDirectories() -> Set<String> {
         var result: Set<String> = []

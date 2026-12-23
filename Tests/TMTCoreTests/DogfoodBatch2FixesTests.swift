@@ -242,7 +242,7 @@ func ifConfigConditionSelectsClauses(condition: String, keepsIf: Bool, keepsElse
     #expect(odd == .init(os: nil, arch: nil, compilerVersion: [6, 1]))
     let short = ConditionalCompilationEnvironment(swiftVersionOutput: "Swift version 6.1\nTarget: wasm32-wasi")
     #expect(short == .init(os: nil, arch: "wasm32", compilerVersion: [6, 1]))
-    #expect(ConditionalCompilationEnvironment(swiftVersionOutput: "fixture compiler") == .host)
+    #expect(ConditionalCompilationEnvironment(swiftVersionOutput: "fixture compiler") == .unknown)
 }
 
 @Test(arguments: [

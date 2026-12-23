@@ -1,7 +1,7 @@
 import Foundation
 
 public enum TMTVersion {
-    public static let current = "0.9.9"
+    public static let current = "0.9.10"
 }
 
 public enum SiblingSkipMode: String, Codable, Hashable, Sendable {
@@ -37,9 +37,12 @@ public struct ConditionalCompilationEnvironment: Equatable, Sendable {
     /// The platform and compiler this tool was built with.
     public static let host = ConditionalCompilationEnvironment(os: hostOS, arch: hostArch, compilerVersion: hostCompilerVersion)
 
-    /// Reads the output of `swift --version`. Whatever the output does not mention keeps its `host` value.
+    /// An unknown build environment where every `#if` condition stays active.
+    public static let unknown = ConditionalCompilationEnvironment(os: nil, arch: nil, compilerVersion: nil)
+
+    /// Reads the output of `swift --version`. Whatever the output does not mention stays `nil` (unknown).
     init(swiftVersionOutput output: String) {
-        self = .host
+        self = .unknown
         if let match = output.range(of: #"Swift version [0-9]+(\.[0-9]+)*"#, options: .regularExpression) {
             let numbers = output[match].dropFirst("Swift version ".count).split(separator: ".").map { Int($0) }
             compilerVersion = numbers.contains(nil) ? nil : numbers.compactMap { $0 }
