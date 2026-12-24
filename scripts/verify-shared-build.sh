@@ -7,10 +7,11 @@ trap 'rm -rf "$work"' EXIT
 check() {
     config="SharedBuildRepair$1.cfg"
     expected=$2
+    mkdir -p "$work/$config.tmp"
     if [ -n "${TLA2TOOLS_JAR:-}" ]; then
-        set -- java -jar "$TLA2TOOLS_JAR"
+        set -- java "-Djava.io.tmpdir=$work/$config.tmp" -jar "$TLA2TOOLS_JAR"
     else
-        set -- "${TLA2TOOLS:-tla2tools}"
+        set -- env "TMPDIR=$work/$config.tmp" "${TLA2TOOLS:-tla2tools}"
     fi
     status=0
     "$@" -workers 1 -metadir "$work/$config.states" -config "$config" SharedBuildRepair.tla > "$work/$config.result" 2>&1 || status=$?
