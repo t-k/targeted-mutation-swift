@@ -25,23 +25,6 @@ private func write(_ text: String, to url: URL, executable: Bool = false) throws
     if executable { try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path) }
 }
 
-private final class BundleMarker {}
-
-private func builtCLI() throws -> URL {
-    // The test bundle sits next to the CLI, wherever the build directory is.
-    var directories = [Bundle(for: BundleMarker.self).bundleURL.deletingLastPathComponent()]
-    var directory = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
-    for _ in 0..<5 {
-        directories.append(directory)
-        directory = directory.deletingLastPathComponent()
-    }
-    let package = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    directories += [".build/out/Products/Debug", ".build/debug"].map { package.appendingPathComponent($0) }
-    return try #require(directories.map { $0.appendingPathComponent("targeted-mutation-swift") }
-        .first { FileManager.default.isExecutableFile(atPath: $0.path) }, "Build the CLI before running this test")
-}
-
 private struct CLIResult {
     let code: Int32
     let output: String

@@ -59,6 +59,9 @@ public struct Configuration: Sendable {
     public var reportOnly = false
     public var minScore: Double? = nil
     public var ignoreLikelyEquivalent = false
+    /// `nil` applies the default: on, unless `minScore` is set.
+    public var failOnGaps: Bool?
+    public var failOnUnreached = false
     public var excludedOutputPaths: [URL] = []
     public var initialWarnings: [String] = []
     var xcrun: String = "/usr/bin/xcrun"
@@ -210,7 +213,9 @@ public enum Campaign {
         stats.warnings = (stats.warnings ?? []) + [warning]
         return Report(findings: report.findings, stats: stats, elapsedSeconds: report.elapsedSeconds,
                       minScore: report.minScore, evaluation: report.evaluation,
-                      ignoreLikelyEquivalent: report.ignoreLikelyEquivalent == true, capabilities: report.capabilities)
+                      ignoreLikelyEquivalent: report.ignoreLikelyEquivalent == true,
+                      failOnGaps: report.failOnGaps, failOnUnreached: report.failOnUnreached,
+                      capabilities: report.capabilities)
     }
 
     private struct Plan {
@@ -529,6 +534,7 @@ public enum Campaign {
             return Report(findings: finalized.findings, stats: stats,
                           elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
                           minScore: config.minScore, ignoreLikelyEquivalent: config.ignoreLikelyEquivalent,
+                          failOnGaps: config.failOnGaps, failOnUnreached: config.failOnUnreached,
                           capabilities: Self.capabilities(for: config))
         }
         let journal: Journal?
@@ -634,6 +640,7 @@ public enum Campaign {
                                 elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
                                 minScore: config.minScore, evaluation: "baseline-failed",
                                 ignoreLikelyEquivalent: config.ignoreLikelyEquivalent,
+                                failOnGaps: config.failOnGaps, failOnUnreached: config.failOnUnreached,
                                 capabilities: Self.capabilities(for: config))
             return TMTError(message, report: report)
         }
@@ -1585,6 +1592,7 @@ public enum Campaign {
         return Report(findings: finalized.findings, stats: stats,
                       elapsedSeconds: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
                       minScore: config.minScore, ignoreLikelyEquivalent: config.ignoreLikelyEquivalent,
+                      failOnGaps: config.failOnGaps, failOnUnreached: config.failOnUnreached,
                       capabilities: Self.capabilities(for: config))
     }
 
@@ -1934,7 +1942,7 @@ public enum Campaign {
     }
 
     static func applyBaselineWithWarning(_ finding: Finding, config: Configuration) -> (finding: Finding, warning: String?) {
-        guard finding.status.gap else { return (finding, nil) }
+        guard finding.status.undetected else { return (finding, nil) }
         let id = finding.candidate.id
         if let entry = config.baselineEntries[id] {
             if let mismatch = baselineMetadataMismatch(candidate: finding.candidate, entry: entry) {

@@ -13,24 +13,6 @@ private func v098SwiftDriver() -> String {
     #endif
 }
 
-private func v098LocateBuiltCLIBinary() -> URL? {
-    let fm = FileManager.default
-    let testBin = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
-    var candidates: [URL] = []
-    var dir = testBin.deletingLastPathComponent()
-    for _ in 0..<5 {
-        candidates.append(dir.appendingPathComponent("targeted-mutation-swift"))
-        dir = dir.deletingLastPathComponent()
-    }
-    let packageRoot = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-    candidates.append(packageRoot.appendingPathComponent(".build/out/Products/Debug/targeted-mutation-swift"))
-    candidates.append(packageRoot.appendingPathComponent(".build/debug/targeted-mutation-swift"))
-    return candidates.first { fm.isExecutableFile(atPath: $0.path) }
-}
-
 // MARK: - Issue 2A: switch-inside-loop continue -> break equivalence (PICT 33 rows + edge cases)
 
 @Test func switchContinueLoopControlPICTMatrix() throws {
@@ -906,13 +888,12 @@ private final class V098LineCollector: @unchecked Sendable {
     #expect(report.stats.directReplays == 0)
 
     // CLI help and typo suggestion check.
-    if let bin = v098LocateBuiltCLIBinary() {
-        let help = try ProcessRunner().run(bin.path, ["--help"], at: root, timeout: 15)
-        #expect(help.success)
-        #expect(help.output.contains("--skip-filter"))
+    let bin = try builtCLI()
+    let help = try ProcessRunner().run(bin.path, ["--help"], at: root, timeout: 15)
+    #expect(help.success)
+    #expect(help.output.contains("--skip-filter"))
 
-        let typo = try ProcessRunner().run(bin.path, ["list", root.path, "--skip-flter", "A"], at: root, timeout: 15)
-        #expect(typo.code == 1)
-        #expect(typo.output.contains("--skip-filter"))
-    }
+    let typo = try ProcessRunner().run(bin.path, ["list", root.path, "--skip-flter", "A"], at: root, timeout: 15)
+    #expect(typo.code == 1)
+    #expect(typo.output.contains("--skip-filter"))
 }

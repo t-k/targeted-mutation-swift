@@ -396,10 +396,14 @@ public enum Verdict: String, Codable, Sendable {
 
     public var gap: Bool {
         switch self {
-        case .inputGap, .assertionGap, .survivor, .unreached: true
+        case .inputGap, .assertionGap, .survivor: true
         default: false
         }
     }
+
+    /// Edits that no test distinguished: gaps, plus unreached edits, which only `--fail-on-unreached` gates.
+    /// Reports, baselines, and survivor replay cover all of them.
+    public var undetected: Bool { gap || self == .unreached }
 
     var distinguishing: Bool { self == .killed || self == .nonViable }
 }
@@ -413,6 +417,13 @@ public struct Finding: Codable, Sendable {
     public let reachedTests: [String]?
     public let routeReason: String?
     public let reusedFrom: String?
+
+    /// A suppression by a baseline file keeps the original verdict at the start of `detail`.
+    var isBaselinedGap: Bool {
+        guard status == .suppressed, evidence == "baseline", let detail,
+              let original = Verdict(rawValue: String(detail.prefix { $0 != ":" })) else { return false }
+        return original.gap
+    }
 
     init(_ candidate: Candidate, _ status: Verdict, _ evidence: String,
          _ detail: String? = nil, failedTests: [String] = [], reachedTests: [String]? = nil,
@@ -554,59 +565,85 @@ public struct Report: Codable, Sendable {
     public let mutationScore: Double?
     public let minScore: Double?
     public let ignoreLikelyEquivalent: Bool?
+    /// `nil` when no option or key chose, so that `minScore` may replace the default gate.
+    public let failOnGaps: Bool?
+    public let failOnUnreached: Bool
     public let stats: RunStats
     public let findings: [Finding]
     public let elapsedSeconds: Double
 
     init(findings: [Finding], stats: RunStats, elapsedSeconds: Double, minScore: Double? = nil,
          evaluation: String? = nil, ignoreLikelyEquivalent: Bool = false,
+         failOnGaps: Bool? = nil, failOnUnreached: Bool = false,
          capabilities: ReportCapabilities? = nil) {
-        self.schema = 1
+        self.init(schema: 1, declaredCandidates: findings.count, findings: findings, stats: stats,
+                  elapsedSeconds: elapsedSeconds, minScore: minScore, evaluation: evaluation,
+                  ignoreLikelyEquivalent: ignoreLikelyEquivalent, failOnGaps: failOnGaps,
+                  failOnUnreached: failOnUnreached, capabilities: capabilities)
+    }
+
+    /// Every total is computed from `findings`, for new runs and for reports read back. Older reports counted unreached
+    /// edits as gaps, so their stored totals would contradict the gate, and JSON would disagree with JSONL.
+    private init(schema: Int, declaredCandidates: Int, findings: [Finding], stats: RunStats, elapsedSeconds: Double,
+                 minScore: Double?, evaluation: String?, ignoreLikelyEquivalent: Bool, failOnGaps: Bool?,
+                 failOnUnreached: Bool, capabilities: ReportCapabilities?) {
+        self.schema = schema
         self.capabilities = capabilities
-        candidates = findings.count
+        candidates = declaredCandidates
         counts = Dictionary(grouping: findings, by: { $0.status.rawValue }).mapValues(\.count)
-        let killed = findings.count { $0.status == .killed }
-        let gaps = findings.count { $0.status.gap }
-        let denom = killed + gaps
-        mutationScore = denom > 0 ? (Double(killed) / Double(denom)) * 100.0 : nil
+        mutationScore = Self.score(killed: findings.count { $0.status == .killed }, gaps: findings.count { $0.status.gap })
         self.minScore = minScore
         self.ignoreLikelyEquivalent = ignoreLikelyEquivalent ? true : nil
+        self.failOnGaps = failOnGaps
+        self.failOnUnreached = failOnUnreached
         self.stats = stats
         self.findings = findings
         self.elapsedSeconds = elapsedSeconds
-        if let evaluation {
-            self.evaluation = evaluation
-        } else if stats.baselineFailure != nil {
+        let incomplete = stats.interrupted == true || findings.contains { $0.status.incomplete } || Self.judgedNothing(findings)
+        if stats.baselineFailure != nil, evaluation == nil {
             self.evaluation = "baseline-failed"
-        } else if stats.interrupted == true || findings.contains(where: { $0.status.incomplete }) {
+        } else if incomplete, evaluation == nil || evaluation == "complete" {
             self.evaluation = "incomplete"
         } else {
-            self.evaluation = "complete"
+            self.evaluation = evaluation ?? "complete"
         }
     }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        schema = try c.decodeIfPresent(Int.self, forKey: .schema) ?? 1
-        capabilities = try c.decodeIfPresent(ReportCapabilities.self, forKey: .capabilities)
-        candidates = try c.decode(Int.self, forKey: .candidates)
-        counts = try c.decode([String: Int].self, forKey: .counts)
-        mutationScore = try c.decodeIfPresent(Double.self, forKey: .mutationScore)
-        minScore = try c.decodeIfPresent(Double.self, forKey: .minScore)
-        ignoreLikelyEquivalent = try c.decodeIfPresent(Bool.self, forKey: .ignoreLikelyEquivalent)
-        stats = try c.decode(RunStats.self, forKey: .stats)
-        findings = try c.decode([Finding].self, forKey: .findings)
-        elapsedSeconds = try c.decode(Double.self, forKey: .elapsedSeconds)
-        if let decodedEval = try c.decodeIfPresent(String.self, forKey: .evaluation) {
-            evaluation = decodedEval
-        } else if stats.baselineFailure != nil {
-            evaluation = "baseline-failed"
-        } else if stats.interrupted == true || findings.contains(where: { $0.status.incomplete }) {
-            evaluation = "incomplete"
-        } else {
-            evaluation = "complete"
-        }
+        self.init(schema: try c.decodeIfPresent(Int.self, forKey: .schema) ?? 1,
+                  declaredCandidates: try c.decode(Int.self, forKey: .candidates),
+                  findings: try c.decode([Finding].self, forKey: .findings),
+                  stats: try c.decode(RunStats.self, forKey: .stats),
+                  elapsedSeconds: try c.decode(Double.self, forKey: .elapsedSeconds),
+                  minScore: try c.decodeIfPresent(Double.self, forKey: .minScore),
+                  evaluation: try c.decodeIfPresent(String.self, forKey: .evaluation),
+                  ignoreLikelyEquivalent: try c.decodeIfPresent(Bool.self, forKey: .ignoreLikelyEquivalent) ?? false,
+                  failOnGaps: try c.decodeIfPresent(Bool.self, forKey: .failOnGaps),
+                  failOnUnreached: try c.decodeIfPresent(Bool.self, forKey: .failOnUnreached) ?? false,
+                  capabilities: try c.decodeIfPresent(ReportCapabilities.self, forKey: .capabilities))
     }
+
+    /// Multiplies before dividing, so that a score such as 29 of 100 is exactly 29 and meets a threshold of 29.
+    private static func score(killed: Int, gaps: Int) -> Double? {
+        let judged = killed + gaps
+        return judged > 0 ? Double(killed) * 100.0 / Double(judged) : nil
+    }
+
+    /// Some edit is not suppressed, but none was killed and none is a gap. That shows nothing about the tests and often
+    /// means that the test filter or command is wrong. A gap that a baseline accepts still shows that the tests ran.
+    private static func judgedNothing(_ findings: [Finding]) -> Bool {
+        findings.contains { $0.status != .suppressed } &&
+            !findings.contains { $0.status == .killed || $0.status.gap || $0.isBaselinedGap }
+    }
+
+    /// Whether the run is incomplete only because no edit was killed and none is a gap.
+    var judgedNothing: Bool {
+        exitCode == 3 && stats.interrupted != true && !findings.contains { $0.status.incomplete }
+    }
+
+    /// Unsuppressed gaps left after the run, whether or not they affect the exit code.
+    public var remainingGaps: Int { findings.count { $0.status.gap } }
 
     public var likelyEquivalentGaps: Int {
         findings.count { finding in
@@ -614,37 +651,42 @@ public struct Report: Codable, Sendable {
         }
     }
 
+    private func exemptFromGate(_ finding: Finding) -> Bool {
+        ignoreLikelyEquivalent == true && finding.candidate.likelyEquivalent?.isEmpty == false
+    }
+
     public var gatedMutationScore: Double? {
-        let ignoreEquiv = ignoreLikelyEquivalent == true
-        let killed = findings.count { $0.status == .killed }
-        let gatedGaps = findings.count { finding in
-            guard finding.status.gap else { return false }
-            if ignoreEquiv, let equiv = finding.candidate.likelyEquivalent, !equiv.isEmpty {
-                return false
-            }
-            return true
-        }
-        let denom = killed + gatedGaps
-        return denom > 0 ? (Double(killed) / Double(denom)) * 100.0 : nil
+        Self.score(killed: findings.count { $0.status == .killed },
+                   gaps: findings.count { $0.status.gap && !exemptFromGate($0) })
+    }
+
+    /// `minScore` replaces only the default gate, never an explicit choice.
+    private var gatesGaps: Bool { failOnGaps ?? (minScore == nil) }
+
+    /// The gates that fail. They are independent, and decide only when the run is complete.
+    var failedGates: [String] {
+        var failed: [String] = []
+        if gatesGaps, findings.contains(where: { $0.status.gap && !exemptFromGate($0) }) { failed.append("remaining gaps") }
+        if failOnUnreached, findings.contains(where: { $0.status == .unreached }) { failed.append("unreached edits") }
+        if let minScore, let score = gatedMutationScore, score < minScore { failed.append("score below --min-score") }
+        return failed
+    }
+
+    /// The options that make the gates accept the remaining gaps.
+    var gapAcceptingOptions: [String] {
+        guard exitCode == 0, remainingGaps > 0 else { return [] }
+        var options: [String] = []
+        if failOnGaps == false { options.append("--no-fail-on-gaps") }
+        if let minScore, failOnGaps != true { options.append(String(format: "--min-score %.1f%%", minScore)) }
+        let scoreNeedsExemption = if let minScore, let mutationScore { mutationScore < minScore } else { false }
+        if gatesGaps || scoreNeedsExemption { options.append("--ignore-likely-equivalent") }
+        return options
     }
 
     public var exitCode: Int32 {
         if evaluation == "baseline-failed" || stats.baselineFailure != nil { return 1 }
-        if stats.interrupted == true || findings.contains(where: { $0.status.incomplete }) { return 3 }
-        if let minScore {
-            if let score = gatedMutationScore, score < minScore { return 2 }
-            return 0
-        }
-        let ignoreEquiv = ignoreLikelyEquivalent == true
-        let hasGatedGap = findings.contains { finding in
-            guard finding.status.gap else { return false }
-            if ignoreEquiv, let equiv = finding.candidate.likelyEquivalent, !equiv.isEmpty {
-                return false
-            }
-            return true
-        }
-        if hasGatedGap { return 2 }
-        return 0
+        if stats.interrupted == true || findings.contains(where: { $0.status.incomplete }) || Self.judgedNothing(findings) { return 3 }
+        return failedGates.isEmpty ? 0 : 2
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -655,16 +697,19 @@ public struct Report: Codable, Sendable {
         try c.encode(candidates, forKey: .candidates)
         try c.encode(exitCode, forKey: .exitCode)
         try c.encode(counts, forKey: .counts)
+        try c.encode(remainingGaps, forKey: .remainingGaps)
         try c.encodeIfPresent(mutationScore, forKey: .mutationScore)
         try c.encodeIfPresent(minScore, forKey: .minScore)
         try c.encodeIfPresent(ignoreLikelyEquivalent, forKey: .ignoreLikelyEquivalent)
+        try c.encodeIfPresent(failOnGaps, forKey: .failOnGaps)
+        if failOnUnreached { try c.encode(true, forKey: .failOnUnreached) }
         try c.encode(stats, forKey: .stats)
         try c.encode(findings, forKey: .findings)
         try c.encode(elapsedSeconds, forKey: .elapsedSeconds)
     }
 
     enum CodingKeys: String, CodingKey {
-        case schema, evaluation, capabilities, candidates, exitCode, counts, mutationScore, minScore, ignoreLikelyEquivalent, stats, findings, elapsedSeconds
+        case schema, evaluation, capabilities, candidates, exitCode, counts, remainingGaps, mutationScore, minScore, ignoreLikelyEquivalent, failOnGaps, failOnUnreached, stats, findings, elapsedSeconds
     }
 }
 

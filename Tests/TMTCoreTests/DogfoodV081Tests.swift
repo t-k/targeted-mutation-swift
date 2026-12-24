@@ -19,26 +19,8 @@ import Glibc
     #expect(Interruptions.signalName(forSignal: SIGHUP) == "signal \(SIGHUP)")
 }
 
-private func locateCLIBinary() -> URL? {
-    let fm = FileManager.default
-    let testExec = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).standardizedFileURL
-    let testBinDir = testExec.deletingLastPathComponent()
-    let packageRoot = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    var candidates: [URL] = [
-        testBinDir.appendingPathComponent("targeted-mutation-swift"),
-        testBinDir.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("targeted-mutation-swift"),
-        packageRoot.appendingPathComponent(".build/out/Products/Debug/targeted-mutation-swift"),
-        packageRoot.appendingPathComponent(".build/debug/targeted-mutation-swift")
-    ]
-    // Deduplicate while preserving priority (current test build directory first)
-    var seen: Set<String> = []
-    candidates = candidates.filter { seen.insert($0.standardizedFileURL.path).inserted }
-    return candidates.first { fm.isExecutableFile(atPath: $0.path) }
-}
-
-private func waitForFile(_ url: URL, timeoutSeconds: Double = 10.0) -> Bool {
+/// Waits for the CLI to reach a stage. The limit only bounds a hang, so it leaves room for a heavily loaded machine.
+private func waitForFile(_ url: URL, timeoutSeconds: Double = 60.0) -> Bool {
     let deadline = ContinuousClock.now + .milliseconds(Int(timeoutSeconds * 1000))
     while ContinuousClock.now < deadline {
         if FileManager.default.fileExists(atPath: url.path) { return true }
@@ -63,10 +45,7 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
 }
 
 @Test func cliSigtermDuringSharedReplayFlushesPartialJSONAndCleansUp() throws {
-    guard let cliBinary = locateCLIBinary() else {
-        Issue.record("CLI binary not found; run swift build first")
-        return
-    }
+    let cliBinary = try builtCLI()
     let fm = FileManager.default
     let root = fm.temporaryDirectory.appendingPathComponent("tmt-v081-sigterm-shared-\(UUID().uuidString)", isDirectory: true)
     let project = root.appendingPathComponent("Pkg", isDirectory: true)
@@ -176,7 +155,7 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
         }
     }
 
-    guard waitForFile(trial2Started, timeoutSeconds: 10) else {
+    guard waitForFile(trial2Started) else {
         Issue.record("Timed out waiting for second shared replay trial to start")
         return
     }
@@ -211,10 +190,7 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
 }
 
 @Test func cliSigtermDuringSourceOnlyFlushesPartialJSON() throws {
-    guard let cliBinary = locateCLIBinary() else {
-        Issue.record("CLI binary not found; run swift build first")
-        return
-    }
+    let cliBinary = try builtCLI()
     let fm = FileManager.default
     let root = fm.temporaryDirectory.appendingPathComponent("tmt-v081-sigterm-source-\(UUID().uuidString)", isDirectory: true)
     let project = root.appendingPathComponent("Pkg", isDirectory: true)
@@ -316,7 +292,7 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
         }
     }
 
-    guard waitForFile(trial2Started, timeoutSeconds: 10) else {
+    guard waitForFile(trial2Started) else {
         Issue.record("Timed out waiting for second source-only trial to start")
         return
     }
@@ -514,10 +490,7 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
 }
 
 @Test func cliSigtermDuringBaselineTestFlushesPartialJSON() throws {
-    guard let cliBinary = locateCLIBinary() else {
-        Issue.record("CLI binary not found; run swift build first")
-        return
-    }
+    let cliBinary = try builtCLI()
     let fm = FileManager.default
     let root = fm.temporaryDirectory.appendingPathComponent("tmt-v081-sigterm-baseline-\(UUID().uuidString)", isDirectory: true)
     let project = root.appendingPathComponent("Pkg", isDirectory: true)
@@ -595,7 +568,7 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
         }
     }
 
-    guard waitForFile(baselineStarted, timeoutSeconds: 10) else {
+    guard waitForFile(baselineStarted) else {
         Issue.record("Timed out waiting for baseline test to start")
         return
     }

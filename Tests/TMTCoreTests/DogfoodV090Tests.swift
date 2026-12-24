@@ -196,8 +196,8 @@ private func makeV090Candidate(
     #expect(text.contains("Likely equivalent  Boundary clamp"))
     #expect(text.contains("Ignore hint  // tmt:ignore[comparison-boundary@10:>]"))
     #expect(text.contains("Per-file summary:"))
-    #expect(text.contains("Sources/Untested.swift  total=2 killed=0 gaps=2 incomplete=0 suppressed=0"))
-    #expect(text.contains("Sources/Tested.swift  total=2 killed=0 gaps=1 incomplete=0 suppressed=1"))
+    #expect(text.contains("Sources/Untested.swift  total=2 killed=0 gaps=0 incomplete=0 suppressed=0 unreached=2"))
+    #expect(text.contains("Sources/Tested.swift  total=2 killed=0 gaps=1 incomplete=0 suppressed=1 unreached=0"))
     #expect(text.contains("4 candidates in"))
 
     // Verbose text: expands unreached file and shows suppressed finding
@@ -355,14 +355,7 @@ private func makeV090Candidate(
 }
 
 @Test func cliExplainStdinAndTypoSuggestionWorkEndToEnd() throws {
-    let bin = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .appendingPathComponent(".build/debug/targeted-mutation-swift")
-    guard FileManager.default.isExecutableFile(atPath: bin.path) else {
-        return
-    }
+    let bin = try builtCLI()
 
     // 1. CLI typo suggestion
     let typoProc = Process()

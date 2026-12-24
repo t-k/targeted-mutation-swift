@@ -102,6 +102,8 @@ final class BaselineBuildCache {
     deinit {
         try? manager.removeItem(at: staging)
         try? manager.removeItem(at: active)
+        // Closing is not enough: a process being spawned by another thread keeps a copy until it executes its program.
+        _ = flock(descriptor, LOCK_UN)
         close(descriptor)
     }
 

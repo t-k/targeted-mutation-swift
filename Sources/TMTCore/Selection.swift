@@ -1,3 +1,4 @@
+import CTMTProcess
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -401,9 +402,7 @@ final class Journal: @unchecked Sendable {
             }
             if count > 0 {
                 totalBytes += UInt64(count)
-                for i in 0..<count {
-                    value = (value ^ UInt64(buffer[i])) &* 0x100000001b3
-                }
+                value = tmt_fnv1a64(value, buffer, count)
             } else if count == 0 {
                 break
             } else if errno == EINTR {

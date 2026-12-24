@@ -356,6 +356,34 @@ private func time(_ url: URL) throws -> [Int] {
     }
 }
 
+@Test func releasedBuildCacheIsFreeWhileASpawnedProcessStillHoldsItsLockFile() throws {
+    try withTemporaryDirectory("cache-lock") { root in
+        let project = root.appendingPathComponent("Pkg", isDirectory: true)
+        try write("// swift-tools-version: 6.0\n", to: project.appendingPathComponent("Package.swift"))
+        let workspace = try Workspace(project: project, workspace: project)
+        defer { try? workspace.cleanup() }
+        let location = root.appendingPathComponent("cache")
+        var cache = try BaselineBuildCache(location: location, workspace: workspace)
+        #expect(cache != nil)
+        #expect(try BaselineBuildCache(location: location, workspace: workspace) == nil)
+
+        // Until it executes its program, a process spawned by another thread has a copy of every descriptor.
+        let slot = try #require(FileManager.default.contentsOfDirectory(at: location, includingPropertiesForKeys: nil).first)
+        var lock = stat()
+        #expect(stat(slot.appendingPathComponent("lock").path, &lock) == 0)
+        let held = (Int32(0)..<1024).filter { descriptor in
+            var info = stat()
+            return fstat(descriptor, &info) == 0 && info.st_dev == lock.st_dev && info.st_ino == lock.st_ino
+        }
+        let copies = held.map { dup($0) }
+        defer { for copy in copies where copy >= 0 { close(copy) } }
+        // Without a real copy, the lock would be free even if closing the cache did not release it.
+        try #require(copies.count == 1 && copies.allSatisfy { $0 >= 0 }, "dup returned \(copies) for \(held)")
+        cache = nil
+        #expect(try BaselineBuildCache(location: location, workspace: workspace) != nil)
+    }
+}
+
 @Test func sourceEditsAlwaysAdvanceTheModificationTime() throws {
     try withTemporaryDirectory("edit") { root in
         let file = root.appendingPathComponent("A.swift")

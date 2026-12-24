@@ -24,6 +24,12 @@
 static volatile sig_atomic_t interrupted;
 static void mark_interrupted(int signal_number) { interrupted = signal_number; }
 
+// Hashing a whole executable byte by byte takes seconds in unoptimized Swift, but not in unoptimized C.
+uint64_t tmt_fnv1a64(uint64_t hash, const uint8_t *bytes, size_t count) {
+    for (size_t i = 0; i < count; i++) hash = (hash ^ bytes[i]) * UINT64_C(0x100000001b3);
+    return hash;
+}
+
 void tmt_install_interrupt_handlers(void) {
     signal(SIGPIPE, SIG_IGN);
     struct sigaction action = {0};

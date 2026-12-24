@@ -476,32 +476,8 @@ private func v095Run(_ executable: String, _ args: [String], at dir: URL) throws
     #expect(paramBoundary.schema?.threshold == "5")
 }
 
-private func v095LocateBuiltCLIBinary() -> URL? {
-    let fm = FileManager.default
-    let testBinDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
-    var candidates: [URL] = [
-        testBinDir.appendingPathComponent("targeted-mutation-swift"),
-        testBinDir.deletingLastPathComponent().appendingPathComponent("targeted-mutation-swift")
-    ]
-    var cursor = testBinDir
-    for _ in 0..<5 {
-        if cursor.pathExtension == "xctest" {
-            candidates.insert(cursor.deletingLastPathComponent().appendingPathComponent("targeted-mutation-swift"), at: 0)
-            break
-        }
-        cursor.deleteLastPathComponent()
-    }
-    let packageRoot = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-    candidates.append(packageRoot.appendingPathComponent(".build/out/Products/Debug/targeted-mutation-swift"))
-    candidates.append(packageRoot.appendingPathComponent(".build/debug/targeted-mutation-swift"))
-    return candidates.first { fm.isExecutableFile(atPath: $0.path) }
-}
-
 @Test func cliAcceptsRepeatableFilterAndHandlesClosedPipeWithoutSigpipeCrash() throws {
-    let bin = try #require(v095LocateBuiltCLIBinary(), "Built targeted-mutation-swift CLI binary must exist")
+    let bin = try builtCLI()
 
     // 1. Repeatable --filter / --test and --skip-filter are accepted (not rejected as duplicates).
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("tmt-cli-filter-\(UUID().uuidString)", isDirectory: true)
@@ -527,7 +503,8 @@ private func v095LocateBuiltCLIBinary() -> URL? {
     p.wait(timeout=10)
     print(f"RC={p.returncode}")
     """
-    let pipeRes = try ProcessRunner().run("/usr/bin/python3", ["-c", pyScript, bin.path], at: FileManager.default.temporaryDirectory, timeout: 15)
+    // Python lists its working directory on import, which takes seconds in a crowded shared temporary directory.
+    let pipeRes = try ProcessRunner().run("/usr/bin/python3", ["-c", pyScript, bin.path], at: root, timeout: 15)
     #expect(pipeRes.success)
     #expect(pipeRes.output.contains("RC=1"), "Expected exit 1 on closed pipes, got: \(pipeRes.output)")
 }

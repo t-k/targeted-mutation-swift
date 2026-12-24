@@ -150,14 +150,7 @@ import Testing
     }
     """.write(to: tmp.appendingPathComponent("Sources/Demo/Demo.swift"), atomically: true, encoding: .utf8)
 
-    // Locate built targeted-mutation-swift binary in build directory
-    let packageRoot = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    let cliBinary = packageRoot.appendingPathComponent(".build/debug/targeted-mutation-swift")
-    guard FileManager.default.isExecutableFile(atPath: cliBinary.path) else {
-        Issue.record("CLI binary not found at \(cliBinary.path)")
-        return
-    }
+    let cliBinary = try builtCLI()
 
     // 1. Config with [swiftpm] and [xcode] sections + top-level source_only = true + top-level scheme
     try """

@@ -23,8 +23,8 @@ private struct PluginExitError: Error, CustomStringConvertible {
     let code: Int32
     var description: String {
         switch code {
-        case 2: "targeted-mutation-swift exited with status 2 (test gaps found)"
-        case 3: "targeted-mutation-swift exited with status 3 (incomplete campaign)"
+        case 2: "targeted-mutation-swift exited with status 2 (a gate failed: gaps, unreached edits, or score)"
+        case 3: "targeted-mutation-swift exited with status 3 (incomplete campaign, or nothing was judged)"
         default: "targeted-mutation-swift exited with status \(code)"
         }
     }

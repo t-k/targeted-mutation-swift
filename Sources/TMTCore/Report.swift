@@ -19,8 +19,11 @@ public enum Reporting {
             var output = try json(JSONLHeader(schema: report.schema, evaluation: report.evaluation,
                                              capabilities: report.capabilities,
                                              candidates: report.candidates, exitCode: report.exitCode,
+                                             remainingGaps: report.remainingGaps,
                                              mutationScore: report.mutationScore, minScore: report.minScore,
                                              ignoreLikelyEquivalent: report.ignoreLikelyEquivalent,
+                                             failOnGaps: report.failOnGaps,
+                                             failOnUnreached: report.failOnUnreached ? true : nil,
                                              stats: report.stats, elapsedSeconds: report.elapsedSeconds, counts: report.counts))
             for item in report.findings { output.append(try json(item)) }
             return output
@@ -48,7 +51,7 @@ public enum Reporting {
                     }
                     continue
                 }
-                guard finding.status.gap || finding.status.incomplete || (verbose && finding.status == .suppressed) else {
+                guard finding.status.undetected || finding.status.incomplete || (verbose && finding.status == .suppressed) else {
                     continue
                 }
                 lines.append("\(safe(item.file)):\(item.line):\(item.column) \(finding.status.rawValue) [\(finding.evidence)] \(item.rule) \(snippet(item.before)) → \(snippet(item.after)) [\(item.id)]")
@@ -68,12 +71,12 @@ public enum Reporting {
                     let more = reached.count > 10 ? " (+\(reached.count - 10) more)" : ""
                     lines.append("  Reached by  \(sample)\(more)")
                 }
-                if finding.status.gap, let equiv = item.likelyEquivalent, !equiv.isEmpty {
+                if finding.status.undetected, let equiv = item.likelyEquivalent, !equiv.isEmpty {
                     lines.append("  Likely equivalent  \(safe(equiv))")
                     if let hint = item.ignoreComment() {
                         lines.append("  Ignore hint  \(safe(hint))")
                     }
-                } else if finding.status.gap, let suggestion = item.suggestion {
+                } else if finding.status.undetected, let suggestion = item.suggestion {
                     lines.append("  Suggested test  \(safe(suggestion))")
                 }
             }
@@ -85,7 +88,8 @@ public enum Reporting {
                     let gaps = items.count { $0.status.gap }
                     let incomplete = items.count { $0.status.incomplete }
                     let suppressed = items.count { $0.status == .suppressed }
-                    lines.append("  \(safe(file))  total=\(items.count) killed=\(killed) gaps=\(gaps) incomplete=\(incomplete) suppressed=\(suppressed)")
+                    let unreached = items.count { $0.status == .unreached }
+                    lines.append("  \(safe(file))  total=\(items.count) killed=\(killed) gaps=\(gaps) incomplete=\(incomplete) suppressed=\(suppressed) unreached=\(unreached)")
                 }
             }
             let counts = report.counts.keys.sorted().map { "\($0)=\(report.counts[$0, default: 0])" }.joined(separator: " ")
@@ -93,29 +97,18 @@ public enum Reporting {
             if report.likelyEquivalentGaps > 0 {
                 summaryLine += " (\(report.likelyEquivalentGaps) likely-equivalent)"
             }
-            let showGateScore = report.ignoreLikelyEquivalent == true && (report.likelyEquivalentGaps > 0 || report.minScore != nil)
-            let incomplete = report.findings.count { $0.status.incomplete }
-            if let score = report.mutationScore {
-                var qualifiers: [String] = []
-                if showGateScore {
-                    let gateScoreText = report.gatedMutationScore.map { String(format: "%.1f%%", $0) } ?? "N/A"
-                    qualifiers.append("gate \(gateScoreText)")
-                }
-                if let minScore = report.minScore {
-                    qualifiers.append(String(format: "min %.1f%%", minScore))
-                }
-                if incomplete > 0 { qualifiers.append("\(incomplete) incomplete") }
-                let suffix = qualifiers.isEmpty ? "" : " (\(qualifiers.joined(separator: ", ")))"
-                summaryLine += String(format: "  score %.1f%%%@", score, suffix)
-            } else if showGateScore {
-                var qualifiers = ["gate N/A"]
-                if let minScore = report.minScore {
-                    qualifiers.append(String(format: "min %.1f%%", minScore))
-                }
-                if incomplete > 0 { qualifiers.append("\(incomplete) incomplete") }
-                summaryLine += "  score N/A (\(qualifiers.joined(separator: ", ")))"
+            if report.mutationScore != nil || !scoreQualifiers(report).isEmpty {
+                let incomplete = report.findings.count { $0.status.incomplete }
+                summaryLine += "  score " + scoreSummary(report, incomplete: incomplete)
             }
             lines.append(summaryLine)
+            lines.append(remainingGapsLine(report))
+            if report.judgedNothing {
+                let advice = report.findings.contains { $0.status == .unreached }
+                    ? "Check the test filter and the test command."
+                    : "The compiler rejected every evaluated edit, so no test ran against one. Select a scope or rules with edits that compile."
+                lines.append("Nothing judged: \(judgedNothingReason). \(advice)")
+            }
             if report.candidates == 0, let reason = report.stats.emptyScopeReason {
                 lines.append("No candidates selected: \(safe(reason))")
             }
@@ -252,7 +245,7 @@ public enum Reporting {
             guard !entry.candidate.id.isEmpty, ids.insert(entry.candidate.id).inserted else {
                 throw TMTError("Previous mutation report contains empty or duplicate IDs")
             }
-            if entry.status.gap {
+            if entry.status.undetected {
                 let c = entry.candidate
                 gaps.append(ReplayCandidateSummary(id: c.id, file: c.file, line: c.line,
                                                    rule: c.rule, before: c.before, after: c.after))
@@ -261,15 +254,64 @@ public enum Reporting {
         return gaps
     }
 
+    private static let judgedNothingReason = "no edit was killed and none is a gap"
+
+    /// The gate values that qualify the reported score.
+    private static func scoreQualifiers(_ report: Report) -> [String] {
+        var qualifiers: [String] = []
+        if report.ignoreLikelyEquivalent == true, report.likelyEquivalentGaps > 0 || report.minScore != nil {
+            qualifiers.append("gate " + (report.gatedMutationScore.map { String(format: "%.1f%%", $0) } ?? "N/A"))
+        }
+        if let minScore = report.minScore { qualifiers.append(String(format: "min %.1f%%", minScore)) }
+        return qualifiers
+    }
+
+    private static func scoreSummary(_ report: Report, incomplete: Int = 0) -> String {
+        let score = report.mutationScore.map { String(format: "%.1f%%", $0) } ?? "N/A"
+        let qualifiers = scoreQualifiers(report) + (incomplete > 0 ? ["\(incomplete) incomplete"] : [])
+        return qualifiers.isEmpty ? score : "\(score) (\(qualifiers.joined(separator: ", ")))"
+    }
+
+    private static func acceptingOptions(_ report: Report) -> String? {
+        let options = report.gapAcceptingOptions
+        guard let last = options.last else { return nil }
+        return options.count == 1 ? last : options.dropLast().joined(separator: ", ") + " and " + last
+    }
+
+    /// States the result of the gates and what decided it, for reports that are read without the exit code.
+    private static func gateSummary(_ report: Report) -> String {
+        switch report.exitCode {
+        case 0: "passed (exit 0)" + (acceptingOptions(report).map { ": gaps accepted by \($0)" } ?? "")
+        case 1: "baseline failed (exit 1)"
+        case 2: "failed (exit 2): " + report.failedGates.joined(separator: ", ")
+        default: "incomplete (exit 3)" + (report.judgedNothing ? ": \(judgedNothingReason)" : "")
+        }
+    }
+
+    /// Always printed, so a passing gate never hides what is still undetected.
+    private static func remainingGapsLine(_ report: Report) -> String {
+        var line = "Remaining gaps \(report.remainingGaps)"
+        if let options = acceptingOptions(report) { line += " (accepted by \(options))" }
+        let unreached = report.findings.count { $0.status == .unreached }
+        if unreached > 0 {
+            line += ", unreached \(unreached)"
+            if report.exitCode == 0 { line += " (accepted without --fail-on-unreached)" }
+        }
+        return line
+    }
+
     private struct JSONLHeader: Encodable {
         let schema: Int
         let evaluation: String
         let capabilities: ReportCapabilities?
         let candidates: Int
         let exitCode: Int32
+        let remainingGaps: Int
         let mutationScore: Double?
         let minScore: Double?
         let ignoreLikelyEquivalent: Bool?
+        let failOnGaps: Bool?
+        let failOnUnreached: Bool?
         let stats: RunStats
         let elapsedSeconds: Double
         let counts: [String: Int]
@@ -350,7 +392,7 @@ public enum Reporting {
         }
         let decoded = try decoder.decode(Report.self, from: content)
         var map: [String: String] = [:]
-        for finding in decoded.findings where finding.status.gap || finding.evidence == "baseline" {
+        for finding in decoded.findings where finding.status.undetected || finding.evidence == "baseline" {
             map[finding.candidate.id] = ""
         }
         return map
@@ -451,7 +493,7 @@ public enum Reporting {
         }
         let decoded = try decoder.decode(Report.self, from: content)
         var byID: [String: BaselineEntry] = [:]
-        for finding in decoded.findings where finding.status.gap || finding.evidence == "baseline" {
+        for finding in decoded.findings where finding.status.undetected || finding.evidence == "baseline" {
             let c = finding.candidate
             var fields: Set<String> = ["file", "rule", "before", "after"]
             if c.expression != nil { fields.insert("comparison") }
@@ -509,7 +551,7 @@ public enum Reporting {
                 }
             }
         }
-        for finding in report.findings where finding.status.gap || finding.evidence == "baseline" {
+        for finding in report.findings where finding.status.undetected || finding.evidence == "baseline" {
             let c = finding.candidate
             let reason: String
             if let referenceEntry = referenceEntries[c.id],
@@ -539,7 +581,7 @@ public enum Reporting {
 
     public static func baseline(_ report: Report, preservingReasons existing: [String: String] = [:]) throws -> Data {
         let entries = report.findings
-            .filter { $0.status.gap || $0.evidence == "baseline" }
+            .filter { $0.status.undetected || $0.evidence == "baseline" }
             .sorted {
                 let a = $0.candidate, b = $1.candidate
                 return (a.file, a.line, a.rule, a.id) < (b.file, b.line, b.rule, b.id)
@@ -689,7 +731,7 @@ public enum Reporting {
     }
 
     private static func sarif(_ report: Report) throws -> Data {
-        let items = report.findings.filter { $0.status.gap || $0.status.incomplete }
+        let items = report.findings.filter { $0.status.undetected || $0.status.incomplete }
         let rules = Set(items.map(\.candidate.rule)).sorted().map { ["id": $0, "shortDescription": ["text": $0]] as [String: Any] }
         let results: [[String: Any]] = items.map { result in
             let item = result.candidate
@@ -705,7 +747,7 @@ public enum Reporting {
                 let more = reached.count > 10 ? " (+\(reached.count - 10) more)" : ""
                 messageLines.append("Reached by: \(sample)\(more)")
             }
-            if result.status.gap, let equiv = item.likelyEquivalent, !equiv.isEmpty {
+            if result.status.undetected, let equiv = item.likelyEquivalent, !equiv.isEmpty {
                 messageLines.append("Likely equivalent: \(equiv)")
                 if let hint = item.ignoreComment() {
                     messageLines.append("Ignore hint: \(hint)")
@@ -725,7 +767,7 @@ public enum Reporting {
             if let suggestion = item.suggestion, !suggestion.isEmpty { properties["suggestion"] = suggestion }
             if let equiv = item.likelyEquivalent, !equiv.isEmpty {
                 properties["likelyEquivalent"] = equiv
-                if result.status.gap, let hint = item.ignoreComment() {
+                if result.status.undetected, let hint = item.ignoreComment() {
                     properties["ignoreHint"] = hint
                 }
             }
@@ -736,7 +778,7 @@ public enum Reporting {
 
             var entry: [String: Any] = [
                 "ruleId": item.rule,
-                "level": result.status.incomplete ? "error" : "warning",
+                "level": result.status.incomplete ? "error" : result.status == .unreached ? "note" : "warning",
                 "message": ["text": messageLines.joined(separator: "\n")],
                 "partialFingerprints": ["targetedMutationId/v1": item.id],
                 "properties": properties
@@ -771,7 +813,8 @@ public enum Reporting {
             }
             return entry
         }
-        var invocation: [String: Any] = ["executionSuccessful": report.exitCode != 3 && report.stats.baselineFailure == nil]
+        var invocation: [String: Any] = ["executionSuccessful": [0, 2].contains(report.exitCode),
+                                         "exitCode": Int(report.exitCode), "exitCodeDescription": gateSummary(report)]
         var notifications: [[String: Any]] = []
         if let failure = report.stats.baselineFailure {
             notifications.append([
@@ -794,7 +837,8 @@ public enum Reporting {
             "tool": ["driver": ["name": "targeted-mutation-swift", "version": TMTVersion.current, "rules": rules]],
             "originalUriBaseIds": ["%SRCROOT%": ["description": ["text": "Project root"]]],
             "columnKind": "utf16CodeUnits", "results": results,
-            "invocations": [invocation]
+            "invocations": [invocation],
+            "properties": ["evaluation": report.evaluation, "remainingGaps": report.remainingGaps]
         ]
         var data = try JSONSerialization.data(withJSONObject: ["version": "2.1.0",
             "$schema": "https://json.schemastore.org/sarif-2.1.0.json", "runs": [run]],
@@ -840,20 +884,12 @@ public enum Reporting {
 
     private static func markdown(_ report: Report, summary: Bool = false) -> Data {
         var lines: [String] = ["# Targeted Mutation Testing Report", ""]
-        let scoreText = report.mutationScore.map { String(format: "%.1f%%", $0) } ?? "N/A"
-        var scoreQualifiers: [String] = []
-        if report.ignoreLikelyEquivalent == true && (report.likelyEquivalentGaps > 0 || report.minScore != nil) {
-            let gateScoreText = report.gatedMutationScore.map { String(format: "%.1f%%", $0) } ?? "N/A"
-            scoreQualifiers.append("gate \(gateScoreText)")
-        }
-        if let minScore = report.minScore {
-            scoreQualifiers.append(String(format: "min %.1f%%", minScore))
-        }
-        let gateText = scoreQualifiers.isEmpty ? "" : " (\(scoreQualifiers.joined(separator: ", ")))"
         lines.append("| Metric | Value |")
         lines.append("| --- | --- |")
         lines.append("| Evaluation | `\(mdCell(report.evaluation))` |")
-        lines.append("| Mutation score | \(scoreText)\(gateText) |")
+        lines.append("| Gate | \(gateSummary(report)) |")
+        lines.append("| Mutation score | \(scoreSummary(report)) |")
+        lines.append("| Remaining gaps | \(report.remainingGaps) |")
         lines.append("| Candidates | \(report.candidates) |")
         lines.append("| Elapsed | \(String(format: "%.3f", report.elapsedSeconds))s |")
         if let skipReason = report.stats.baselineSkippedReason {
@@ -894,22 +930,23 @@ public enum Reporting {
                 lines.append("## Per-File Summary")
                 lines.append("")
             }
-            lines.append("| File | Total | Killed | Gaps | Incomplete | Suppressed |")
-            lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
+            lines.append("| File | Total | Killed | Gaps | Incomplete | Suppressed | Unreached |")
+            lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
             for file in byFile.keys.sorted() {
                 let items = byFile[file] ?? []
                 let killed = items.count { $0.status == .killed }
                 let gaps = items.count { $0.status.gap }
                 let incomplete = items.count { $0.status.incomplete }
                 let suppressed = items.count { $0.status == .suppressed }
-                lines.append("| `\(mdCell(file))` | \(items.count) | \(killed) | \(gaps) | \(incomplete) | \(suppressed) |")
+                let unreached = items.count { $0.status == .unreached }
+                lines.append("| `\(mdCell(file))` | \(items.count) | \(killed) | \(gaps) | \(incomplete) | \(suppressed) | \(unreached) |")
             }
             if summary {
                 lines.append("")
                 lines.append("</details>")
             }
         }
-        let actionable = report.findings.filter { $0.status.gap || $0.status.incomplete }
+        let actionable = report.findings.filter { $0.status.undetected || $0.status.incomplete }
         lines.append("")
         if let failure = report.stats.baselineFailure {
             lines.append("## Baseline Failed")
@@ -948,13 +985,13 @@ public enum Reporting {
                     let more = reached.count > 3 ? " (+\(reached.count - 3) more)" : ""
                     notes.append("Reached by: \(sample)\(more)")
                 }
-                if f.status.gap, let equiv = c.likelyEquivalent, !equiv.isEmpty {
+                if f.status.undetected, let equiv = c.likelyEquivalent, !equiv.isEmpty {
                     if let hint = c.ignoreComment() {
                         notes.append("Likely equivalent: \(mdCell(equiv)) (\(mdCode(hint)))")
                     } else {
                         notes.append("Likely equivalent: \(mdCell(equiv))")
                     }
-                } else if f.status.gap, let suggestion = c.suggestion {
+                } else if f.status.undetected, let suggestion = c.suggestion {
                     notes.append(mdCell(suggestion))
                 }
                 lines.append("| \(loc) | `\(f.status.rawValue)` | \(mdCode(c.rule)) | \(edit) | \(mdCode(c.id)) | \(notes.joined(separator: " — ")) |")
@@ -1000,6 +1037,7 @@ public enum Reporting {
             report = Report(findings: findings, stats: header.stats, elapsedSeconds: header.elapsedSeconds,
                             minScore: header.minScore, evaluation: header.evaluation,
                             ignoreLikelyEquivalent: header.ignoreLikelyEquivalent == true,
+                            failOnGaps: header.failOnGaps, failOnUnreached: header.failOnUnreached ?? false,
                             capabilities: header.capabilities)
         }
         var seenIDs: Set<String> = []
@@ -1043,11 +1081,13 @@ public enum Reporting {
         let candidates: Int
         let minScore: Double?
         let ignoreLikelyEquivalent: Bool?
+        let failOnGaps: Bool?
+        let failOnUnreached: Bool?
         let stats: RunStats
         let elapsedSeconds: Double
 
         private enum CodingKeys: String, CodingKey {
-            case schema, evaluation, capabilities, candidates, minScore, ignoreLikelyEquivalent, stats, elapsedSeconds, findings
+            case schema, evaluation, capabilities, candidates, minScore, ignoreLikelyEquivalent, failOnGaps, failOnUnreached, stats, elapsedSeconds, findings
         }
 
         init(from decoder: any Decoder) throws {
@@ -1061,6 +1101,8 @@ public enum Reporting {
             candidates = try keys.decode(Int.self, forKey: .candidates)
             minScore = try keys.decodeIfPresent(Double.self, forKey: .minScore)
             ignoreLikelyEquivalent = try keys.decodeIfPresent(Bool.self, forKey: .ignoreLikelyEquivalent)
+            failOnGaps = try keys.decodeIfPresent(Bool.self, forKey: .failOnGaps)
+            failOnUnreached = try keys.decodeIfPresent(Bool.self, forKey: .failOnUnreached)
             stats = try keys.decode(RunStats.self, forKey: .stats)
             elapsedSeconds = try keys.decode(Double.self, forKey: .elapsedSeconds)
         }
@@ -1161,7 +1203,7 @@ public enum Reporting {
     }
 
     public static func emitTodos(from report: Report, to destination: URL) throws -> Int {
-        let gaps = report.findings.filter { $0.status.gap }
+        let gaps = report.findings.filter { $0.status.undetected }
         guard !gaps.isEmpty else { return 0 }
         var linkInfo = stat()
         if lstat(destination.path, &linkInfo) == 0 {
@@ -1262,18 +1304,8 @@ public enum Reporting {
     }
 
     private static func html(_ report: Report) -> Data {
-        let scoreText = report.mutationScore.map { String(format: "%.1f%%", $0) } ?? "N/A"
-        var htmlScoreQualifiers: [String] = []
-        if report.ignoreLikelyEquivalent == true && (report.likelyEquivalentGaps > 0 || report.minScore != nil) {
-            let gateScoreText = report.gatedMutationScore.map { String(format: "%.1f%%", $0) } ?? "N/A"
-            htmlScoreQualifiers.append("gate \(gateScoreText)")
-        }
-        if let minScore = report.minScore {
-            htmlScoreQualifiers.append(String(format: "min %.1f%%", minScore))
-        }
-        let gateText = htmlScoreQualifiers.isEmpty ? "" : " (\(htmlScoreQualifiers.joined(separator: ", ")))"
         var rows = ""
-        var gapCount = 0
+        var unreachedCount = 0
         var incompleteCount = 0
         var killedCount = 0
         var otherCount = 0
@@ -1282,18 +1314,19 @@ public enum Reporting {
             let status = f.status.rawValue
             let cls: String
             if f.status == .killed { cls = "killed"; killedCount += 1 }
-            else if f.status.gap { cls = "gap"; gapCount += 1 }
+            else if f.status.gap { cls = "gap" }
+            else if f.status == .unreached { cls = "unreached"; unreachedCount += 1 }
             else if f.status.incomplete { cls = "incomplete"; incompleteCount += 1 }
             else { cls = "other"; otherCount += 1 }
             var noteParts: [String] = []
             if let detail = f.detail, !detail.isEmpty { noteParts.append(String(detail.prefix(300))) }
-            if f.status.gap, let equiv = c.likelyEquivalent, !equiv.isEmpty {
+            if f.status.undetected, let equiv = c.likelyEquivalent, !equiv.isEmpty {
                 if let hint = c.ignoreComment() {
                     noteParts.append("Likely equivalent: \(equiv) (\(hint))")
                 } else {
                     noteParts.append("Likely equivalent: \(equiv)")
                 }
-            } else if f.status.gap, let suggestion = c.suggestion, !suggestion.isEmpty {
+            } else if f.status.undetected, let suggestion = c.suggestion, !suggestion.isEmpty {
                 noteParts.append(suggestion)
             }
             let note = noteParts.joined(separator: " — ")
@@ -1306,6 +1339,7 @@ public enum Reporting {
         }
         let emptyDisplay = report.findings.isEmpty && report.stats.baselineFailure == nil ? "" : " style=\"display:none\""
         let otherOption = otherCount > 0 ? "\n        <option value=\"other\">Suppressed / Other (\(otherCount))</option>" : ""
+        let unreachedOption = unreachedCount > 0 ? "\n        <option value=\"unreached\">Unreached only (\(unreachedCount))</option>" : ""
         let failureBanner: String
         if let failure = report.stats.baselineFailure {
             failureBanner = "<div class=\"banner-error\" role=\"alert\"><strong>Baseline failed:</strong> \(htmlEscape(String(failure.prefix(1000))))</div>\n"
@@ -1338,6 +1372,7 @@ public enum Reporting {
         .badge{padding:2px 8px;border-radius:12px;font-weight:600;font-size:12px}
         .badge.killed{background:#dafbe1;color:#116329}
         .badge.gap{background:#fff8c5;color:#9a6700}
+        .badge.unreached{background:#ddf4ff;color:#0969da}
         .badge.incomplete{background:#ffebe9;color:#cf222e}
         .badge.other{background:#eaeef2;color:#57606a}
         .id{margin-top:4px;font-size:11px;color:#57606a}
@@ -1346,14 +1381,16 @@ public enum Reporting {
         <h1>targeted-mutation-swift</h1>
         \(failureBanner)<div class="cards">
         <div class="card"><h3>Evaluation</h3><p>\(htmlEscape(report.evaluation))</p></div>
-        <div class="card"><h3>Mutation Score</h3><p>\(htmlEscape(scoreText + gateText))</p></div>
+        <div class="card"><h3>Gate</h3><p>\(htmlEscape(gateSummary(report)))</p></div>
+        <div class="card"><h3>Mutation Score</h3><p>\(htmlEscape(scoreSummary(report)))</p></div>
+        <div class="card"><h3>Remaining Gaps</h3><p>\(report.remainingGaps)</p></div>
         <div class="card"><h3>Candidates</h3><p>\(report.candidates)</p></div>
         <div class="card"><h3>Elapsed</h3><p>\(String(format: "%.3f", report.elapsedSeconds))s</p></div>
         <div class="card"><h3>Builds / Replays / Source</h3><p>\(report.stats.builds) / \(report.stats.mutationReplays) / \(report.stats.sourceRuns)</p></div>\(extraCards)
         </div>
         <label>Filter: <select onchange="let n=0;for(const r of document.querySelectorAll('tbody tr[data-id]')){const v=!this.value||r.className===this.value;r.style.display=v?'':'none';if(v)n++}document.getElementById('tmt-empty-row').style.display=n?'none':''">
         <option value="">All (\(report.findings.count))</option>
-        <option value="gap">Gaps only (\(gapCount))</option>
+        <option value="gap">Gaps only (\(report.remainingGaps))</option>\(unreachedOption)
         <option value="incomplete">Incomplete only (\(incompleteCount))</option>
         <option value="killed">Killed only (\(killedCount))</option>\(otherOption)
         </select></label>

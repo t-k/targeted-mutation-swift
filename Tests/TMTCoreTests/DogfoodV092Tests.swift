@@ -2,30 +2,6 @@ import Foundation
 import Testing
 @testable import TMTCore
 
-private func locateBuiltCLIBinaryV092() -> URL? {
-    let fm = FileManager.default
-    let testBinDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
-    var candidates: [URL] = [
-        testBinDir.appendingPathComponent("targeted-mutation-swift"),
-        testBinDir.deletingLastPathComponent().appendingPathComponent("targeted-mutation-swift")
-    ]
-    var cursor = testBinDir
-    for _ in 0..<5 {
-        if cursor.pathExtension == "xctest" {
-            candidates.insert(cursor.deletingLastPathComponent().appendingPathComponent("targeted-mutation-swift"), at: 0)
-            break
-        }
-        cursor.deleteLastPathComponent()
-    }
-    let packageRoot = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-    candidates.append(packageRoot.appendingPathComponent(".build/out/Products/Debug/targeted-mutation-swift"))
-    candidates.append(packageRoot.appendingPathComponent(".build/debug/targeted-mutation-swift"))
-    return candidates.first { fm.isExecutableFile(atPath: $0.path) }
-}
-
 private func systemSwiftDriver() -> String {
     #if os(macOS)
     return "/usr/bin/swift"
@@ -469,7 +445,7 @@ private func systemSwiftDriver() -> String {
     #expect(idOff != idOn)
 
     // 3. CLI `list` prints emptyScopeReason to stderr while keeping stdout clean
-    let cli = try #require(locateBuiltCLIBinaryV092())
+    let cli = try builtCLI()
     let proc = Process()
     proc.executableURL = cli
     proc.arguments = ["list", project.path, "--no-config"]

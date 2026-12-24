@@ -36,32 +36,6 @@ private func makeV091Candidate(
     )
 }
 
-private func locateBuiltCLIBinary() -> URL? {
-    let fm = FileManager.default
-    let testBinDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
-    var candidates: [URL] = [
-        testBinDir.appendingPathComponent("targeted-mutation-swift"),
-        testBinDir.deletingLastPathComponent().appendingPathComponent("targeted-mutation-swift")
-    ]
-    // On macOS, test binaries run inside <products>/<Target>PackageTests.xctest/Contents/MacOS/<bin>.
-    // Walk up past any .xctest bundle so custom --scratch-path builds always pick their own CLI binary first.
-    var cursor = testBinDir
-    for _ in 0..<5 {
-        if cursor.pathExtension == "xctest" {
-            candidates.insert(cursor.deletingLastPathComponent().appendingPathComponent("targeted-mutation-swift"), at: 0)
-            break
-        }
-        cursor.deleteLastPathComponent()
-    }
-    let packageRoot = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-    candidates.append(packageRoot.appendingPathComponent(".build/out/Products/Debug/targeted-mutation-swift"))
-    candidates.append(packageRoot.appendingPathComponent(".build/debug/targeted-mutation-swift"))
-    return candidates.first { fm.isExecutableFile(atPath: $0.path) }
-}
-
 @Test func sarifUriEncodingAndValidationSatisfyPICTMatrix() throws {
     // Covers PICT matrix docs.local/coverage-ledger/dogfood-v091-report-uri.tsv
     // Valid relative paths with special characters and combining marks must be percent-encoded per UTF-8 segment.
@@ -462,7 +436,7 @@ private func locateBuiltCLIBinary() -> URL? {
     // 5. CLI end-to-end (using checkpoint so it is fast):
     //    - default exits 2 on the likely-equivalent gap
     //    - --ignore-likely-equivalent --markdown-summary exits 0 and emits <details> + Finding ID + Baseline skipped
-    let bin = try #require(locateBuiltCLIBinary(), "Built targeted-mutation-swift CLI binary must exist for E2E test")
+    let bin = try builtCLI()
 
     func runCLI(_ args: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
         let proc = Process()

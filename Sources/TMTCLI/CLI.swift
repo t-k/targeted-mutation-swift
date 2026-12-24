@@ -129,6 +129,9 @@ struct SwiftTMT {
                 replayReport = location(try value())
             case "--allow-stale-survivors": try flag(); config.allowStaleSurvivors = true
             case "--fail-on-empty": try flag(); config.failOnEmpty = true; cliSet.insert("fail_on_empty")
+            case "--fail-on-gaps": try flag(); config.failOnGaps = true; cliSet.formUnion(["fail_on_gaps", "--fail-on-gaps"])
+            case "--no-fail-on-gaps": try flag(); config.failOnGaps = false; cliSet.formUnion(["fail_on_gaps", "--no-fail-on-gaps"])
+            case "--fail-on-unreached": try flag(); config.failOnUnreached = true; cliSet.insert("fail_on_unreached")
             case "--progress": try flag(); showProgress = true
             case "--filter", "--test":
                 config.filters.append(try value()); cliSet.insert("filter")
@@ -213,6 +216,9 @@ struct SwiftTMT {
         if cliSet.isSuperset(of: ["--deterministic", "--conventional"]) {
             throw TMTError("--deterministic and --conventional cannot be combined")
         }
+        if cliSet.isSuperset(of: ["--fail-on-gaps", "--no-fail-on-gaps"]) {
+            throw TMTError("--fail-on-gaps and --no-fail-on-gaps cannot be combined")
+        }
         if let project { config.project = location(project) }
         if configPath != nil && noConfig { throw TMTError("--config and --no-config cannot be combined") }
         let fileConfig: ProjectConfig?
@@ -241,7 +247,7 @@ struct SwiftTMT {
             if !cliSet.contains("swift"), let v = fc.swift { config.swift = v }
             if !cliSet.contains("swift_build_system"), let v = fc.swiftBuildSystem {
                 if isXcode {
-                    config.initialWarnings.append("Ignoring config key 'swift_build_system' because Xcode mode is active; move SwiftPM-specific defaults under [swiftpm].")
+                    config.initialWarnings.append("Ignoring config key 'swift_build_system' because Xcode mode is active; move SwiftPM-specific defaults under [swift.swiftpm].")
                 } else {
                     config.swiftBuildSystem = v
                 }
@@ -264,14 +270,14 @@ struct SwiftTMT {
                 if isXcode {
                     scheme = v
                 } else {
-                    config.initialWarnings.append("Ignoring config key 'scheme' because --xcode is not active; move Xcode-specific defaults under [xcode].")
+                    config.initialWarnings.append("Ignoring config key 'scheme' because --xcode is not active; move Xcode-specific defaults under [swift.xcode].")
                 }
             }
             if !cliSet.contains("destination"), let v = fc.destination {
                 if isXcode {
                     destination = v
                 } else {
-                    config.initialWarnings.append("Ignoring config key 'destination' because --xcode is not active; move Xcode-specific defaults under [xcode].")
+                    config.initialWarnings.append("Ignoring config key 'destination' because --xcode is not active; move Xcode-specific defaults under [swift.xcode].")
                 }
             }
             if format == nil, let v = fc.format, let parsed = OutputFormat(rawValue: v) { format = parsed }
@@ -280,6 +286,8 @@ struct SwiftTMT {
             if !cliSet.contains("ignore_likely_equivalent"), let v = fc.ignoreLikelyEquivalent { config.ignoreLikelyEquivalent = v }
             if !cliSet.contains("markdown_summary"), let v = fc.markdownSummary { markdownSummary = v }
             if !cliSet.contains("fail_on_empty"), let v = fc.failOnEmpty { config.failOnEmpty = v }
+            if !cliSet.contains("fail_on_gaps"), let v = fc.failOnGaps { config.failOnGaps = v }
+            if !cliSet.contains("fail_on_unreached"), let v = fc.failOnUnreached { config.failOnUnreached = v }
             if cliSet.contains("source_only"), config.sourceOnly, !cliSet.contains("audit"), config.audit {
                 config.audit = false
                 config.initialWarnings.append("Ignoring config key 'audit' because --source-only was passed on the command line.")
@@ -430,7 +438,7 @@ struct SwiftTMT {
                 if let emitTodos, !Interruptions.requested {
                     let count = try Reporting.emitTodos(from: report, to: emitTodos)
                     if count == 0 {
-                        writeProgress("Skipped --emit-todos \(emitTodos.path): 0 unsuppressed gaps")
+                        writeProgress("Skipped --emit-todos \(emitTodos.path): 0 unsuppressed gaps or unreached edits")
                     } else {
                         writeProgress("Wrote \(count) todo stub(s) to \(emitTodos.path)")
                     }
@@ -524,7 +532,7 @@ struct SwiftTMT {
         "--conventional", "--deterministic", "--per-test-reachability", "--assume-standard-integer-operators",
         "--audit", "--audit-ignores", "--resume", "--report-only", "--checkpoint-reset-on-mismatch",
         "--since", "--undo-changes", "--include", "--exclude", "--rule", "--exclude-rule", "--candidate",
-        "--lines", "--replay-survivors", "--allow-stale-survivors", "--fail-on-empty", "--progress",
+        "--lines", "--replay-survivors", "--allow-stale-survivors", "--fail-on-empty", "--fail-on-gaps", "--no-fail-on-gaps", "--fail-on-unreached", "--progress",
         "--filter", "--test", "--skip-filter", "--swift", "--swift-build-system", "--workspace-root", "--checkpoint",
         "--baseline", "--write-baseline", "--replace-baseline", "--format", "--out", "--emit-todos",
         "--verbose", "-v", "--markdown-summary", "--ignore-likely-equivalent", "--text-out", "--json-out", "--jsonl-out", "--sarif-out", "--markdown-out",
@@ -684,17 +692,23 @@ struct SwiftTMT {
       --report-only                    Render a report from an existing --checkpoint without building or running tests
       --format text|json|jsonl|sarif|markdown|html
                                        Select the primary report format
+      --fail-on-gaps / --no-fail-on-gaps
+                                       Exit 2 when unsuppressed gaps remain (default on without --min-score;
+                                       an explicit choice also applies together with --min-score)
+      --fail-on-unreached              Also exit 2 when unreached edits remain (they are not gaps by default)
       --min-score PERCENT              Require killed / (killed + gaps) >= PERCENT (0..100)
-      --ignore-likely-equivalent       Exclude likely-equivalent gaps from exit code gating (keeps score & tally)
+      --ignore-likely-equivalent       Exclude likely-equivalent gaps from exit code gating (keeps score & tally;
+                                       unreached edits still count for --fail-on-unreached)
       --markdown-summary               Collapse Markdown per-file and findings tables in <details> blocks
       --out PATH                       Write the primary report atomically
-      --emit-todos PATH                Write XCTest todo stubs for unsuppressed gaps (refuses overwrite; skips if 0 gaps)
+      --emit-todos PATH                Write XCTest todo stubs for gaps and unreached edits (refuses overwrite; skips if none)
       --verbose, -v                    Include suppressed findings and expand unreached files in text output
       --<format>-out PATH              Also write text|json|jsonl|sarif|markdown|html to PATH
                                        (e.g. --json-out report.json --html-out report.html)
       --version                        Print the tool version
 
     EXIT  0 complete, 1 invalid invocation or baseline failure,
-          2 complete with test gaps, 3 incomplete.
+          2 complete but a gate failed (gaps, unreached edits, or score),
+          3 incomplete, or no edit was killed and none is a gap.
     """
 }
