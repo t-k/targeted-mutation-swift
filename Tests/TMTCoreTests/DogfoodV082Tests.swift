@@ -469,6 +469,8 @@ import Testing
     config.rules = ["comparison-boundary"]
     config.timeout = 0.4
     config.jobs = 1
+    // The scripted driver runs no instrumented code, so every site looks unreached.
+    config.probePruning = false
 
     let report = try Campaign.run(config)
     #expect(report.findings.count == 1)

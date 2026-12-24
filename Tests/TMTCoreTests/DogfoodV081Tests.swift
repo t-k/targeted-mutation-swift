@@ -126,6 +126,8 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
     proc.arguments = [
         "analyze", project.path,
         "--no-config",
+        // The scripted driver runs no instrumented code, so every site looks unreached.
+        "--conventional",
         "--swift", driver.path,
         "--format", "json",
         "--progress",

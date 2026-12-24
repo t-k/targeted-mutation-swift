@@ -265,12 +265,18 @@ import Testing
     // 8. Default-profile update preserves --full-only rule entries and legacy unknown-rule entries.
     let fullEntry = BaselineEntry(id: "full-only-id", file: "Sources/A.swift", line: 1, rule: "return-value", before: "x >= 10", after: "false", reason: "full-reason")
     let legacyEntry = BaselineEntry(id: "legacy-unknown-rule-id", file: "", line: 0, rule: "", before: "", after: "", reason: "legacy-reason")
-    let withFull = existing + [fullEntry, legacyEntry]
+    let partEntry = BaselineEntry(id: "partly-targeted-id", file: "Sources/A.swift", line: 1, rule: "arithmetic-operator", before: "+", after: "*", reason: "part-reason")
+    let resolvedEntry = BaselineEntry(id: "resolved-targeted-id", file: "Sources/A.swift", line: 1, rule: "logical-operator", before: "&&", after: "||", reason: "gone")
+    // `--full` also lists guards that only stop the program.
+    let guardEntry = BaselineEntry(id: "stopping-guard-id", file: "Sources/A.swift", line: 1, rule: "guard-outcome", before: "ok", after: "true", reason: "guard-reason")
+    let withFull = existing + [fullEntry, legacyEntry, partEntry, guardEntry, resolvedEntry]
     let defaultUpdate = try Reporting.mergedBaseline(fullKilled, existingEntries: withFull, preservingReasons: [fullEntry.id: "older-reason"], isScoped: false, defaultProfileOnly: true, replace: false)
-    #expect(defaultUpdate.total == 2)
+    #expect(defaultUpdate.total == 4)
     let decodedDefault = try JSONDecoder().decode(BaselineDocument.self, from: defaultUpdate.data)
     #expect(decodedDefault.entries.first(where: { $0.id == "full-only-id" })?.reason == "full-reason")
     #expect(decodedDefault.entries.first(where: { $0.id == "legacy-unknown-rule-id" })?.reason == "legacy-reason")
+    #expect(decodedDefault.entries.first(where: { $0.id == "partly-targeted-id" })?.reason == "part-reason")
+    #expect(decodedDefault.entries.first(where: { $0.id == "stopping-guard-id" })?.reason == "guard-reason")
 }
 
 @Test func linesRejectsSymlinkOutsideProjectAndArithmeticRightOperandIsNotThreshold() throws {

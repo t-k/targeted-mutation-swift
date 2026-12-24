@@ -329,6 +329,7 @@ final class Journal: @unchecked Sendable {
                              configuration.afterAbnormalExit ?? "", configuration.afterFailedTrial ?? "",
                              String(configuration.deterministic), String(configuration.perTestReachability),
                              String(configuration.assumeStandardIntegerOperators),
+                             "probe_pruning:\(configuration.probePruning)",
                              configuration.timeout.map { "explicit:\($0)" } ?? "adaptive",
                              String(configuration.timeoutAsKilled),
                              String(configuration.buildTimeout),

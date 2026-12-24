@@ -206,7 +206,9 @@ enum ParityEdits {
             } == true)
         let result = isImplicitReturn ? returnType(at: Syntax(statement)) : nil
         if let result {
-            edits += returnValues(result, expression: expression).map { ParityEdit(expression, "return-value", $0) }
+            edits += returnValues(result, expression: expression).map {
+                ParityEdit(expression, $0 == "nil" ? "optional-empty" : "return-value", $0)
+            }
         }
         if let sequence = peeled(expression).as(SequenceExprSyntax.self) {
             let elements = Array(sequence.elements)
@@ -590,10 +592,6 @@ enum ParityEdits {
         override func visit(_ node: InfixOperatorExprSyntax) -> SyntaxVisitorContinueKind {
             let symbol = node.operator.as(BinaryOperatorExprSyntax.self)?.operator.text
             if symbol == "??" {
-                if complex {
-                    edits.append(ParityEdit(node, "nil-coalescing-fallback", "(\(node.rightOperand.trimmedDescription))", offset: offset,
-                                             suggestion: TestGuidance.nilFallback(left: node.leftOperand, right: node.rightOperand)))
-                }
                 if let call = peeled(node.leftOperand).as(FunctionCallExprSyntax.self),
                    let method = call.calledExpression.as(MemberAccessExprSyntax.self)?.declName.baseName,
                    method.text == "decodeIfPresent", call.arguments.count == 2,

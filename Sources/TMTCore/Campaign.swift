@@ -15,6 +15,8 @@ public struct Configuration: Sendable {
     public var full = false
     public var sourceOnly = false
     public var deterministic = false
+    /// Report edits that the instrumented baseline run did not reach as unreached, without a replay.
+    public var probePruning = true
     public var perTestReachability = false
     public var assumeStandardIntegerOperators = false
     public var audit = false
@@ -76,6 +78,38 @@ public struct Configuration: Sendable {
         !lines.isEmpty || !includes.isEmpty || !excludes.isEmpty || !rules.isEmpty || !excludedRules.isEmpty ||
             since != nil || !selectedIDs.isEmpty || replayIDs != nil || shardCount > 1 ||
             !filters.isEmpty || !skipFilters.isEmpty
+    }
+}
+
+/// What a missing event of the control run says. It proves nothing when the code may have run in a process without the trace
+/// settings: an app that a UI test starts, or a child process with an environment of its own.
+struct TraceCoverage {
+    /// Whether the processes that run the code certainly pass on their events, as far as anyone can tell.
+    let isComplete: Bool
+    /// Whether an edit without an event ends as unreached, without a replay.
+    let skipsUnreached: Bool
+    let warning: String?
+
+    /// - Parameters:
+    ///   - isBridged: A UI test file passes the trace settings on to the app it starts.
+    ///   - lostBridge: A UI test file can start its app without the settings, because the change does not cover it or did not
+    ///     compile.
+    init(config: Configuration, observations: Observations, isBridged: Bool, lostBridge: Bool) {
+        // With --deterministic the caller vouches for the processes of the tests, but not for a missing bridge.
+        isComplete = !lostBridge && (observations.provesReachability || (config.deterministic && observations.isUsable))
+        let wantsToSkip = !config.audit && (config.deterministic || config.probePruning)
+        skipsUnreached = wantsToSkip && isComplete && (config.deterministic || !isBridged)
+        if !wantsToSkip {
+            warning = nil
+        } else if lostBridge {
+            warning = "A UI test file can start its app without the trace settings, so no edit is skipped as unreached."
+        } else if observations.provesReachability {
+            warning = nil
+        } else if skipsUnreached {
+            warning = "The control run reached none of the edits. They count as unreached because --deterministic declares that child processes inherit TMT_SWIFT_RUN_*."
+        } else {
+            warning = "The control run reached none of the edits. The tests may start child processes that do not inherit TMT_SWIFT_RUN_*, so every edit is run."
+        }
     }
 }
 
@@ -353,29 +387,39 @@ public enum Campaign {
         for rule in config.rules {
             if rule == "pr-revert" && (!config.undoChanges || config.since == nil) {
                 recordWarning("Rule 'pr-revert' requires --since and --undo-changes and will not match without them.")
-            } else if rule != "pr-revert" && !Scanner.defaultRules.contains(rule) && !fullActive {
-                recordWarning("Rule '\(rule)' requires --full (or --source-only) and will not match in the default profile.")
             }
         }
         let requested = config.selectedIDs.union(config.replayIDs ?? [])
         var available: Set<String> = []
         var scannedTotal = 0
+        // A former name such as `method-alternative` still selects the default edits that left the rule.
+        var unmatchedRules = fullActive ? [] : config.rules.filter { $0 != "pr-revert" && !Scanner.selectsDefaultRule($0) }
         func lineMatches(_ candidate: Candidate) -> Bool {
             config.lines.isEmpty || config.lines.contains { $0.contains(candidate) }
         }
         let environment = sources.contains { $0.text.contains("#if") }
             ? conditionalCompilationEnvironment(config, checkout: checkout) : .host
+        // A file outside the selection can still declare an operator that the selected files use. When the files cannot be
+        // read, every name counts as declared.
+        let isNarrowed = !config.includes.isEmpty || !config.excludes.isEmpty
+        let neighbors = !isNarrowed ? sources : try? SourceFile.discoverWithDiagnostics(project: checkout, include: [], exclude: [],
+            swiftPM: config.xcode == nil, allowed: inventory?.paths(includeTestTargets: true)).files
+        let projectOverloads = (neighbors.map { $0 + sources })?.reduce(into: Set<String>()) {
+            $0.formUnion(Scanner.declaredOverloads(in: $1.text))
+        } ?? Scanner.overloadableNames
         for source in sources {
             let named = config.lines.contains { $0.file == source.path }
             if requested.isEmpty, !config.lines.isEmpty, !named { continue }
             let scannedResult = try Scanner.scanWithDiagnostics(file: source.path, source: source.text,
-                full: config.full || config.sourceOnly || config.replayIDs != nil, named: named, environment: environment)
+                full: config.full || config.sourceOnly || config.replayIDs != nil, named: named,
+                projectOverloads: projectOverloads, environment: environment)
             let scanned = scannedResult.candidates
             for w in scannedResult.warnings where seenWarnings.insert(w).inserted {
                 warnings.append(w)
             }
             scannedTotal += scanned.count
-            if !requested.isEmpty { available.formUnion(scanned.lazy.map(\.id).filter { requested.contains($0) }) }
+            unmatchedRules.removeAll { rule in scanned.contains { $0.belongs(toRule: rule) } }
+            if !requested.isEmpty { available.formUnion(scanned.lazy.flatMap(\.selectableIDs).filter { requested.contains($0) }) }
             candidates += scanned.filter { scope?.contains($0, restricting: config.lines) ?? lineMatches($0) }
         }
         if let reverts = scope?.reverts {
@@ -383,22 +427,25 @@ public enum Campaign {
             if !requested.isEmpty { available.formUnion(reverts.lazy.map(\.id).filter { requested.contains($0) }) }
             candidates += reverts.filter(lineMatches)
         }
+        for rule in unmatchedRules {
+            recordWarning("Rule '\(rule)' requires --full (or --source-only) and will not match in the default profile.")
+        }
         let afterScopeCount = candidates.count
         var staleReplayIDs: [String] = []
         if let replay = config.replayIDs {
             staleReplayIDs = replay.subtracting(available).sorted()
-            candidates = candidates.filter { replay.contains($0.id) }
+            candidates = candidates.filter { $0.selectableIDs.contains(where: replay.contains) }
         }
         if !config.selectedIDs.isSubset(of: available) {
             throw TMTError("Unknown candidate IDs: \(config.selectedIDs.subtracting(available).sorted().joined(separator: ", "))")
         }
-        if !config.selectedIDs.isEmpty { candidates = candidates.filter { config.selectedIDs.contains($0.id) } }
+        if !config.selectedIDs.isEmpty { candidates = candidates.filter { $0.selectableIDs.contains(where: config.selectedIDs.contains) } }
         let afterReplayCount = candidates.count
-        if !config.rules.isEmpty { candidates = candidates.filter { config.rules.contains($0.rule) } }
+        if !config.rules.isEmpty { candidates = candidates.filter { item in config.rules.contains(where: item.belongs(toRule:)) } }
         if !config.excludedRules.isEmpty {
             let excludeMessageStrings = config.excludedRules.contains("string-empty:messages")
-            candidates = candidates.filter {
-                !config.excludedRules.contains($0.rule) && !(excludeMessageStrings && $0.isMessageString)
+            candidates = candidates.filter { item in
+                !config.excludedRules.contains(where: item.belongs(toRule:)) && !(excludeMessageStrings && item.isMessageString)
             }
         }
         let afterRuleCount = candidates.count
@@ -834,10 +881,14 @@ public enum Campaign {
                     sourceReasons[id] = "overlapping-site"
                 }
                 var xcuiOriginals: [String: String] = [:]
+                // A UI test file without its bridge starts the app without the trace settings.
+                var lostBridge = false
                 if config.xcode != nil, !variants.isEmpty {
                     let excluded = Set(variants.values.map { $0.candidate.file })
                     let uiCandidates = compiledXcodeSources.subtracting(excluded)
                     xcuiOriginals = try XCUIBridge.apply(in: shared, compiledFiles: uiCandidates)
+                    lostBridge = !XCUIBridge.unbridged(in: shared, compiledFiles: compiledXcodeSources,
+                                                       bridged: Set(xcuiOriginals.keys)).isEmpty
                 }
                 let traceServer: TraceServer? = (config.xcode != nil && !variants.isEmpty) ? try TraceServer() : nil
                 defer {
@@ -863,6 +914,7 @@ public enum Campaign {
                     if !build.success, !build.timedOut, !Interruptions.requested, !xcuiOriginals.isEmpty {
                         let failingUI = BuildClassifier.failedFiles(in: build.output, projectRoot: shared.project, candidates: Set(xcuiOriginals.keys))
                         if !failingUI.isEmpty {
+                            lostBridge = true
                             for path in failingUI {
                                 if let original = xcuiOriginals.removeValue(forKey: path) {
                                     try FileTimes.write(original, to: shared.source(path))
@@ -873,65 +925,42 @@ public enum Campaign {
                             build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Retrying shared test bundle", telemetry: telemetry) }
                         }
                     }
-                    var excludedSites: [String: Set<SchemaSite>] = [:]
+                    var plan = SwitchingPlan()
                     var sharedCandidatesForWorkers = pending
-                    // Site-level retry: if compiler diagnostics pinpoint lines belonging to specific instrumented sites,
-                    // drop only those sites and keep the rest of the file in the shared bundle.
-                    if !build.success, !build.timedOut, !Interruptions.requested {
-                        let failedLinesByFile = BuildClassifier.failedLines(in: build.output, projectRoot: shared.project, candidates: instrumentedFiles)
-                        var totalSites = 0
-                        for (file, entries) in applied.siteLinesByFile {
-                            totalSites += entries.count
-                            guard let badLines = failedLinesByFile[file], !badLines.isEmpty else { continue }
-                            for entry in entries where badLines.contains(where: { entry.lines.contains($0) }) {
-                                excludedSites[file, default: []].insert(entry.site)
-                            }
+                    let candidatesByID = Dictionary(pending.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                    func reinstrument() throws {
+                        for path in instrumentedFiles {
+                            guard let source = selection.sources[path] else { throw TMTError("Missing source: \(path)") }
+                            try FileTimes.write(source.text, to: shared.source(path))
                         }
-                        let excludedSiteCount = excludedSites.values.reduce(0) { $0 + $1.count }
-                        if excludedSiteCount > 0, excludedSiteCount < totalSites {
-                            for path in instrumentedFiles {
-                                guard let source = selection.sources[path] else { throw TMTError("Missing source: \(path)") }
-                                try FileTimes.write(source.text, to: shared.source(path))
-                            }
-                            for (id, variant) in variants {
-                                if let site = variant.candidate.schema, excludedSites[variant.candidate.file]?.contains(site) == true {
-                                    sourceReasons[id] = "shared-build-failed"
-                                }
-                            }
-                            applied = try telemetry.measure("shared-prepare") {
-                                try Instrumentation.applyDetailed(candidates: sharedCandidatesForWorkers, sources: selection.sources, to: shared, excludedSites: excludedSites)
-                            }
-                            variants = applied.variants
-                            for id in applied.overlappingIDs {
-                                sourceReasons[id] = "overlapping-site"
-                            }
-                            instrumentedFiles = Set(variants.values.map { $0.candidate.file })
-                            if !variants.isEmpty {
-                                telemetry.phase("Retrying shared test bundle after excluding \(excludedSiteCount) failing site(s)")
-                                stats.builds += 1
-                                build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Retrying shared test bundle", telemetry: telemetry) }
-                            }
+                        let before = Set(variants.keys)
+                        applied = try telemetry.measure("shared-prepare") {
+                            try Instrumentation.applyDetailed(candidates: sharedCandidatesForWorkers, sources: selection.sources, to: shared, plan: plan)
+                        }
+                        variants = applied.variants
+                        for id in before where variants[id] == nil { sourceReasons[id] = "shared-build-failed" }
+                        for id in applied.overlappingIDs { sourceReasons[id] = "overlapping-site" }
+                        instrumentedFiles = Set(applied.files.keys)
+                    }
+                    // Narrow the shared bundle to what compiles: the diagnostics name an edit, the operands of a site, or
+                    // the place of a site. Everything else of the file stays in the bundle.
+                    var rounds = 0
+                    while !build.success, !build.timedOut, !Interruptions.requested, !applied.files.isEmpty, rounds < Self.repairLimit {
+                        let diagnostics = BuildClassifier.diagnostics(in: build.output, projectRoot: shared.project, candidates: instrumentedFiles)
+                        guard plan.absorb(diagnostics, emitted: applied.files, candidates: candidatesByID) else { break }
+                        rounds += 1
+                        try reinstrument()
+                        if !applied.files.isEmpty {
+                            telemetry.phase("Retrying shared test bundle after excluding \(plan.rejectedSiteCount) failing site(s) and \(plan.droppedIDs.count + plan.nonViable.count) edit(s)")
+                            stats.builds += 1
+                            build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Retrying shared test bundle", telemetry: telemetry) }
                         }
                     }
                     if !build.success, !build.timedOut, !Interruptions.requested, instrumentedFiles.count > 1 {
                         let failing = BuildClassifier.failedFiles(in: build.output, projectRoot: shared.project, candidates: instrumentedFiles)
                         if !failing.isEmpty, failing.count < instrumentedFiles.count {
-                            for path in instrumentedFiles {
-                                guard let source = selection.sources[path] else { throw TMTError("Missing source: \(path)") }
-                                try FileTimes.write(source.text, to: shared.source(path))
-                            }
-                            for (id, variant) in variants where failing.contains(variant.candidate.file) {
-                                sourceReasons[id] = "shared-build-failed"
-                            }
                             sharedCandidatesForWorkers = sharedCandidatesForWorkers.filter { !failing.contains($0.file) }
-                            applied = try telemetry.measure("shared-prepare") {
-                                try Instrumentation.applyDetailed(candidates: sharedCandidatesForWorkers, sources: selection.sources, to: shared, excludedSites: excludedSites)
-                            }
-                            variants = applied.variants
-                            for id in applied.overlappingIDs {
-                                sourceReasons[id] = "overlapping-site"
-                            }
-                            instrumentedFiles = Set(variants.values.map { $0.candidate.file })
+                            try reinstrument()
                             if !variants.isEmpty {
                                 telemetry.phase("Retrying shared test bundle after excluding \(failing.count) file(s)")
                                 stats.builds += 1
@@ -941,6 +970,20 @@ public enum Campaign {
                     }
                     for id in variants.keys {
                         sourceReasons[id] = build.success ? "shared-control-mismatch" : "shared-build-failed"
+                    }
+                    // The type checker has rejected these edits by name, apart from the expression they replace. A build of their
+                    // own could only repeat its message.
+                    if build.success, !config.audit, !plan.nonViable.isEmpty {
+                        pending = try pending.filter { item in
+                            guard let message = plan.nonViable[item.id] else { return true }
+                            for candidate in [item] + (aliasesByOwner[item.id] ?? []) {
+                                let finding = Finding(candidate, .nonViable, "shared-build", message)
+                                byID[candidate.id] = finding
+                                try journal?.record(finding)
+                                telemetry.complete(progressFinding(finding, config: config))
+                            }
+                            return false
+                        }
                     }
                     if build.success, !variants.isEmpty {
                         let trace = try traceDirectory(in: shared)
@@ -1046,8 +1089,13 @@ public enum Campaign {
                             let direct: DirectSwiftTests? = config.xcode == nil ? (try? telemetry.measure("direct-validation") {
                                 try DirectSwiftTests.validated(backend: backend, lane: shared, expected: normalInventory)
                             }) : nil
-                            let sharedItems = pending.filter { variants[$0.id] != nil }
-                            let nonSharedItems = pending.filter { variants[$0.id] == nil }
+                            // `x ?? 0` with a `Double?` is a `Double`, and `(0)` alone is an `Int`. The shared build has only one type.
+                            let retyped = Set(pending.filter { item in
+                                variants[item.id].map { observations.changesType(item, site: $0.site) } == true
+                            }.map(\.id))
+                            for id in retyped { sourceReasons[id] = "inferred-type-differs" }
+                            let sharedItems = pending.filter { variants[$0.id] != nil && !retyped.contains($0.id) }
+                            let nonSharedItems = pending.filter { variants[$0.id] == nil || retyped.contains($0.id) }
                             let sharedCount = sharedItems.count
                             let sharedWorkerCount: Int
                             if !config.audit, let requested = config.workers, requested > 1, sharedCount > 1 {
@@ -1060,6 +1108,11 @@ public enum Campaign {
                             telemetry.beginEvaluation(mode: "shared", candidates: sharedCount,
                                                       perCandidateSeconds: sharedPerCandidate, parallelism: sharedWorkerCount)
                             let frozenObservations = observations
+                            let coverage = TraceCoverage(config: config, observations: observations,
+                                                         isBridged: !xcuiOriginals.isEmpty, lostBridge: lostBridge)
+                            let tracesEveryProcess = coverage.isComplete
+                            let skipsUnreached = coverage.skipsUnreached
+                            if !sharedItems.isEmpty, let warning = coverage.warning { appendWarning(warning) }
                             let frozenVariants = variants
                             let frozenReachedBySite = reachedBySite
                             let frozenActiveTests = activeTests
@@ -1072,7 +1125,7 @@ public enum Campaign {
                                 let replayDecision = Observation.evaluate(
                                     candidate: item, siteKey: variant.site, observations: frozenObservations,
                                     assumeStandardIntegerOperators: config.assumeStandardIntegerOperators,
-                                    replayFallback: true
+                                    replayFallback: true, probe: variant.probe
                                 )
                                 if case .inputGap(let gapDetail) = replayDecision {
                                     status = .inputGap
@@ -1122,7 +1175,7 @@ public enum Campaign {
                                 for w in 1..<sharedWorkerCount {
                                     if Interruptions.requested { break }
                                     let workerLane = try workspace.makeLane("shared-\(w)")
-                                    _ = try Instrumentation.applyDetailed(candidates: sharedCandidatesForWorkers, sources: selection.sources, to: workerLane, excludedSites: excludedSites)
+                                    _ = try Instrumentation.applyDetailed(candidates: sharedCandidatesForWorkers, sources: selection.sources, to: workerLane, plan: plan)
                                     if config.xcode != nil, !activeXCUIFiles.isEmpty {
                                         _ = try XCUIBridge.apply(in: workerLane, compiledFiles: activeXCUIFiles)
                                     }
@@ -1195,7 +1248,7 @@ public enum Campaign {
                                         let finding: Finding?
                                         let siteReachedTests = frozenReachedBySite?[variant.site]
                                         let canonical: CanonicalComparison?
-                                        if config.deterministic, !config.audit, config.assumeStandardIntegerOperators,
+                                        if config.deterministic, tracesEveryProcess, !config.audit, config.assumeStandardIntegerOperators,
                                            item.schema?.staticIntComparison == true,
                                            !frozenObservations.integer(variant.site).isEmpty, !frozenObservations.hasNonInt(variant.site) {
                                             canonical = Observation.canonicalComparison(for: item, siteKey: variant.site)
@@ -1204,17 +1257,18 @@ public enum Campaign {
                                         }
                                         let decision = Observation.evaluate(
                                             candidate: item, siteKey: variant.site, observations: frozenObservations,
-                                            assumeStandardIntegerOperators: config.assumeStandardIntegerOperators
+                                            assumeStandardIntegerOperators: config.assumeStandardIntegerOperators, probe: variant.probe
                                         )
                                         if let canonical, let cached = sharedState.cachedSemantic(canonical) {
                                             finding = Finding(item, cached.finding.status, cached.finding.evidence, cached.finding.detail,
                                                               failedTests: cached.finding.failedTests, reachedTests: siteReachedTests,
                                                               routeReason: cached.finding.routeReason, reusedFrom: cached.ownerID)
                                             sharedState.incrementSemanticReused()
-                                        } else if config.deterministic, case .inputGap(let detail) = decision {
+                                        } else if skipsUnreached, config.deterministic || item.isTargeted,
+                                                  case .inputGap(let detail) = decision {
                                             finding = Finding(item, .inputGap, "observed", detail, reachedTests: siteReachedTests)
-                                        } else if config.deterministic, frozenObservations.provesReachability, !frozenObservations.reached(variant.site) {
-                                            let isComparison = item.schema?.resolvedKind == .comparison
+                                        } else if skipsUnreached, !frozenObservations.reached(variant.site) {
+                                            let isComparison = item.schema?.resolvedKind == .comparison || item.schema?.resolvedKind == .ordering
                                             let target = isComparison ? "comparison" : "expression"
                                             finding = Finding(item, .unreached, "observed",
                                                               "No test reached this \(target) (observed only; not replayed). If this code runs in a child process or without trace inheritance, verify with --conventional or --audit.",
@@ -1262,7 +1316,7 @@ public enum Campaign {
                                                                 resolved = Finding(item, .timeout, "replayed", detail,
                                                                                    reachedTests: reachedList)
                                                             }
-                                                        } else if narrowVerdict == .survivor, config.deterministic {
+                                                        } else if narrowVerdict == .survivor, config.deterministic, tracesEveryProcess {
                                                             resolved = classifySurvivor(item, variant, narrowEvidence,
                                                                                         narrowResult.inventory, reachedList)
                                                         }
@@ -1308,7 +1362,7 @@ public enum Campaign {
                                                     let activated = evidence.activated(variant.selector)
                                                     if !replayWriteError,
                                                        let verdict = Assessment.shared(result, baseline: frozenNormalInventory, activated: activated,
-                                                                                       reached: reached || !config.deterministic || !frozenObservations.provesReachability) {
+                                                                                       reached: reached || !config.deterministic || !tracesEveryProcess) {
                                                         if verdict == .survivor {
                                                             finding = classifySurvivor(item, variant, evidence,
                                                                                        result.inventory, siteReachedTests)
@@ -1602,7 +1656,7 @@ public enum Campaign {
             reachability = "none"
         } else if config.perTestReachability {
             reachability = "per-test"
-        } else if config.deterministic {
+        } else if config.deterministic || config.probePruning {
             reachability = "site"
         } else {
             reachability = "none"
@@ -1910,7 +1964,7 @@ public enum Campaign {
         if fields.contains("file"), entry.file != candidate.file {
             return "file mismatch (baseline: \(entry.file), finding: \(candidate.file))"
         }
-        if fields.contains("rule"), entry.rule != candidate.rule {
+        if fields.contains("rule"), !candidate.belongs(toRule: entry.rule) {
             return "rule mismatch (baseline: \(entry.rule), finding: \(candidate.rule))"
         }
         if fields.contains("before"), entry.before != candidate.before {
@@ -1933,6 +1987,8 @@ public enum Campaign {
     }
 
     static func legacyBaselineMigrationError(candidate: Candidate, entry: BaselineEntry) -> String? {
+        // A renamed rule kept its edits, and the old ID was as precise as the new one.
+        if candidate.formerRule != nil { return baselineMetadataMismatch(candidate: candidate, entry: entry) }
         guard let fields = entry.metadataFields, fields.contains("comparison"),
               let rawComparison = entry.comparison,
               !Reporting.normalizeComparisonExpression(rawComparison).isEmpty else {
@@ -1984,6 +2040,9 @@ public enum Campaign {
         }
         return (finding, nil)
     }
+
+    /// Every round settles at least one edit or changes the form of a site. A build of its own for each edit would cost more.
+    static let repairLimit = 20
 
     private static func reconcile(_ source: Finding, shared: Finding?) -> Finding {
         guard let shared else { return source }

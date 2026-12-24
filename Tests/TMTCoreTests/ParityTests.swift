@@ -22,9 +22,9 @@ private func scan(_ source: String, full: Bool = true) throws -> [Candidate] {
     #expect(swaps.count == 2)
     #expect(swaps.contains { $0.before == "flag ? \"maybe\" : \"no\"" })
     #expect(swaps.contains { $0.after.contains("/* boundary */") && $0.after.contains("(flag ? \"maybe\" : \"no\")") })
-    let fallbacks = changes.filter { $0.rule == "nil-coalescing-fallback" }
+    let fallbacks = changes.filter { $0.rule == "null-fallback" }
     #expect(Set(fallbacks.map(\.before)) == ["a ?? b ?? c", "b ?? c"])
-    #expect(Set(fallbacks.map(\.after)) == ["(b ?? c)", "(c)"])
+    #expect(Set(fallbacks.map(\.after)) == ["(b ?? c)", "(c)", "(a)!", "(b)!"])
     let mutations = try fallbacks.map { try $0.applying(to: source) }
     #expect(mutations.contains { $0.contains("return a ?? (c)") })
     #expect(mutations.contains { $0.contains("return (b ?? c)") })
@@ -171,7 +171,7 @@ private func scan(_ source: String, full: Bool = true) throws -> [Candidate] {
     func optional(_ left: Bool, _ right: Bool) -> Bool? { left && right }
     """
     let changes = try scan(source)
-    let returns = changes.filter { $0.rule == "return-value" }
+    let returns = changes.filter { $0.rule == "return-value" || $0.rule == "optional-empty" }
     #expect(returns.contains { $0.before == "text.dropFirst()" && $0.after == "\"\"" })
     #expect(returns.contains { $0.before == "preferredSize()" && $0.after == "0" })
     #expect(returns.contains { $0.before == "preferredLength()" && $0.after == "0" })
@@ -248,7 +248,7 @@ private func scan(_ source: String, full: Bool = true) throws -> [Candidate] {
     let source = "func f(_ number: Int) -> Bool? { return number > 4 }"
     let edits = try scan(source).filter { $0.before == "number > 4" }
     #expect(Set(edits.filter { $0.rule == "comparison-constant" }.map(\.after)) == ["true", "false"])
-    #expect(edits.filter { $0.rule == "return-value" }.map(\.after) == ["nil"])
+    #expect(edits.filter { $0.rule == "optional-empty" }.map(\.after) == ["nil"])
 }
 
 @Test func continuationPeerIgnoresAnImplicitCatchErrorAndUnrelatedShadow() throws {

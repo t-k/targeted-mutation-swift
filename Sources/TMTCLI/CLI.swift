@@ -8,7 +8,7 @@ import Glibc
 
 @main
 struct SwiftTMT {
-    static let version = "0.9.11"
+    static let version = "0.10.0"
 
     static func main() {
         Interruptions.install()
@@ -29,6 +29,10 @@ struct SwiftTMT {
         }
         if input == ["--version"] || input == ["version"] {
             try FileHandle.standardOutput.write(contentsOf: Data("targeted-mutation-swift \(version)\n".utf8))
+            return 0
+        }
+        if input.contains("--list-rules") {
+            try FileHandle.standardOutput.write(contentsOf: Data((RuleCatalogue.listing + "\n").utf8))
             return 0
         }
         var args = input[...]
@@ -107,7 +111,7 @@ struct SwiftTMT {
             case "--no-config": try flag(); noConfig = true
             case "--full": try flag(); config.full = true; cliSet.insert("full")
             case "--source-only": try flag(); config.sourceOnly = true; cliSet.insert("source_only")
-            case "--conventional": try flag(); config.deterministic = false; cliSet.formUnion(["deterministic", "--conventional"])
+            case "--conventional": try flag(); config.deterministic = false; config.probePruning = false; cliSet.formUnion(["deterministic", "--conventional"])
             case "--deterministic": try flag(); config.deterministic = true; cliSet.formUnion(["deterministic", "--deterministic"])
             case "--per-test-reachability": try flag(); config.perTestReachability = true; cliSet.insert("per_test_reachability")
             case "--assume-standard-integer-operators": try flag(); config.assumeStandardIntegerOperators = true; cliSet.insert("assume_standard_integer_operators")
@@ -528,7 +532,7 @@ struct SwiftTMT {
     }
 
     private static let knownOptions: [String] = [
-        "--help", "-h", "--version", "--list", "--config", "--no-config", "--full", "--source-only",
+        "--help", "-h", "--version", "--list", "--list-rules", "--config", "--no-config", "--full", "--source-only",
         "--conventional", "--deterministic", "--per-test-reachability", "--assume-standard-integer-operators",
         "--audit", "--audit-ignores", "--resume", "--report-only", "--checkpoint-reset-on-mismatch",
         "--since", "--undo-changes", "--include", "--exclude", "--rule", "--exclude-rule", "--candidate",
@@ -639,9 +643,14 @@ struct SwiftTMT {
 
     ANALYSIS
       --list                           Preview selected candidates without building or running tests
+      --list-rules                     Print every rule with its profile, group, and an example, then exit
       --full                           Use the full syntax mutation catalogue
+                                       (default: the targeted profile with comparison, logical, arithmetic,
+                                       min/max, order, collection, optional, guard, and catch rules)
       --source-only                    Build each full-catalogue edit in isolation
-      --rule RULE                      Keep only this rule (repeatable)
+      --rule RULE                      Keep only this rule (repeatable). For comparisons only, pass
+                                       --rule comparison-boundary --rule comparison-negation
+                                       --rule integer-threshold --rule comparison-margin
       --exclude-rule RULE              Exclude this rule (repeatable; supports string-empty:messages)
       --candidate ID                   Replay a candidate from list or a report (repeatable)
       --lines FILE[:LINE[-LINE]]       Restrict edits to project-relative lines (repeatable)
@@ -651,7 +660,11 @@ struct SwiftTMT {
       --config PATH                    Load defaults from a .toml or .json file
       --no-config                      Disable automatic tmt.toml / tmt.json discovery
       --progress                       Print campaign progress and ETA to stderr
-      --deterministic                  Prune observed unreachable variants
+
+    EXECUTION (the default skips unreached sites and proven input gaps,
+               then replays remaining variants in one instrumented build)
+      --deterministic                  Extend input-gap pruning to eligible full-profile edits
+      --conventional                   Replay every variant, including those the baseline run did not reach
       --per-test-reachability          Probe per-test reachability and narrow replays to reached tests
       --assume-standard-integer-operators
                                       Enable fixed-width Int boundary suggestions from observations

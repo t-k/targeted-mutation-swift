@@ -540,7 +540,9 @@ public enum Reporting {
                 if migratedLegacyIDs.contains(entry.id) { continue }
                 let keepIncomplete = incompleteIDs.contains(entry.id)
                 let keepScoped = isScoped && !completedIDs.contains(entry.id)
-                let keepOtherProfile = defaultProfileOnly && (entry.rule.isEmpty || !Scanner.defaultRules.contains(entry.rule)) && !completedIDs.contains(entry.id)
+                // A default run does not list every edit of a partly targeted rule, so an entry it did not judge may still be a gap under `--full`.
+                let judgedByDefaultProfile = Scanner.defaultRules.contains(entry.rule) && !Scanner.partlyDefaultRules.contains(entry.rule)
+                let keepOtherProfile = defaultProfileOnly && !judgedByDefaultProfile && !completedIDs.contains(entry.id)
                 if keepIncomplete || keepScoped || keepOtherProfile {
                     let reason = reasons[entry.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? entry.reason
                     byID[entry.id] = BaselineEntry(id: entry.id, file: entry.file, line: entry.line,

@@ -425,12 +425,12 @@ private func time(_ url: URL) throws -> [Int] {
 
 @Test func readyMarkerSeparatesAnEmptyTraceFromBrokenTracing() throws {
     try withTemporaryDirectory("marker") { root in
-        #expect(!Observations(path: root).provesReachability)
+        #expect(!Observations(path: root).isUsable)
         try Observations.arm(root)
         let armed = Observations(path: root)
-        #expect(armed.provesReachability)
+        #expect(armed.isUsable && !armed.provesReachability)
         #expect(!armed.reached("site"))
-        #expect(!Observations(path: root.appendingPathComponent("missing")).provesReachability)
+        #expect(!Observations(path: root.appendingPathComponent("missing")).isUsable)
         #expect(throws: TMTError.self) { try Observations.arm(root.appendingPathComponent("missing")) }
     }
 }
@@ -462,6 +462,7 @@ private func time(_ url: URL) throws -> [Int] {
         #expect(report.findings.allSatisfy { $0.status == .unreached })
         #expect(report.stats.mutationReplays == 0)
         #expect(report.stats.sourceRuns == 0)
+        #expect(report.stats.warnings?.contains { $0.contains("--deterministic declares") } == true)
     }
 }
 

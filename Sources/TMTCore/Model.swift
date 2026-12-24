@@ -1,7 +1,7 @@
 import Foundation
 
 public enum TMTVersion {
-    public static let current = "0.9.11"
+    public static let current = "0.10.0"
 }
 
 public enum SiblingSkipMode: String, Codable, Hashable, Sendable {
@@ -203,6 +203,10 @@ public struct Candidate: Codable, Hashable, Sendable {
     var isMessageString: Bool = false
     var suppressionLine: Int? = nil
     var legacyID: String? = nil
+    /// The name an earlier version gave to the same edit. Selectors, baselines, and reports written with it still apply.
+    var formerRule: String? = nil
+    /// Whether the edit belongs to the default `targeted` profile. The other edits need `--full`.
+    var isTargeted: Bool = true
     var statementStart: Int? = nil
     var statementEnd: Int? = nil
 
@@ -216,6 +220,7 @@ public struct Candidate: Codable, Hashable, Sendable {
          likelyEquivalent: String?, start: Int, end: Int, schema: SchemaSite?,
          schemaIneligibleReason: String? = nil,
          isMessageString: Bool = false, suppressionLine: Int? = nil, legacyID: String? = nil,
+         formerRule: String? = nil, isTargeted: Bool = true,
          statementStart: Int? = nil, statementEnd: Int? = nil) {
         self.id = id
         self.file = file
@@ -238,6 +243,8 @@ public struct Candidate: Codable, Hashable, Sendable {
         self.isMessageString = isMessageString
         self.suppressionLine = suppressionLine
         self.legacyID = legacyID
+        self.formerRule = formerRule
+        self.isTargeted = isTargeted
         self.statementStart = statementStart
         self.statementEnd = statementEnd
     }
@@ -275,6 +282,15 @@ public struct Candidate: Codable, Hashable, Sendable {
 
     public func applying(to source: String) throws -> String {
         try replacing(in: source, range: start..<end, expected: before, with: after)
+    }
+
+    /// Whether a rule name given by the user means this edit, including the name used before a rule was split.
+    func belongs(toRule name: String) -> Bool { rule == name || formerRule == name }
+
+    /// The IDs that select this edit: its own, and the one it had under its former rule name.
+    var selectableIDs: [String] {
+        guard formerRule != nil, let legacyID else { return [id] }
+        return [id, legacyID]
     }
 
     public func ignoreComment(reason: String? = nil) -> String? {
@@ -322,6 +338,7 @@ public struct Candidate: Codable, Hashable, Sendable {
                   likelyEquivalent: likelyEquivalent, start: start, end: end,
                   schema: schema, schemaIneligibleReason: schemaIneligibleReason,
                   isMessageString: isMessageString, suppressionLine: line, legacyID: legacyID,
+                  formerRule: formerRule, isTargeted: isTargeted,
                   statementStart: statementStart, statementEnd: statementEnd)
     }
 }
@@ -334,6 +351,56 @@ enum SiteKind: String, Codable, Hashable, Sendable {
     case ternary
     case nilCoalescing
     case expression
+
+    // Switched sites. They take each operand by value or as an autoclosure exactly once, so they can contain other sites,
+    // `try`, `await`, and closures, and they need no known type. See `SwitchedSite`.
+    case ordering
+    case additive
+    case multiplicative
+    case remainder
+    case shortCircuit
+    case coalesce
+    case extreme
+    case flag
+    case choice
+    case guardPass
+    case earlyExit
+    case rethrow
+    case steps
+    case chain
+
+    var isSwitched: Bool {
+        switch self {
+        case .comparison, .logical, .booleanCondition, .scalarInt, .ternary, .nilCoalescing, .expression: false
+        default: true
+        }
+    }
+
+    /// Order of sites with the same range, outermost first.
+    var nestingRank: Int {
+        switch self {
+        case .earlyExit: 0
+        case .guardPass: 1
+        case .choice, .chain: 2
+        case .comparison, .logical, .booleanCondition, .scalarInt, .ternary, .nilCoalescing: 3
+        case .flag: 5
+        case .expression: 6
+        default: 4
+        }
+    }
+}
+
+/// Byte offsets of one operand of a site.
+struct SourceSpan: Codable, Hashable, Sendable {
+    let start: Int
+    let end: Int
+
+    init(_ range: Range<Int>) {
+        start = range.lowerBound
+        end = range.upperBound
+    }
+
+    var range: Range<Int> { start..<end }
 }
 
 struct SchemaSite: Codable, Hashable, Sendable {
@@ -351,6 +418,12 @@ struct SchemaSite: Codable, Hashable, Sendable {
     var leftText: String? = nil
     var rightText: String? = nil
     var staticIntComparison: Bool? = nil
+    /// Where the operands are, so that sites inside them can be instrumented too.
+    var operands: [SourceSpan]? = nil
+    /// Whether evaluating the left operand can have an effect, so that dropping it must not evaluate it.
+    var leftHasEffects: Bool? = nil
+    /// Whether the context gives the expression its type, so that an edit cannot change it.
+    var typeIsFixed: Bool? = nil
 
     var resolvedKind: SiteKind {
         if let kind { return kind }

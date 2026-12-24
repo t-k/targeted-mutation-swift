@@ -27,8 +27,8 @@ enum TestGuidance {
         "Choose an input that makes `\(expression)` \(value == "true" ? "false" : "true"). Assert the original path's return value, error, or visible effect."
     }
 
-    static func nilFallback(left: ExprSyntax, right: ExprSyntax) -> String {
-        "Give `\(left.trimmedDescription)` a non-nil value different from `\(right.trimmedDescription)`. Assert that the original non-nil value is retained."
+    static func nilFallback(left: String, right: String) -> String {
+        "Give `\(left)` a non-nil value different from `\(right)`. Assert that the original non-nil value is retained."
     }
 
     static func alternative(_ member: MemberAccessExprSyntax, replacing name: String) -> String? {
@@ -36,5 +36,17 @@ enum TestGuidance {
             return nil
         }
         return "Give `\(collection.trimmedDescription)` one element that satisfies the predicate and one that fails it. Assert the original false result."
+    }
+
+    static func earlyExit(_ condition: String) -> String {
+        "Choose an input that makes `\(condition)` true. Assert the result or the missing side effect of leaving early."
+    }
+
+    static func guardFailure(_ condition: String) -> String {
+        "Choose an input that makes `\(condition)` false. Assert the result, error, or missing side effect of the guard."
+    }
+
+    static func caughtError() -> String {
+        "Make the `do` block throw. Assert the fallback that the `catch` block provides."
     }
 }

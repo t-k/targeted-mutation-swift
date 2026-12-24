@@ -55,6 +55,7 @@ private func systemSwiftDriver() -> String {
     """
 
     let candidates = try Scanner.scan(file: "Sources/Demo/Checks.swift", source: source, full: false)
+        .filter { Scanner.comparisonRules.contains($0.rule) }
     func byLine(_ line: Int) -> [Candidate] {
         candidates.filter { $0.line == line }
     }
@@ -104,21 +105,22 @@ private func systemSwiftDriver() -> String {
     try #require(l19.count == 1)
     #expect(l19[0].schema != nil)
 
-    // Lines 22, 25, 28: comparisons under `!`, `&&`, `||` stay source-only so custom Predicate DSLs never fail shared build
-    #expect(byLine(22).allSatisfy { $0.schema == nil })
-    #expect(byLine(25).allSatisfy { $0.schema == nil })
-    #expect(byLine(28).allSatisfy { $0.schema == nil })
+    // Lines 22, 25, 28: comparisons under `!`, `&&`, `||` can belong to a DSL whose result is not Bool. They never use the
+    // closed form that assumes Bool, only the switched one, which the shared build can take back alone.
+    #expect(byLine(22).allSatisfy { $0.schema?.resolvedKind == .flag })
+    #expect(byLine(25).allSatisfy { $0.schema?.resolvedKind == .flag })
+    #expect(byLine(28).allSatisfy { $0.schema?.resolvedKind == .flag })
 
     // Line 31: parenthesized ternary condition
     let l31 = byLine(31)
     try #require(l31.count == 1)
     #expect(l31[0].schema != nil)
 
-    // Unsafe contexts must NOT receive a shared schema
-    #expect(byLine(35).allSatisfy { $0.schema == nil }) // try fetch() == "ok"
-    #expect(byLine(36).allSatisfy { $0.schema == nil }) // await asyncFetch() == "ok"
-    #expect(byLine(37).allSatisfy { $0.schema == nil }) // closure { $0 == "ok" }
-    #expect(byLine(38).allSatisfy { $0.schema == nil }) // let assigned = (items.first == "ok")
+    // `try`, `await`, closures, and inferred types cannot move into a closure, so these pass their value to the switch.
+    for line in 35...38 {
+        #expect(!byLine(line).isEmpty)
+        #expect(byLine(line).allSatisfy { $0.schema?.resolvedKind == .flag })
+    }
 }
 
 @Test func equatableAndFunctionCallComparisonsRunInSharedReplayWithoutSourceBuildsOrDoubleEvaluation() throws {
@@ -230,6 +232,7 @@ private func systemSwiftDriver() -> String {
 
     var config = Configuration(project: root, swift: systemSwiftDriver())
     config.jobs = 1
+    config.rules = Scanner.comparisonRules.sorted()
     let report = try Campaign.run(config)
     #expect(report.stats.sourceRuns == 0, "All Equatable/Comparable comparisons should stay in shared-replay")
     #expect(report.stats.builds == 2, "Expected 1 baseline build + 1 shared build")

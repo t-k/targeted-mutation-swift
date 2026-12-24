@@ -6,6 +6,8 @@ struct Variant: Sendable {
     let candidate: Candidate
     let selector: Int
     let site: String
+    /// Position of the edit among those whose results the site compares with the original.
+    var probe: Int? = nil
 }
 
 struct Observations: Sendable {
@@ -17,8 +19,7 @@ struct Observations: Sendable {
         events = Set((try? FileManager.default.contentsOfDirectory(atPath: path.path)) ?? [])
     }
 
-    /// Written by the tool before a control run. If it is still there afterwards, an empty trace means
-    /// that no site was reached, not that tracing did not work.
+    /// Written by the tool before a control run. If it is still there afterwards, tracing worked in the test process.
     static let readyMarker = "trace-ready"
 
     static func arm(_ directory: URL) throws {
@@ -27,12 +28,22 @@ struct Observations: Sendable {
         }
     }
 
-    /// Whether a missing `r-` event proves that a site was not reached.
-    var provesReachability: Bool { !events.isEmpty }
+    /// Whether the trace arrived at all. An empty one can still mean that the code ran in a process without the trace settings.
+    var isUsable: Bool { !events.isEmpty }
+    /// Whether a missing `r-` event is evidence that a site was not reached. Without a single reached site, nothing shows that
+    /// the processes which run the code pass on their events.
+    var provesReachability: Bool { events.contains { $0.hasPrefix("r-") } }
 
     func reached(_ site: String) -> Bool { events.contains("r-\(site)") }
     func activated(_ selector: Int) -> Bool { events.contains("a-\(selector)") }
     func diverged(_ site: String) -> Bool { events.contains("d-\(site)") }
+    /// Whether some recorded operands gave another result with the edit.
+    func distinguished(_ site: String, probe: Int) -> Bool { events.contains("x-\(site)-\(probe)") }
+    /// Whether the edit has another type in the source than in the shared build, so that only a build of its own can judge it.
+    func changesType(_ candidate: Candidate, site: String) -> Bool {
+        guard candidate.schema?.resolvedKind == .coalesce, candidate.rule == "null-fallback" else { return false }
+        return events.contains(candidate.after.hasSuffix(")!") ? "k-\(site)-force" : "k-\(site)-right")
+    }
     func results(_ site: String) -> Set<Bool> {
         Set([false, true].filter { events.contains("v-\(site)-\($0 ? 1 : 0)") })
     }
@@ -215,10 +226,19 @@ enum Observation {
     }
 
     static func evaluate(candidate: Candidate, siteKey: String, observations: Observations,
-                         assumeStandardIntegerOperators: Bool, replayFallback: Bool = false) -> ObservationDecision {
+                         assumeStandardIntegerOperators: Bool, replayFallback: Bool = false,
+                         probe: Int? = nil) -> ObservationDecision {
         guard let site = candidate.schema else { return .uncertified }
         let kind = site.resolvedKind
         let prefix = replayFallback ? "No baseline test" : "No test"
+
+        // 0. Sites that compare the result of the edit with the original for every recorded value
+        if kind.recordsDifferences, let probe {
+            guard observations.reached(siteKey), !observations.events.contains("u-\(siteKey)") else { return .uncertified }
+            if observations.distinguished(siteKey, probe: probe) { return .distinguished }
+            let change = candidate.rule == "integer-threshold" ? "the bound \(candidate.after)" : "`\(candidate.after)`"
+            return .inputGap("\(prefix) used operands for which \(change) gives another result.")
+        }
 
         // 1. Integer comparison rules
         if kind == .comparison, site.threshold != nil || site.rightOperand != nil {
@@ -258,7 +278,7 @@ enum Observation {
         }
 
         // 2. Boolean constant replacements (condition-constant, comparison-constant, Bool return-value)
-        if ["condition-constant", "comparison-constant", "return-value"].contains(candidate.rule),
+        if ["condition-constant", "comparison-constant", "return-value", "guard-outcome"].contains(candidate.rule),
            (candidate.after == "true" || candidate.after == "false"),
            kind != .scalarInt, kind != .ternary, kind != .nilCoalescing {
             let results = observations.results(siteKey)
@@ -284,7 +304,7 @@ enum Observation {
         }
 
         // 3. Logical operator and operand rules
-        if kind == .logical, candidate.rule == "logical-operator" || candidate.rule == "logical-operand" {
+        if kind == .logical || kind == .shortCircuit, candidate.rule == "logical-operator" || candidate.rule == "logical-operand" {
             let observed = observations.logical(siteKey)
             guard !observed.isEmpty else { return .uncertified }
             let op = site.comparisonOperator
@@ -340,9 +360,14 @@ enum Observation {
         }
 
         // 5. Nil-coalescing fallback
-        if kind == .nilCoalescing, candidate.rule == "nil-coalescing-fallback", site.pureLeft == true {
+        if kind == .nilCoalescing || kind == .coalesce, candidate.rule == "null-fallback" {
             let results = observations.results(siteKey)
-            guard !results.isEmpty else { return .uncertified }
+            guard !results.isEmpty, !observations.changesType(candidate, site: siteKey) else { return .uncertified }
+            if candidate.after.hasSuffix(")!") {
+                // With a value on the left, both forms evaluate the left operand once and nothing else.
+                return results.contains(false) ? .distinguished : .inputGap("\(prefix) observed nil on the left of ??.")
+            }
+            guard kind == .nilCoalescing ? site.pureLeft == true : site.leftHasEffects != true else { return .uncertified }
             if !results.contains(true) {
                 return .inputGap("\(prefix) observed a non-nil left operand for ??.")
             }
@@ -399,7 +424,7 @@ enum Observation {
 
 struct InstrumentationResult: Sendable {
     let variants: [String: Variant]
-    let siteLinesByFile: [String: [(site: SchemaSite, lines: ClosedRange<Int>)]]
+    let files: [String: EmittedFile]
     let overlappingIDs: Set<String>
 }
 
@@ -409,145 +434,51 @@ enum Instrumentation {
     }
 
     static func applyDetailed(candidates: [Candidate], sources: [String: SourceFile], to lane: Lane,
-                              excludedSites: [String: Set<SchemaSite>] = [:]) throws -> InstrumentationResult {
+                              plan: SwitchingPlan = SwitchingPlan()) throws -> InstrumentationResult {
         var variants: [String: Variant] = [:]
-        var siteLinesByFile: [String: [(site: SchemaSite, lines: ClosedRange<Int>)]] = [:]
+        var emitted: [String: EmittedFile] = [:]
         var overlappingIDs: Set<String> = []
         var counter = 1
-        let files = Dictionary(grouping: candidates.filter { $0.schema != nil }, by: \.file)
+        let files = Dictionary(grouping: candidates.filter {
+            $0.schema != nil && !plan.droppedIDs.contains($0.id) && plan.nonViable[$0.id] == nil
+        }, by: \.file)
         for (index, file) in files.keys.sorted().enumerated() {
             guard let source = sources[file]?.text, let choices = files[file] else { continue }
-            let excluded = excludedSites[file] ?? []
-            let groups = Dictionary(grouping: choices, by: { $0.schema! }).sorted { lhs, rhs in
-                if lhs.key.start != rhs.key.start { return lhs.key.start < rhs.key.start }
-                if lhs.key.end != rhs.key.end { return lhs.key.end > rhs.key.end }
-                let lExpr = lhs.key.resolvedKind == .expression ? 1 : 0
-                let rExpr = rhs.key.resolvedKind == .expression ? 1 : 0
-                if lExpr != rExpr { return lExpr < rExpr }
-                return lhs.key.comparisonOperator < rhs.key.comparisonOperator
-            }
+            let excluded = plan.excludedSites[file] ?? []
+            let groups = Dictionary(grouping: choices, by: { $0.schema! }).filter { !excluded.contains($0.key) }
+                .map { (site: $0.key, options: $0.value) }
             let prefix = "__tmt_\(fingerprint([file, source]).prefix(12))"
             guard !source.contains(prefix) else { continue }
-            let map = SourceMap(source)
-            var output: [UInt8] = []
-            output.reserveCapacity(map.bytes.count + 512 * groups.count)
-            var cursor = 0
-            var currentLine = 1
-            var fileSiteLines: [(site: SchemaSite, lines: ClosedRange<Int>)] = []
-            for (site, options) in groups {
-                if excluded.contains(site) { continue }
-                guard site.start >= cursor else {
-                    for option in options { overlappingIDs.insert(option.id) }
-                    continue
-                }
-                let original = map.text(site.start..<site.end)
-                guard !original.contains(where: \.isNewline), !original.contains("//"), !original.contains("/*") else { continue }
-                let key = "\(index)_\(site.start)"
-                let first = counter
-                let kind = site.resolvedKind
-                let replacement: String
-                if kind == .ternary, let condText = site.conditionText, let thenText = site.leftText, let elseText = site.rightText {
-                    var thenV = -1
-                    var elseV = -1
-                    var swapV = -1
-                    for option in options {
-                        let variant = Variant(candidate: option, selector: counter, site: key)
-                        if option.rule == "ternary-branch", option.after == "(\(thenText))", thenV == -1 {
-                            thenV = counter
-                        } else if option.rule == "ternary-branch", option.after == "(\(elseText))", elseV == -1 {
-                            elseV = counter
-                        } else if option.rule == "ternary-swap", swapV == -1 {
-                            swapV = counter
-                        } else {
-                            continue
-                        }
-                        variants[option.id] = variant
-                        counter += 1
-                    }
-                    guard counter > first else { continue }
-                    replacement = "\(prefix).ternary(\"\(key)\", \(first), \(counter), thenVariant: \(thenV), elseVariant: \(elseV), swapVariant: \(swapV), condition: { (\(condText)) }, then: { (\(thenText)) }, otherwise: { (\(elseText)) })"
-                } else if kind == .nilCoalescing, let leftText = site.leftText, let rightText = site.rightText {
-                    var fallbackV = -1
-                    for option in options where option.rule == "nil-coalescing-fallback" && fallbackV == -1 {
-                        variants[option.id] = Variant(candidate: option, selector: counter, site: key)
-                        fallbackV = counter
-                        counter += 1
-                    }
-                    guard counter > first else { continue }
-                    replacement = "\(prefix).nilCoalescing(\"\(key)\", \(first), \(counter), fallbackVariant: \(fallbackV), left: { (\(leftText)) }, right: { (\(rightText)) })"
-                } else if kind == .expression {
-                    guard options.count <= 4 else { continue }
-                    var pairs: [(selector: Int, text: String)] = []
-                    for option in options {
-                        let new = try replacing(in: original, range: (option.start - site.start)..<(option.end - site.start),
-                                                expected: option.before, with: option.after)
-                        variants[option.id] = Variant(candidate: option, selector: counter, site: key)
-                        pairs.append((counter, new))
-                        counter += 1
-                    }
-                    guard !pairs.isEmpty else { continue }
-                    let args = pairs.map { "\($0.selector), (\($0.text))" }.joined(separator: ", ")
-                    replacement = "\(prefix).choose(\"\(key)\", \(first), \(counter), (\(original)), \(args))"
-                } else {
-                    var cases = ""
-                    let type = kind == .scalarInt ? "Int" : "Bool"
-                    let record = kind == .scalarInt ? "recordInteger" : "record"
-                    let trackBoolDivergence = kind != .scalarInt && (
-                        site.staticIntComparison == true ||
-                        (kind == .booleanCondition && site.pureLeft == true) ||
-                        (kind == .logical && site.pureLeft == true && site.pureRight == true)
-                    )
-                    for option in options {
-                        let new = try replacing(in: original, range: (option.start - site.start)..<(option.end - site.start),
-                                                expected: option.before, with: option.after)
-                        let variant = Variant(candidate: option, selector: counter, site: key)
-                        if trackBoolDivergence {
-                            cases += "case \(counter): return \(prefix).recordMutant(\"\(key)\", original: (\(original)), mutated: (\(new))); "
-                        } else {
-                            cases += "case \(counter): return \(prefix).\(record)(\"\(key)\", (\(new))); "
-                        }
-                        variants[option.id] = variant
-                        counter += 1
-                    }
-                    let observe: String
-                    if let lhs = site.integerParameter, let rhs = site.threshold {
-                        observe = "if \(prefix).tracksOperands { \(prefix).observe(\"\(key)\", (\(lhs)), (\(rhs)), relative: false) }; "
-                    } else if let lhs = site.integerParameter, let rhs = site.rightOperand {
-                        observe = "if \(prefix).tracksOperands { \(prefix).observe(\"\(key)\", (\(lhs)), (\(rhs)), relative: true) }; "
-                    } else { observe = "" }
-                    let baselineReturn: String
-                    if kind == .logical, let leftText = site.leftText, let rightText = site.rightText {
-                        let helper = site.comparisonOperator == "&&" ? "recordLogicalAnd" : "recordLogicalOr"
-                        baselineReturn = "return \(prefix).\(helper)(\"\(key)\", (\(leftText)), (\(rightText)))"
-                    } else {
-                        baselineReturn = "\(observe)return \(prefix).\(record)(\"\(key)\", (\(original)))"
-                    }
-                    let start = "({ () -> Swift.\(type) in switch \(prefix).pick(\"\(key)\", \(first), \(counter)) { "
-                    let end = "default: \(baselineReturn) } }())"
-                    replacement = start + cases + end
-                }
-                let prefixSlice = map.bytes[cursor..<site.start]
-                currentLine += prefixSlice.count { $0 == 10 }
-                let startLine = currentLine
-                let replBytes = Array(replacement.utf8)
-                let endLine = startLine + replBytes.count { $0 == 10 }
-                fileSiteLines.append((site, startLine...endLine))
-                currentLine = endLine
-                output += prefixSlice
-                output += replBytes
-                cursor = site.end
-            }
-            if cursor > 0 {
-                output += map.bytes[cursor...]
-                output += runtime.replacingOccurrences(of: "__PREFIX__", with: prefix).utf8
-                try FileTimes.write(Data(output), to: lane.source(file))
-                siteLinesByFile[file] = fileSiteLines
-            }
+            let renderer = SiteRenderer(map: SourceMap(source), prefix: prefix, fileIndex: index, firstSelector: counter,
+                                        written: plan.writtenSites[file] ?? [], probed: plan.probedIDs)
+            let result = try DeepStack.run { try renderer.render(groups) }
+            overlappingIDs.formUnion(renderer.overlappingIDs)
+            counter = renderer.nextSelector
+            guard let result else { continue }
+            try FileTimes.write(Data(result.map.bytes), to: lane.source(file))
+            emitted[file] = result
+            variants.merge(renderer.variants) { first, _ in first }
         }
-        return InstrumentationResult(variants: variants, siteLinesByFile: siteLinesByFile, overlappingIDs: overlappingIDs)
+        return InstrumentationResult(variants: variants, files: emitted, overlappingIDs: overlappingIDs)
     }
 
-    private static let runtime = #"""
+    /// The runtime is called from any isolation, also in a module whose default isolation is the main actor. Compilers before
+    /// 6.1 cannot mark a type `nonisolated`, and they have no default isolation either.
+    static func runtime(prefix: String, siteNames: [String]) -> String {
+        """
+        \(runtimeImports)
+        #if compiler(>=6.1)
+        nonisolated \(runtimeSource)
+        #else
+        \(runtimeSource)
+        #endif
+
+        """.replacingOccurrences(of: "__PREFIX__", with: prefix)
+            .replacingOccurrences(of: "__SITE_NAMES__", with: siteNames.map { "\"\($0)\"" }.joined(separator: ", "))
+            .replacingOccurrences(of: "__SITE_COUNT__", with: String(siteNames.count))
+    }
+
+    private static let runtimeImports = """
 
     import Foundation
     #if canImport(Darwin)
@@ -558,6 +489,9 @@ enum Instrumentation {
     import Musl
     #endif
 
+    """
+
+    private static let runtimeSource = #"""
     private enum __PREFIX__ {
         private static let environment = Foundation.ProcessInfo.processInfo.environment
         private static let active = environment["TMT_SWIFT_RUN_VARIANT"].flatMap(Swift.Int.init) ?? 0
@@ -787,10 +721,11 @@ enum Instrumentation {
         }
 
         static func nilCoalescing<T>(_ site: Swift.String, _ lower: Swift.Int, _ upper: Swift.Int,
-                                     fallbackVariant: Swift.Int,
+                                     fallbackVariant: Swift.Int, forceVariant: Swift.Int,
                                      left: () -> T?, right: () -> T) -> T {
             let picked = pick(site, lower, upper)
             if picked != 0, picked == fallbackVariant { return right() }
+            if picked != 0, picked == forceVariant { return left()! }
             let value = left()
             if active == 0, hasSink {
                 state.emit("r-" + site)
@@ -798,6 +733,340 @@ enum Instrumentation {
             }
             if let value { return value }
             return right()
+        }
+
+        // Tests can reach a site concurrently. Claim each event once before formatting or writing it.
+        private static let siteNames: [Swift.String] = [__SITE_NAMES__]
+        private static let probing = active == 0 && hasSink
+        private static let seen = Seen(count: __SITE_COUNT__ + 1)
+
+        private final class Seen: @unchecked Sendable {
+            private let lock = Foundation.NSLock()
+            private var bits: [Swift.UInt32]
+
+            init(count: Swift.Int) { bits = .init(repeating: 0, count: count) }
+
+            func has(_ index: Swift.Int, _ bit: Swift.UInt32) -> Swift.Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return bits[index] & bit != 0
+            }
+
+            func claim(_ index: Swift.Int, _ bit: Swift.UInt32) -> Swift.Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                guard bits[index] & bit == 0 else { return false }
+                bits[index] |= bit
+                return true
+            }
+        }
+
+        private static func report(_ site: Swift.Int, _ bit: Swift.UInt32, _ kind: Swift.String, _ detail: Swift.String = "") {
+            guard seen.claim(site, bit) else { return }
+            state.emit(kind + "-" + siteNames[site] + detail)
+        }
+
+        private static func reached(_ site: Swift.Int) { report(site, 1, "r") }
+
+        private static func differs(_ site: Swift.Int, _ option: Swift.Int) {
+            report(site, 4 << Swift.UInt32(option), "x", "-" + Swift.String(option))
+        }
+
+        private static func activate(_ site: Swift.Int, differs: Swift.Bool = false) {
+            guard hasSink else { return }
+            if seen.claim(site, 1) {
+                state.emit("a-" + Swift.String(active))
+            }
+            if differs { report(site, 2, "d") }
+        }
+
+        static func on(_ site: Swift.Int, _ variant: Swift.Int) -> Swift.Bool {
+            if active == variant { activate(site); return true }
+            if probing { reached(site) }
+            return false
+        }
+
+        static func takes(_ index: Swift.Int, _ from: Swift.Int, _ to: Swift.Int, _ without: Swift.Int) -> Swift.Bool {
+            index >= from && index < to && index != without
+        }
+
+        /// `run` joins the operands from its first to before its second argument, without the third.
+        static func chain(_ site: Swift.Int, _ first: Swift.Int, _ count: Swift.Int, _ codes: @autoclosure () -> [Swift.Int],
+                          _ terms: Swift.Int, _ joinsAll: Swift.Bool, _ run: (Swift.Int, Swift.Int, Swift.Int) -> Swift.Bool) -> Swift.Bool {
+            guard active >= first, active < first + count else {
+                if probing { reached(site) }
+                return run(0, terms, -1)
+            }
+            activate(site)
+            let code = codes()[active - first]
+            if code < 0 { return run(0, terms, -code - 1) }
+            // `&&` binds tighter: `a && b || c && d` has two halves, and `a || b && c || d` has a pair in the middle.
+            if joinsAll { return run(0, code + 1, -1) || run(code + 1, terms, -1) }
+            return run(0, code, -1) || run(code, code + 1, -1) && run(code + 1, code + 2, -1) || run(code + 2, terms, -1)
+        }
+
+        static func enters(_ site: Swift.Int, _ variant: Swift.Int) -> Swift.Bool { !on(site, variant) }
+
+        static func flag(_ site: Swift.Int, _ variant: Swift.Int, _ value: Swift.Bool) -> Swift.Bool {
+            if active == variant { activate(site, differs: true); return !value }
+            if probing { reached(site) }
+            return value
+        }
+
+        // Calling a generic comparison or even reading .zero can run user code. Only compare alternatives for
+        // standard integers. A single unknown specialization invalidates the observation for the whole site.
+        private static func canObserve<T>(_ site: Swift.Int, _ type: T.Type) -> Swift.Bool {
+            let standard = type == Swift.Int.self || type == Swift.Int8.self || type == Swift.Int16.self ||
+                type == Swift.Int32.self || type == Swift.Int64.self || type == Swift.UInt.self ||
+                type == Swift.UInt8.self || type == Swift.UInt16.self || type == Swift.UInt32.self || type == Swift.UInt64.self
+            if probing {
+                reached(site)
+                if !standard { report(site, 2, "u") }
+            }
+            return standard
+        }
+
+        private static func compare<T: Swift.Comparable>(_ code: Swift.Int, _ left: T, _ right: T) -> Swift.Bool {
+            switch code {
+            case 0: return left < right
+            case 1: return left <= right
+            case 2: return left > right
+            case 3: return left >= right
+            case 4: return left == right
+            default: return left != right
+            }
+        }
+
+        static func ordered<T: Swift.Comparable>(_ site: Swift.Int, _ first: Swift.Int, _ count: Swift.Int, _ codes: Swift.Int,
+                                                 _ code: Swift.Int, _ left: T, _ right: T) -> Swift.Bool {
+            ordered(site, first, count, codes, code, left, right, right, right)
+        }
+
+        static func ordered<T: Swift.Comparable>(_ site: Swift.Int, _ first: Swift.Int, _ count: Swift.Int, _ codes: Swift.Int,
+                                                 _ code: Swift.Int, _ left: T, _ right: T, _ lower: @autoclosure () -> T,
+                                                 _ upper: @autoclosure () -> T) -> Swift.Bool {
+            func result(_ option: Swift.Int) -> Swift.Bool {
+                let edit = (codes >> (4 * option)) & 15
+                return edit < 6 ? compare(edit, left, right) : compare(code, left, edit == 6 ? lower() : upper())
+            }
+            let selected = active >= first && active < first + count
+            guard canObserve(site, T.self) else {
+                if selected { activate(site); return result(active - first) }
+                return compare(code, left, right)
+            }
+            let original = compare(code, left, right)
+            if probing {
+                for option in 0..<count where !seen.has(site, 4 << Swift.UInt32(option)) {
+                    if result(option) != original { differs(site, option) }
+                }
+            } else if active >= first && active < first + count {
+                let mutated = result(active - first)
+                activate(site, differs: mutated != original)
+                return mutated
+            }
+            return original
+        }
+
+        static func additive<T: Swift.AdditiveArithmetic>(_ site: Swift.Int, _ variant: Swift.Int, _ subtracts: Swift.Bool,
+                                                          _ left: T, _ right: T) -> T {
+            if active == variant {
+                activate(site, differs: canObserve(site, T.self) && right != .zero)
+                return subtracts ? left + right : left - right
+            }
+            if probing, canObserve(site, T.self) {
+                if !seen.has(site, 4), right != .zero { differs(site, 0) }
+            }
+            return subtracts ? left - right : left + right
+        }
+
+        static func times<T: Swift.BinaryInteger>(_ site: Swift.Int, _ variant: Swift.Int, _ divides: Swift.Bool,
+                                                  _ left: T, _ right: T) -> T {
+            if active == variant {
+                activate(site, differs: canObserve(site, T.self) && !sameProduct(left, right))
+                return divides ? left * right : left / right
+            }
+            if probing, canObserve(site, T.self) {
+                if !seen.has(site, 4), !sameProduct(left, right) { differs(site, 0) }
+            }
+            return divides ? left / right : left * right
+        }
+
+        /// Whether `left * right` and `left / right` are equal or stop the program alike.
+        static func sameProduct<T: Swift.BinaryInteger>(_ left: T, _ right: T) -> Swift.Bool {
+            right.magnitude == 1 || (left == 0 && right != 0)
+        }
+
+        /// Whether `left % right` and `left / right` are equal or stop the program alike.
+        static func sameRemainder<T: Swift.BinaryInteger>(_ left: T, _ right: T) -> Swift.Bool {
+            // Apart from a zero on the left, a negative divisor never gives the same result, and a division by -1 can overflow.
+            right == 0 || left == 0 || (right.signum() > 0 && left % right == left / right)
+        }
+
+        static func times<T: Swift.FloatingPoint>(_ site: Swift.Int, _ variant: Swift.Int, _ divides: Swift.Bool,
+                                                  _ left: T, _ right: T) -> T {
+            if active == variant {
+                activate(site)
+                return divides ? left * right : left / right
+            }
+            if probing { _ = canObserve(site, T.self) }
+            return divides ? left / right : left * right
+        }
+
+        static func remainder<T: Swift.BinaryInteger>(_ site: Swift.Int, _ variant: Swift.Int, _ left: T, _ right: T) -> T {
+            if active == variant {
+                activate(site, differs: canObserve(site, T.self) && !sameRemainder(left, right))
+                return left / right
+            }
+            if probing, canObserve(site, T.self) {
+                if !seen.has(site, 4), !sameRemainder(left, right) { differs(site, 0) }
+            }
+            return left % right
+        }
+
+        static func and(_ site: Swift.Int, _ exchanged: Swift.Int, _ keepsLeft: Swift.Int, _ keepsRight: Swift.Int,
+                        _ left: Swift.Bool, _ right: @autoclosure () throws -> Swift.Bool) rethrows -> Swift.Bool {
+            if active == 0 {
+                if probing { reached(site) }
+                guard left else {
+                    if probing { report(site, 4, "l", "-0") }
+                    return false
+                }
+                let value = try right()
+                if probing { report(site, value ? 8 : 16, "l", value ? "-11" : "-10") }
+                return value
+            }
+            if active == exchanged {
+                activate(site)
+                if left { return true }
+                let value = try right()
+                activate(site, differs: value)
+                return value
+            }
+            if active == keepsLeft { activate(site); return left }
+            if active == keepsRight {
+                activate(site)
+                let value = try right()
+                activate(site, differs: value && !left)
+                return value
+            }
+            return try left && right()
+        }
+
+        static func or(_ site: Swift.Int, _ exchanged: Swift.Int, _ keepsLeft: Swift.Int, _ keepsRight: Swift.Int,
+                       _ left: Swift.Bool, _ right: @autoclosure () throws -> Swift.Bool) rethrows -> Swift.Bool {
+            if active == 0 {
+                if probing { reached(site) }
+                guard !left else {
+                    if probing { report(site, 4, "l", "-1") }
+                    return true
+                }
+                let value = try right()
+                if probing { report(site, value ? 8 : 16, "l", value ? "-01" : "-00") }
+                return value
+            }
+            if active == exchanged {
+                activate(site)
+                if !left { return false }
+                let value = try right()
+                activate(site, differs: !value)
+                return value
+            }
+            if active == keepsLeft { activate(site); return left }
+            if active == keepsRight {
+                activate(site)
+                let value = try right()
+                activate(site, differs: left && !value)
+                return value
+            }
+            return try left || right()
+        }
+
+        private static func holdsValue(_ site: Swift.Int, _ value: Swift.Bool) {
+            guard probing else { return }
+            reached(site)
+            report(site, value ? 4 : 8, "v", value ? "-1" : "-0")
+        }
+
+        /// The type that an expression has on its own. The expression is never evaluated.
+        static func kind<T>(_ value: @autoclosure () throws -> T) -> Any.Type { T.self }
+
+        /// Passes a value on, next to an edit that only has to be type checked.
+        static func checked<T>(_ kind: @autoclosure () -> Any.Type, _ value: T) -> T { value }
+
+        /// Reports an edit of `??` that would have another type in the source, where the code around it can take another meaning.
+        private static func compareTypes(_ site: Swift.Int, _ right: Any.Type?, _ left: Any.Type?, _ result: Any.Type, _ optional: Any.Type) {
+            if let right, right != result { report(site, 32, "k", "-right") }
+            if let left, left != optional { report(site, 64, "k", "-force") }
+        }
+
+        static func coalesce<T>(_ site: Swift.Int, _ keepsRight: Swift.Int, _ forces: Swift.Int,
+                                _ rightType: @autoclosure () -> Any.Type?, _ leftType: @autoclosure () -> Any.Type?,
+                                _ left: T?, _ right: @autoclosure () throws -> T) rethrows -> T {
+            if active == keepsRight { activate(site); return try right() }
+            if active == forces { activate(site); return left! }
+            if probing { compareTypes(site, rightType(), leftType(), T.self, T?.self) }
+            holdsValue(site, left != nil)
+            if let left { return left }
+            return try right()
+        }
+
+        // Both forms rank the same on purpose, like those of `??`. If one were preferred, `nil ?? other` could wrap the nil in
+        // a second optional and keep it. An ambiguous call fails to compile and leaves the edits to builds of their own.
+        static func coalesce<T>(_ site: Swift.Int, _ keepsRight: Swift.Int, _ forces: Swift.Int,
+                                _ rightType: @autoclosure () -> Any.Type?, _ leftType: @autoclosure () -> Any.Type?,
+                                _ left: T?, _ right: @autoclosure () throws -> T?) rethrows -> T? {
+            if active == keepsRight { activate(site); return try right() }
+            if active == forces { activate(site); return left! }
+            if probing { compareTypes(site, rightType(), leftType(), T?.self, T??.self) }
+            holdsValue(site, left != nil)
+            if let left { return left }
+            return try right()
+        }
+
+        static func extreme<T: Swift.Comparable>(_ site: Swift.Int, _ variant: Swift.Int, _ takesMax: Swift.Bool,
+                                                 _ first: T, _ second: T) -> T {
+            if active == variant {
+                activate(site, differs: canObserve(site, T.self) && first != second)
+                return takesMax ? Swift.min(first, second) : Swift.max(first, second)
+            }
+            if probing, canObserve(site, T.self) {
+                if !seen.has(site, 4), first != second { differs(site, 0) }
+            }
+            return takesMax ? Swift.max(first, second) : Swift.min(first, second)
+        }
+
+        static func extreme<T: Swift.Comparable>(_ site: Swift.Int, _ variant: Swift.Int, _ takesMax: Swift.Bool,
+                                                 _ first: T, _ second: T, _ third: T) -> T {
+            let differ = (probing || active == variant) && canObserve(site, T.self) && (first != second || second != third)
+            if active == variant {
+                activate(site, differs: differ)
+                return takesMax ? Swift.min(first, second, third) : Swift.max(first, second, third)
+            }
+            if probing && differ { differs(site, 0) }
+            return takesMax ? Swift.max(first, second, third) : Swift.min(first, second, third)
+        }
+
+        struct Steps<Bound: Swift.Strideable>: Swift.Sequence, Swift.IteratorProtocol where Bound.Stride: Swift.SignedInteger {
+            var upcoming: Bound?
+            let last: Bound
+            let includesLast: Swift.Bool
+
+            mutating func next() -> Bound? {
+                guard let current = upcoming else { return nil }
+                if current == last {
+                    upcoming = nil
+                    return includesLast ? current : nil
+                }
+                upcoming = current.advanced(by: 1)
+                return current
+            }
+        }
+
+        /// Replaces `for x in a..<b` and `for x in a...b`, which have different types.
+        static func steps<Bound: Swift.Strideable>(_ site: Swift.Int, _ variant: Swift.Int, _ includesLast: Swift.Bool,
+                                                   _ first: Bound, _ last: Bound) -> Steps<Bound> where Bound.Stride: Swift.SignedInteger {
+            _ = first..<last
+            return Steps(upcoming: first, last: last, includesLast: on(site, variant) != includesLast)
         }
 
         static func choose<T>(_ site: Swift.String, _ lower: Swift.Int, _ upper: Swift.Int,
@@ -876,7 +1145,6 @@ enum Instrumentation {
             }
         }
     }
-
     """#
 }
 
@@ -892,6 +1160,14 @@ enum XCUIBridge {
             try FileTimes.write(rewritten, to: url)
         }
         return originals
+    }
+
+    /// The compiled files that use `XCUIApplication` without the bridge. They can start the app in a way that `instrument`
+    /// does not change, such as `app?.launch()` or `activate()`.
+    static func unbridged(in lane: Lane, compiledFiles: Set<String>, bridged: Set<String>) -> [String] {
+        compiledFiles.subtracting(bridged).sorted().filter { path in
+            path.hasSuffix(".swift") && (try? String(contentsOf: lane.source(path), encoding: .utf8))?.contains("XCUIApplication") == true
+        }
     }
 
     static func instrument(source: String, file: String) -> String? {
@@ -921,7 +1197,7 @@ enum XCUIBridge {
         import Foundation
         import XCTest
 
-        private func __PREFIX__<T>(_ target: T) -> T { target }
+        nonisolated private func __PREFIX__<T>(_ target: T) -> T { target }
         @MainActor
         private func __PREFIX__(_ app: XCUIApplication) -> XCUIApplication {
             for (key, value) in Foundation.ProcessInfo.processInfo.environment where key.hasPrefix("TMT_SWIFT_RUN_") {

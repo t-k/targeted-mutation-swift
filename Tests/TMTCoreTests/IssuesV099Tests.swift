@@ -169,6 +169,9 @@ private final class MockSimulatorClient: SimulatorClient, @unchecked Sendable {
         let shouldBeEligible: Bool
         if c.rule == "remove_call" {
             shouldBeEligible = false
+        } else if c.rule == "comparison", c.attr != "inlinable_attr", c.ctx == "func_body" {
+            // Switched by value, which needs no knowledge about the attribute.
+            shouldBeEligible = true
         } else if ["inlinable_attr", "builder_attr", "unknown_attr"].contains(c.attr) {
             shouldBeEligible = false
         } else if ["stored_prop_init", "closure_body", "if_config"].contains(c.ctx) {

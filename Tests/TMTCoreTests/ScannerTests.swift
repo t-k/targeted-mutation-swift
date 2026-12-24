@@ -17,7 +17,7 @@ import Testing
     #expect(boundary.suggestion?.contains("eligible(18)") == true)
 }
 
-@Test func overlappingAndConditionalSyntaxIsSourceOnly() throws {
+@Test func overlappingComparisonsSwitchAndConditionalSyntaxIsSourceOnly() throws {
     let source = """
     func f(_ x: Int) -> Bool { return x < 4 || x >= 6 }
     #if DEBUG
@@ -28,7 +28,9 @@ import Testing
     #expect(items.contains { $0.rule == "logical-operator" })
     #expect(items.filter { $0.rule == "comparison-boundary" }.count == 3)
     #expect(items.filter { $0.line >= 2 }.allSatisfy { $0.schema == nil && $0.schemaIneligibleReason == "if-config" })
-    #expect(items.filter { $0.rule != "integer-literal" }.allSatisfy { $0.schema == nil })
+    let inner = items.filter { $0.line == 1 && $0.rule.hasPrefix("comparison-") && $0.rule != "comparison-constant" }
+    #expect(!inner.isEmpty && inner.allSatisfy { $0.schema?.resolvedKind == .ordering })
+    #expect(items.filter { $0.line == 1 && $0.rule.hasPrefix("logical-") }.allSatisfy { $0.schema?.resolvedKind == .shortCircuit })
     #expect(items.filter { $0.line == 1 && $0.rule == "integer-literal" }.allSatisfy { $0.schema?.resolvedKind == .expression })
 }
 
@@ -102,9 +104,13 @@ import Testing
     let condConstants = candidates.filter { $0.line == 3 && $0.rule == "condition-constant" }
     #expect(Set(condConstants.map(\.after)) == ["true", "false"])
     #expect(condConstants.allSatisfy { $0.schema == condition.schema })
-    #expect(candidates.filter { $0.line == 5 && $0.rule != "integer-literal" }.allSatisfy { $0.schema == nil })
-    #expect(candidates.filter { $0.line == 6 }.allSatisfy { $0.schema == nil && $0.schemaIneligibleReason == "closure" })
-    #expect(candidates.filter { $0.line == 7 && $0.rule != "integer-literal" }.allSatisfy { $0.schema == nil })
+    // Places where the type of the result is not certain use the switched form. The rules of the full profile stay out of it.
+    for line in 5...7 {
+        let boundary = try #require(candidates.first { $0.line == line && $0.rule == "comparison-boundary" })
+        #expect(boundary.schema?.resolvedKind == .ordering)
+        #expect(candidates.filter { $0.line == line && $0.rule == "comparison-constant" }.allSatisfy { $0.schema == nil })
+    }
+    #expect(candidates.filter { $0.line == 6 && $0.rule == "integer-literal" }.allSatisfy { $0.schemaIneligibleReason == "closure" })
 }
 
 @Test func fullTargetedSchemataCoverPureConditionsTernaryAndNilCoalescingSafely() throws {
@@ -156,13 +162,13 @@ import Testing
     let inferredTernary = items.filter { $0.line == 14 && ($0.rule == "ternary-branch" || $0.rule == "ternary-swap") }
     #expect(inferredTernary.allSatisfy { $0.schema == nil })
 
-    let safeFallback = try #require(items.first { $0.line == 17 && $0.rule == "nil-coalescing-fallback" })
+    let safeFallback = try #require(items.first { $0.line == 17 && $0.rule == "null-fallback" })
     #expect(safeFallback.schema?.resolvedKind == .nilCoalescing && safeFallback.schema?.pureLeft == true)
     let keepLeft = try #require(items.first { $0.line == 17 && $0.rule == "nil-coalescing" })
     #expect(keepLeft.schema == nil)
 
-    let optFallback = try #require(items.first { $0.line == 18 && $0.rule == "nil-coalescing-fallback" })
-    #expect(optFallback.schema == nil)
+    let optFallback = try #require(items.first { $0.line == 18 && $0.rule == "null-fallback" })
+    #expect(optFallback.schema?.resolvedKind == .coalesce)
 
     // Nested computed getter shadowing, #column in ternary, and unknown typealias in ?? must be excluded from unsafe shortcuts
     let hazards = """
@@ -183,8 +189,8 @@ import Testing
     let colTernary = hazardItems.filter { $0.line == 8 && ($0.rule == "ternary-branch" || $0.rule == "ternary-swap") }
     #expect(colTernary.count == 3)
     #expect(colTernary.allSatisfy { $0.schema == nil })
-    let aliased = try #require(hazardItems.first { $0.line == 9 && $0.rule == "nil-coalescing-fallback" })
-    #expect(aliased.schema == nil)
+    let aliased = try #require(hazardItems.first { $0.line == 9 && $0.rule == "null-fallback" })
+    #expect(aliased.schema?.resolvedKind == .coalesce)
 }
 
 @Test func fullScalarSchemataRequireCompleteTypedReturns() throws {
@@ -206,8 +212,13 @@ import Testing
     #expect(bool.allSatisfy { $0.schema != nil })
     let division = try #require(candidates.first { $0.line == 3 && $0.rule == "arithmetic-operator" && $0.after == "/" })
     #expect(division.schema == nil)
-    #expect(candidates.filter { $0.line >= 4 && $0.rule != "integer-literal" }.allSatisfy { $0.schema == nil })
-    #expect(try Scanner.scan(file: "Rules.swift", source: source, full: false).isEmpty)
+    // Elsewhere only the exchange of the default profile switches, by value and without an assumed type.
+    let elsewhere = candidates.filter { $0.line >= 4 && $0.rule == "arithmetic-operator" }
+    #expect(elsewhere.filter { $0.after == "-" }.count == 4)
+    #expect(elsewhere.filter { $0.after == "-" }.allSatisfy { $0.schema?.resolvedKind == .additive })
+    #expect(elsewhere.filter { $0.after == "*" }.allSatisfy { $0.schema == nil })
+    let targeted = try Scanner.scan(file: "Rules.swift", source: source, full: false)
+    #expect(targeted.map(\.line) == [1, 2, 2, 2, 4, 5, 6, 7])
 }
 
 @Test func structMethodAndVariableRhsComparisonsEnableObservationAndMarginEdits() throws {

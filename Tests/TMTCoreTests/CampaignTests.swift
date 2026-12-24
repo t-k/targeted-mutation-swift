@@ -316,7 +316,7 @@ import Testing
     let andToOr = try #require(all.first { $0.line == 15 && $0.rule == "logical-operator" && $0.after == "||" })
     let ternaryThen = try #require(all.first { $0.line == 19 && $0.rule == "ternary-branch" && $0.after == "(10)" })
     let ternaryElse = try #require(all.first { $0.line == 19 && $0.rule == "ternary-branch" && $0.after == "(20)" })
-    let fallbackOnly = try #require(all.first { $0.line == 23 && $0.rule == "nil-coalescing-fallback" })
+    let fallbackOnly = try #require(all.first { $0.line == 23 && $0.rule == "null-fallback" && $0.after == "(42)" })
     let zeroRet = try #require(all.first { $0.line == 27 && $0.rule == "return-value" && $0.after == "0" })
     let genericGtToNe = try #require(all.first { $0.line == 31 && $0.rule == "comparison-operator" && $0.after == "!=" })
 
@@ -335,22 +335,35 @@ import Testing
     let byID = Dictionary(uniqueKeysWithValues: auditReport.findings.map { ($0.candidate.id, $0) })
 
     // Zero audit disagreements across all 11 newly targeted candidates
-    #expect(auditReport.findings.allSatisfy { $0.status != .auditDisagreement })
+    #expect(auditReport.findings.allSatisfy { $0.status != .auditDisagreement },
+            "\(auditReport.findings.filter { $0.status == .auditDisagreement }.map { "\($0.candidate.line) \($0.candidate.after): \($0.detail ?? "")" })")
 
-    // Observation-skipped input-gaps
-    for id in [gtToNe.id, condTrue.id, boolCondTrue.id, andToOr.id, ternaryThen.id, fallbackOnly.id, zeroRet.id] {
-        let finding = try #require(byID[id])
-        #expect(finding.status == .inputGap)
-        #expect(finding.evidence == "observed+source-audit")
+    // The audit replays every edit in the shared binary too, also the input gaps that the observations would settle
+    let inputGaps = [gtToNe.id, condTrue.id, boolCondTrue.id, andToOr.id, ternaryThen.id, fallbackOnly.id, zeroRet.id]
+    // genericGtToNe must NOT be falsely skipped due to the Double call
+    let distinguished = [gtToEq.id, condFalse.id, ternaryElse.id, genericGtToNe.id]
+    for (ids, status) in [(inputGaps, Verdict.inputGap), (distinguished, .killed)] {
+        for id in ids {
+            let finding = try #require(byID[id])
+            #expect(finding.status == status)
+            #expect(finding.evidence == "replayed+source-audit")
+        }
     }
-    // Replayed and killed (including genericGtToNe which must NOT be falsely skipped due to Double call!)
-    for id in [gtToEq.id, condFalse.id, ternaryElse.id, genericGtToNe.id] {
-        let finding = try #require(byID[id])
-        #expect(finding.status == .killed)
-        #expect(finding.evidence == "replayed+source-audit")
+    #expect(auditReport.stats.mutationReplays == 11)
+
+    // Without the audit the observations settle the same input gaps, and only the other 4 candidates replay
+    var observedConfig = auditConfig
+    observedConfig.audit = false
+    let observedReport = try Campaign.run(observedConfig)
+    let observedByID = Dictionary(uniqueKeysWithValues: observedReport.findings.map { ($0.candidate.id, $0) })
+    for (ids, status, evidence) in [(inputGaps, Verdict.inputGap, "observed"), (distinguished, .killed, "replayed")] {
+        for id in ids {
+            let finding = try #require(observedByID[id])
+            #expect(finding.status == status)
+            #expect(finding.evidence == evidence)
+        }
     }
-    // Only the 4 distinguished/uncertified candidates should have replayed in shared binary
-    #expect(auditReport.stats.mutationReplays == 4)
+    #expect(observedReport.stats.mutationReplays == 4)
 
     // Verify semantic equivalence reuse in non-audit mode: score > 50 -> >= 50 and > 49 share 1 replay
     let gtToGe = try #require(all.first { $0.line == 2 && $0.rule == "comparison-boundary" && $0.after == ">=" })

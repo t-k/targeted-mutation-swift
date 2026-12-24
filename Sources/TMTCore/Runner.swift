@@ -1476,4 +1476,26 @@ enum BuildClassifier {
         }
         return matched
     }
+
+    /// The errors of a failed build that point into one of the given files.
+    static func diagnostics(in output: String, projectRoot: URL, candidates: Set<String>) -> [CompilerDiagnostic] {
+        let prefixes = pathPrefixes(for: projectRoot)
+        var seen: Set<String> = []
+        var found: [CompilerDiagnostic] = []
+        for rawLine in output.split(whereSeparator: \.isNewline) where rawLine.contains(": error:") {
+            let line = String(rawLine)
+            for file in candidates {
+                guard let start = prefixes.lazy.compactMap({ line.range(of: $0 + file + ":")?.upperBound }).first else { continue }
+                let parts = line[start...].split(separator: ":", maxSplits: 3, omittingEmptySubsequences: false)
+                guard parts.count == 4, let number = Int(parts[0]), let column = Int(parts[1]), number > 0,
+                      parts[2].trimmingCharacters(in: .whitespaces) == "error" else { continue }
+                let message = parts[3].trimmingCharacters(in: .whitespaces)
+                if seen.insert("\(file):\(number):\(column):\(message)").inserted {
+                    found.append(CompilerDiagnostic(file: file, line: number, column: column, message: message))
+                }
+                break
+            }
+        }
+        return found
+    }
 }
