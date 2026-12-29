@@ -1104,7 +1104,7 @@ private let isolationModes: [[String]] = {
     let none = try observations("none", [])
     let armed = try observations("armed", [Observations.readyMarker])
     let reached = try observations("reached", [Observations.readyMarker, "r-0_1"])
-    #expect(!none.provesReachability && !armed.provesReachability && reached.provesReachability)
+    #expect(!none.hasReachEvents && !armed.hasReachEvents && reached.hasReachEvents)
     #expect(!none.isUsable && armed.isUsable)
 
     var standard = Configuration(project: folder, swift: broadSwift)
@@ -1114,23 +1114,25 @@ private let isolationModes: [[String]] = {
     audited.audit = true
     audited.deterministic = true
     func skips(_ config: Configuration, _ seen: Observations, bridged: Bool = false, lost: Bool = false) -> Bool {
-        TraceCoverage(config: config, observations: seen, isBridged: bridged, lostBridge: lost).skipsUnreached
+        TraceCoverage(config: config, observations: seen, isBridged: bridged, lostBridge: lost, coversTargets: true).skipsUnreached
     }
     #expect(skips(standard, reached) && !skips(standard, armed) && !skips(standard, none))
     #expect(!skips(standard, reached, bridged: true))
+    #expect(!TraceCoverage(config: standard, observations: reached, isBridged: false, lostBridge: false, coversTargets: false).skipsUnreached)
     #expect(!skips(conventional, reached) && !skips(audited, reached))
     // --deterministic declares that child processes inherit the trace. It says nothing about a bridge that did not compile.
     #expect(skips(deterministic, reached, bridged: true) && skips(deterministic, armed) && !skips(deterministic, none))
     for config in [standard, deterministic] { #expect(!skips(config, reached, lost: true) && !skips(config, reached, bridged: true, lost: true)) }
     standard.jobs = 1
-    #expect(TraceCoverage(config: standard, observations: armed, isBridged: false, lostBridge: false).warning?.contains("child processes") == true)
-    #expect(TraceCoverage(config: standard, observations: reached, isBridged: true, lostBridge: true).warning?.contains("UI test") == true)
-    #expect(TraceCoverage(config: deterministic, observations: armed, isBridged: false, lostBridge: false).warning?.contains("--deterministic") == true)
-    #expect(TraceCoverage(config: standard, observations: reached, isBridged: false, lostBridge: false).warning == nil)
-    #expect(TraceCoverage(config: conventional, observations: armed, isBridged: false, lostBridge: false).warning == nil)
+    #expect(TraceCoverage(config: standard, observations: armed, isBridged: false, lostBridge: false, coversTargets: true).warning?.contains("child processes") == true)
+    #expect(TraceCoverage(config: standard, observations: reached, isBridged: true, lostBridge: true, coversTargets: true).warning?.contains("UI test") == true)
+    #expect(TraceCoverage(config: deterministic, observations: armed, isBridged: false, lostBridge: false, coversTargets: true).warning?.contains("--deterministic") == true)
+    #expect(TraceCoverage(config: standard, observations: reached, isBridged: false, lostBridge: false, coversTargets: true).warning == nil)
+    #expect(TraceCoverage(config: conventional, observations: armed, isBridged: false, lostBridge: false, coversTargets: true).warning == nil)
 }
 
-@Test func codeInAChildProcessWithoutTheTraceIsNotUnreached() throws {
+@Test(arguments: ["child-only", "default", "conventional"]) func codeInAChildProcessWithoutTheTraceIsNotUnreached(mode: String) throws {
+    let partial = mode != "child-only"
     let project = try temporaryFolder()
     defer { try? FileManager.default.removeItem(at: project) }
     for (path, text) in [
@@ -1138,17 +1140,27 @@ private let isolationModes: [[String]] = {
         // swift-tools-version: 6.0
         import PackageDescription
         let package = Package(name: "Tool", targets: [
-            .executableTarget(name: "tool"), .testTarget(name: "ToolTests", dependencies: ["tool"])
+            .target(name: "Library"), .executableTarget(name: "tool", dependencies: ["Library"]),
+            .testTarget(name: "ToolTests", dependencies: ["tool", "Library"])
         ])
         """),
+        ("Sources/Library/Cost.swift", """
+        public func cost(_ net: Int) -> Int { net + 1 }
+        public func unused(_ net: Int) -> Int { net + 2 }
+        public func parentOnly(_ net: Int) -> Int { net + 3 }
+        public func compared(_ net: Int) -> Int { net + 4 }
+        """),
         ("Sources/tool/main.swift", """
+        import Library
         func price(_ net: Int) -> Int { let r = net + 10; return r }
-        print(price(5))
+        print(price(5), cost(5), compared(5))
         """),
         ("Tests/ToolTests/ToolTests.swift", """
         import XCTest
+        import Library
         final class ToolTests: XCTestCase {
             func testPrice() throws {
+                \(partial ? "_ = cost(1); XCTAssertEqual(parentOnly(1), 4)" : "")
                 #if os(macOS)
                 let products = Bundle(for: ToolTests.self).bundleURL.deletingLastPathComponent()
                 #else
@@ -1161,7 +1173,7 @@ private let isolationModes: [[String]] = {
                 try process.run()
                 let data = output.fileHandleForReading.readDataToEndOfFile()
                 process.waitUntilExit()
-                XCTAssertEqual(String(decoding: data, as: UTF8.self), "15\\n")
+                XCTAssertEqual(String(decoding: data, as: UTF8.self), "15 6 \\(compared(5))\\n")
             }
         }
         """)
@@ -1172,9 +1184,39 @@ private let isolationModes: [[String]] = {
     }
     var config = Configuration(project: project, swift: broadSwift)
     config.jobs = 2
+    let checkpoint = project.deletingLastPathComponent().appendingPathComponent("\(project.lastPathComponent).jsonl")
+    defer { try? FileManager.default.removeItem(at: checkpoint) }
+    if !partial { config.includes = ["Sources/tool/main.swift"] }
+    config.probePruning = mode != "conventional"
+    config.checkpoint = checkpoint
     let report = try Campaign.run(config)
-    #expect(report.findings.count == 1)
-    #expect(report.findings.allSatisfy { $0.status == .killed && $0.evidence.contains("source") }, "\(report.findings)")
+    #expect(report.findings.count == (partial ? 5 : 1))
+    if partial {
+        let library = report.findings.filter { $0.candidate.file.contains("Library") }
+        // Both processes call cost, but only the child checks its result.
+        #expect(library.contains { $0.candidate.line == 1 && $0.status == .killed && $0.evidence == "source-replay" })
+        #expect(library.contains { $0.candidate.line == 3 && $0.status == .killed && $0.evidence == "source-replay" })
+        // The shared mutation changes only the parent. Both sides change under a source edit.
+        let compared = try #require(library.first { $0.candidate.line == 4 })
+        #expect(compared.status == .survivor && compared.routeReason == "partial-trace-observed")
+        #expect(compared.failedTests.isEmpty)
+        #expect(report.stats.mutationReplays == 0)
+        for reportOnly in [false, true] {
+            config.resume = !reportOnly
+            config.reportOnly = reportOnly
+            let restored = try Campaign.run(config)
+            #expect(restored.stats.resumed == 5)
+            #expect(restored.findings.contains { $0.candidate.id == compared.candidate.id && $0.status == .survivor })
+        }
+        let unused = try #require(library.first { $0.candidate.line == 2 })
+        #expect(unused.status == .survivor && unused.detail?.contains("control run did not observe") == true)
+        #expect(report.stats.sourceRoutes?["partial-trace"] == 2)
+        #expect(report.stats.sourceRoutes?["partial-trace-observed"] == 3)
+        #expect(report.stats.warnings?.contains { $0.contains("5 edit") && $0.contains("--deterministic") } == true)
+    }
+    let child = report.findings.filter { $0.candidate.file.contains("tool/") }
+    #expect(child.count == 1)
+    #expect(child.allSatisfy { $0.status == .killed && $0.evidence.contains("source") }, "\(report.findings)")
     #expect(report.stats.warnings?.contains { $0.contains("child processes") } == true, "\(report.stats.warnings ?? [])")
 }
 

@@ -84,8 +84,9 @@ public struct Configuration: Sendable {
 /// What a missing event of the control run says. It proves nothing when the code may have run in a process without the trace
 /// settings: an app that a UI test starts, or a child process with an environment of its own.
 struct TraceCoverage {
-    /// Whether the processes that run the code certainly pass on their events, as far as anyone can tell.
+    /// Estimated from observed events and local process and environment operations.
     let isComplete: Bool
+    let partialTrace: Bool
     /// Whether an edit without an event ends as unreached, without a replay.
     let skipsUnreached: Bool
     let warning: String?
@@ -94,16 +95,18 @@ struct TraceCoverage {
     ///   - isBridged: A UI test file passes the trace settings on to the app it starts.
     ///   - lostBridge: A UI test file can start its app without the settings, because the change does not cover it or did not
     ///     compile.
-    init(config: Configuration, observations: Observations, isBridged: Bool, lostBridge: Bool) {
+    init(config: Configuration, observations: Observations, isBridged: Bool, lostBridge: Bool, coversTargets: Bool) {
         // With --deterministic the caller vouches for the processes of the tests, but not for a missing bridge.
-        isComplete = !lostBridge && (observations.provesReachability || (config.deterministic && observations.isUsable))
+        isComplete = !lostBridge && ((coversTargets && observations.hasReachEvents) || (config.deterministic && observations.isUsable))
+        partialTrace = !isComplete && !config.audit
         let wantsToSkip = !config.audit && (config.deterministic || config.probePruning)
         skipsUnreached = wantsToSkip && isComplete && (config.deterministic || !isBridged)
         if !wantsToSkip {
             warning = nil
         } else if lostBridge {
             warning = "A UI test file can start its app without the trace settings, so no edit is skipped as unreached."
-        } else if observations.provesReachability {
+        } else if observations.hasReachEvents {
+            // Report partial coverage only if it actually sends edits to source evaluation.
             warning = nil
         } else if skipsUnreached {
             warning = "The control run reached none of the edits. They count as unreached because --deterministic declares that child processes inherit TMT_SWIFT_RUN_*."
@@ -253,6 +256,7 @@ public enum Campaign {
     }
 
     private struct Plan {
+        let inventory: SwiftPMInventory?
         let sources: [String: SourceFile]
         let candidates: [Candidate]
         let staleReplayIDs: [String]
@@ -353,7 +357,7 @@ public enum Campaign {
             }
             let reason = "previous report contained 0 surviving gaps to replay"
             if config.failOnEmpty { throw TMTError("No mutation candidates selected (\(reason)).") }
-            return Plan(sources: [:], candidates: [], staleReplayIDs: [], emptyScopeReason: reason, warnings: emptyReplayWarnings)
+            return Plan(inventory: nil, sources: [:], candidates: [], staleReplayIDs: [], emptyScopeReason: reason, warnings: emptyReplayWarnings)
         }
         let inventory = config.xcode == nil ? try SwiftPMInventory.load(driver: config.swift, project: checkout) : nil
         let discovered = try SourceFile.discoverWithDiagnostics(project: checkout, include: config.includes,
@@ -502,7 +506,7 @@ public enum Campaign {
         if config.failOnEmpty, candidates.isEmpty {
             throw TMTError("No mutation candidates selected (\(emptyReason ?? "empty scope")).")
         }
-        return Plan(sources: Dictionary(uniqueKeysWithValues: sources.map { ($0.path, $0) }),
+        return Plan(inventory: inventory, sources: Dictionary(uniqueKeysWithValues: sources.map { ($0.path, $0) }),
                     candidates: candidates, staleReplayIDs: staleReplayIDs, emptyScopeReason: emptyReason,
                     warnings: warnings)
     }
@@ -547,16 +551,36 @@ public enum Campaign {
             }
             let key = try Journal.identity(workspace: workspace, configuration: config, candidates: selection.candidates)
             let restored = try Journal.loadReadOnly(url: path, key: key)
-            var unevaluated = 0
+            let tracker = SiblingTracker(mode: config.skipSiblings, config: config)
+            let items = Dictionary(uniqueKeysWithValues: selection.candidates.map { ($0.id, $0) })
+            // Several survivors can coexist after a resume with different baseline settings.
+            // Match the exact recorded explanation against every currently eligible owner.
+            var validReasons: [String: SiblingKey] = [:]
+            for item in selection.candidates where config.skipSiblings != .off {
+                if let saved = restored[item.id], let owner = tracker.owner(for: saved.restored(for: item)) {
+                    validReasons[owner.reason] = owner.key
+                }
+            }
             var rawByID: [String: Finding] = [:]
             for item in selection.candidates {
                 if let reason = item.suppression, !config.auditIgnores {
                     rawByID[item.id] = Finding(item, .suppressed, "directive", reason)
+                } else if let saved = restored[item.id], saved.isSiblingSkip {
+                    // An alias shares the skipped edit's group, which can differ from its own rule.
+                    if !(config.auditIgnores && item.suppression != nil),
+                       let skipped = items[saved.reusedFrom ?? item.id],
+                       let reason = saved.detail, let key = validReasons[reason],
+                       SiblingKey.make(for: skipped, mode: config.skipSiblings) == key {
+                        if saved.reusedFrom == nil { stats.siblingSkipped = (stats.siblingSkipped ?? 0) + 1 }
+                        rawByID[item.id] = saved.restored(for: item)
+                    } else {
+                        let detail = (saved.detail ?? "Skipped sibling") + ". The checkpoint no longer justifies this skip. Use --resume to evaluate it."
+                        rawByID[item.id] = Finding(item, .error, "checkpoint-report", detail)
+                    }
                 } else if let saved = restored[item.id] {
                     stats.resumed += 1
-                    rawByID[item.id] = saved
+                    rawByID[item.id] = saved.restored(for: item)
                 } else {
-                    unevaluated += 1
                     rawByID[item.id] = Finding(item, .error, "checkpoint-report", "Candidate was not evaluated in checkpoint")
                 }
             }
@@ -567,7 +591,7 @@ public enum Campaign {
                 interrupted: false,
                 telemetry: telemetry
             )
-            if unevaluated > 0 { stats.unevaluated = unevaluated }
+            if finalized.unevaluatedCount > 0 { stats.unevaluated = finalized.unevaluatedCount }
             for warning in finalized.auditWarnings {
                 if stats.warnings == nil { stats.warnings = [] }
                 if stats.warnings?.contains(warning) == false {
@@ -600,8 +624,8 @@ public enum Campaign {
         for item in selection.candidates {
             if let reason = item.suppression, !config.auditIgnores {
                 byID[item.id] = Finding(item, .suppressed, "directive", reason)
-            } else if let restored = journal?.restored[item.id], restored.evidence != "sibling-survivor" {
-                byID[item.id] = restored
+            } else if let restored = journal?.restored[item.id] {
+                byID[item.id] = restored.restored(for: item)
                 stats.resumed += 1
             } else {
                 pending.append(item)
@@ -641,6 +665,7 @@ public enum Campaign {
         for (_, finding) in byID {
             siblingTracker.recordIfSurviving(finding)
         }
+        var sharedEvidence: [String: Finding] = [:]
         var sourceReasons: [String: String] = [:]
         for item in pending {
             sourceReasons[item.id] = config.sourceOnly ? "source-only-requested" :
@@ -700,6 +725,7 @@ public enum Campaign {
         var normalInventory: [String] = []
         var reusableLane: Lane?
         var cache: BaselineBuildCache?
+        let sourceWorkers = max(1, config.workers ?? (config.xcode == nil ? config.jobs : 1))
         var lastBaselineBuildSeconds: Double = 0
         var lastBaselineTestSeconds: Double = 0
         var simPool: SimulatorPool? = nil
@@ -911,7 +937,7 @@ public enum Campaign {
                     stats.builds += 1
                     var build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Building shared test bundle", telemetry: telemetry) }
                     var instrumentedFiles = Set(variants.values.map { $0.candidate.file })
-                    if !build.success, !build.timedOut, !Interruptions.requested, !xcuiOriginals.isEmpty {
+                    if !Interruptions.requested, !xcuiOriginals.isEmpty, BuildClassifier.canDiagnose(build) {
                         let failingUI = BuildClassifier.failedFiles(in: build.output, projectRoot: shared.project, candidates: Set(xcuiOriginals.keys))
                         if !failingUI.isEmpty {
                             lostBridge = true
@@ -945,7 +971,7 @@ public enum Campaign {
                     // Narrow the shared bundle to what compiles: the diagnostics name an edit, the operands of a site, or
                     // the place of a site. Everything else of the file stays in the bundle.
                     var rounds = 0
-                    while !build.success, !build.timedOut, !Interruptions.requested, !applied.files.isEmpty, rounds < Self.repairLimit {
+                    while !Interruptions.requested, !applied.files.isEmpty, rounds < Self.repairLimit, BuildClassifier.canDiagnose(build) {
                         let diagnostics = BuildClassifier.diagnostics(in: build.output, projectRoot: shared.project, candidates: instrumentedFiles)
                         guard plan.absorb(diagnostics, emitted: applied.files, candidates: candidatesByID) else { break }
                         rounds += 1
@@ -956,17 +982,18 @@ public enum Campaign {
                             build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Retrying shared test bundle", telemetry: telemetry) }
                         }
                     }
-                    if !build.success, !build.timedOut, !Interruptions.requested, instrumentedFiles.count > 1 {
+                    // Removing an upstream error can expose a different module's diagnostics on the next build.
+                    var fileRounds = 0
+                    while !Interruptions.requested, instrumentedFiles.count > 1, fileRounds < Self.repairLimit, BuildClassifier.canDiagnose(build) {
                         let failing = BuildClassifier.failedFiles(in: build.output, projectRoot: shared.project, candidates: instrumentedFiles)
-                        if !failing.isEmpty, failing.count < instrumentedFiles.count {
-                            sharedCandidatesForWorkers = sharedCandidatesForWorkers.filter { !failing.contains($0.file) }
-                            try reinstrument()
-                            if !variants.isEmpty {
-                                telemetry.phase("Retrying shared test bundle after excluding \(failing.count) file(s)")
-                                stats.builds += 1
-                                build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Retrying shared test bundle", telemetry: telemetry) }
-                            }
-                        }
+                        guard !failing.isEmpty, failing.count < instrumentedFiles.count else { break }
+                        fileRounds += 1
+                        sharedCandidatesForWorkers.removeAll { failing.contains($0.file) }
+                        try reinstrument()
+                        guard !variants.isEmpty else { break }
+                        telemetry.phase("Retrying shared test bundle after excluding \(failing.count) file(s)")
+                        stats.builds += 1
+                        build = try telemetry.measure("shared-build") { try backend.build(shared, phase: "Retrying shared test bundle", telemetry: telemetry) }
                     }
                     for id in variants.keys {
                         sourceReasons[id] = build.success ? "shared-control-mismatch" : "shared-build-failed"
@@ -992,11 +1019,11 @@ public enum Campaign {
                         let xcodeFilterMap: [String: String] = (config.xcode != nil && config.perTestReachability && activeTests.count > 1)
                             ? backend.xcodeFilterMap(for: shared, inventory: activeTests) : [:]
                         var reachedBySite: [String: [String]]? = nil
-                        var controlPassed = false
+                        var controlCoverage: TraceCoverage?
                         var observations = Observations(path: trace)
 
                         // Xcode forwards the trace settings through the test runner, and an app launched by a UI test may not
-                        // inherit them. There an empty trace stays inconclusive and the candidates are replayed.
+                        // inherit them. An empty trace there requires source evaluation.
                         if config.xcode == nil { try Observations.arm(trace) }
                         telemetry.phase("Validating shared test bundle")
                         var controlWriteError = false
@@ -1012,14 +1039,19 @@ public enum Campaign {
                         if run.detail.contains("Could not write targeted-mutation-swift trace") { controlWriteError = true }
                         if !controlWriteError, run.state == .passed, run.inventory == normalInventory {
                             observations = Observations(path: trace)
-                            controlPassed = true
-                            if activeTests.count == 1 {
+                            let coversTargets = !config.deterministic && observations.coversTargets(
+                                selection.inventory, project: project, variants: variants, compiledXcodeSources: compiledXcodeSources, swift: config.swift)
+                            let coverage = TraceCoverage(config: config, observations: observations,
+                                                         isBridged: !xcuiOriginals.isEmpty, lostBridge: lostBridge,
+                                                         coversTargets: coversTargets)
+                            controlCoverage = coverage
+                            if coverage.isComplete, activeTests.count == 1 {
                                 var singleMap: [String: [String]] = [:]
                                 for event in observations.events where event.hasPrefix("r-") {
                                     singleMap[String(event.dropFirst(2))] = activeTests
                                 }
                                 reachedBySite = singleMap
-                            } else if config.perTestReachability, activeTests.count > 1,
+                            } else if coverage.isComplete, config.perTestReachability, activeTests.count > 1,
                                       TestFilter.canFilterIndividually(activeTests, xcode: config.xcode != nil, xcodeFilterMap: xcodeFilterMap) {
                                 telemetry.phase("Probing per-test reachability (\(activeTests.count) tests)")
                                 var probeDirs: [URL] = []
@@ -1085,8 +1117,8 @@ public enum Campaign {
                             appendWarning("\(reason); falling back to isolated source edits.")
                         }
 
-                        if controlPassed {
-                            let direct: DirectSwiftTests? = config.xcode == nil ? (try? telemetry.measure("direct-validation") {
+                        if let coverage = controlCoverage {
+                            let direct: DirectSwiftTests? = !coverage.partialTrace && config.xcode == nil ? (try? telemetry.measure("direct-validation") {
                                 try DirectSwiftTests.validated(backend: backend, lane: shared, expected: normalInventory)
                             }) : nil
                             // `x ?? 0` with a `Double?` is a `Double`, and `(0)` alone is an `Int`. The shared build has only one type.
@@ -1094,8 +1126,19 @@ public enum Campaign {
                                 variants[item.id].map { observations.changesType(item, site: $0.site) } == true
                             }.map(\.id))
                             for id in retyped { sourceReasons[id] = "inferred-type-differs" }
-                            let sharedItems = pending.filter { variants[$0.id] != nil && !retyped.contains($0.id) }
-                            let nonSharedItems = pending.filter { variants[$0.id] == nil || retyped.contains($0.id) }
+                            let tracesEveryProcess = coverage.isComplete
+                            let skipsUnreached = coverage.skipsUnreached
+                            var sourceIDs = retyped
+                            // A parent-only activation cannot settle any verdict. Avoid building extra replay lanes.
+                            if coverage.partialTrace {
+                                for (id, variant) in variants where !retyped.contains(id) {
+                                    sourceIDs.insert(id)
+                                    sourceReasons[id] = observations.reached(variant.site) ? "partial-trace-observed" : "partial-trace"
+                                }
+                            }
+                            let sharedItems = pending.filter { variants[$0.id] != nil && !sourceIDs.contains($0.id) }
+                            let nonSharedItems = pending.filter { variants[$0.id] == nil || sourceIDs.contains($0.id) }
+                            if let warning = coverage.warning { appendWarning(warning) }
                             let sharedCount = sharedItems.count
                             let sharedWorkerCount: Int
                             if !config.audit, let requested = config.workers, requested > 1, sharedCount > 1 {
@@ -1105,14 +1148,7 @@ public enum Campaign {
                             }
                             let sharedPool = sharedWorkerCount > 1 ? try ensureSimulatorPool(workers: sharedWorkerCount) : nil
                             let sharedPerCandidate = controlElapsed > 0 ? controlElapsed : lastBaselineTestSeconds
-                            telemetry.beginEvaluation(mode: "shared", candidates: sharedCount,
-                                                      perCandidateSeconds: sharedPerCandidate, parallelism: sharedWorkerCount)
                             let frozenObservations = observations
-                            let coverage = TraceCoverage(config: config, observations: observations,
-                                                         isBridged: !xcuiOriginals.isEmpty, lostBridge: lostBridge)
-                            let tracesEveryProcess = coverage.isComplete
-                            let skipsUnreached = coverage.skipsUnreached
-                            if !sharedItems.isEmpty, let warning = coverage.warning { appendWarning(warning) }
                             let frozenVariants = variants
                             let frozenReachedBySite = reachedBySite
                             let frozenActiveTests = activeTests
@@ -1120,6 +1156,8 @@ public enum Campaign {
                             let frozenXcodeFilterMap = xcodeFilterMap
                             let frozenAliasesByOwner = aliasesByOwner
                             let classifySurvivor: @Sendable (Candidate, Variant, Observations, [String], [String]?) -> Finding = { item, variant, evidence, inventory, reachedTests in
+                                // Audits still compare both routes, but partial operands cannot establish a gap.
+                                guard tracesEveryProcess else { return Finding(item, .survivor, "replayed", nil) }
                                 var status: Verdict = .survivor
                                 var replayGapDetail: String?
                                 let replayDecision = Observation.evaluate(
@@ -1156,6 +1194,7 @@ public enum Campaign {
                             var workerTraceServers: [TraceServer?] = [traceServer]
                             var workerDirects: [DirectSwiftTests?] = [direct]
                             var extraTraceServers: [TraceServer] = []
+                            defer { for server in extraTraceServers { server.stop() } }
                             if sharedWorkerCount > 1 {
                                 let baseBackend0: Backend
                                 if let xc = config.xcode {
@@ -1205,16 +1244,19 @@ public enum Campaign {
                                     workerDirects.append(wDirect)
                                 }
                             }
-                            defer {
-                                for ts in extraTraceServers { ts.stop() }
-                            }
                             let effectiveSharedWorkers = workerLanes.count
+                            let sourceEstimate = Telemetry.SourceEstimate(
+                                candidates: nonSharedItems.count, perCandidateSeconds: lastBaselineBuildSeconds + lastBaselineTestSeconds,
+                                parallelism: min(sourceWorkers, config.jobs))
+                            telemetry.beginEvaluation(mode: "shared", candidates: sharedCount, perCandidateSeconds: sharedPerCandidate,
+                                                      parallelism: effectiveSharedWorkers, source: sourceEstimate)
                             let sharedQueue = SiblingGroupQueue(items: sharedItems, mode: config.skipSiblings)
                             let immutableWorkerLanes = workerLanes
                             let immutableWorkBackends = workerBackends
                             let immutableWorkTraceServers = workerTraceServers
                             let immutableWorkerDirects = workerDirects
                             DispatchQueue.concurrentPerform(iterations: effectiveSharedWorkers) { worker in
+                                defer { telemetry.workerFinished() }
                                 let wLane = immutableWorkerLanes[worker]
                                 let wBackend = immutableWorkBackends[worker]
                                 let wTraceServer = immutableWorkTraceServers[worker]
@@ -1236,7 +1278,7 @@ public enum Campaign {
                                             continue
                                         }
                                         let candidateStarted = ContinuousClock.now
-                                        if let skipped = siblingTracker.skippedFinding(for: item) {
+                                        if let skipped = siblingTracker.skippedFinding(for: item, aliases: frozenAliasesByOwner[item.id]) {
                                             sharedState.recordSkipped(
                                                 item: item, skipped: skipped,
                                                 aliases: frozenAliasesByOwner[item.id],
@@ -1271,7 +1313,7 @@ public enum Campaign {
                                             let isComparison = item.schema?.resolvedKind == .comparison || item.schema?.resolvedKind == .ordering
                                             let target = isComparison ? "comparison" : "expression"
                                             finding = Finding(item, .unreached, "observed",
-                                                              "No test reached this \(target) (observed only; not replayed). If this code runs in a child process or without trace inheritance, verify with --conventional or --audit.",
+                                                              "The control trace recorded no hit for this \(target) (observed only; not replayed). Use --conventional to disable pruning. If child processes may lose the trace settings, verify with --source-only or --audit.",
                                                               reachedTests: [])
                                         } else {
                                             var resolved: Finding? = nil
@@ -1413,7 +1455,7 @@ public enum Campaign {
                                                 config: config, started: candidateStarted
                                             )
                                         } else {
-                                            sharedState.appendFallback(item)
+                                            sharedState.appendFallback(item, telemetry: telemetry, started: candidateStarted)
                                         }
                                     }
                                 }
@@ -1431,6 +1473,7 @@ public enum Campaign {
                             if sharedState.semanticReused > 0 {
                                 stats.reusedEdits = (stats.reusedEdits ?? 0) + sharedState.semanticReused
                             }
+                            sharedEvidence = sharedState.provisional
                             pending = sharedState.fallback
                         }
                     }
@@ -1470,8 +1513,7 @@ public enum Campaign {
         }
 
         if !pending.isEmpty && !Interruptions.requested {
-            let requestedWorkers = config.workers ?? (config.xcode == nil ? config.jobs : 1)
-            let workerCount = min(max(requestedWorkers, 1), pending.count)
+            let workerCount = min(sourceWorkers, pending.count)
             let sourcePool: SimulatorPool?
             if let xcode = config.xcode, workerCount > 1 {
                 if let existing = simPool, existing.destinations.count >= workerCount {
@@ -1490,16 +1532,19 @@ public enum Campaign {
             }
             let sourcePerCandidate = lastBaselineBuildSeconds + lastBaselineTestSeconds
             telemetry.beginEvaluation(mode: "source", candidates: pending.count,
-                                      perCandidateSeconds: sourcePerCandidate, parallelism: workerCount)
+                                      perCandidateSeconds: sourcePerCandidate, parallelism: workerCount, buildJobs: config.jobs)
             var lanes = reusableLane.map { [$0] } ?? []
             for index in lanes.count..<workerCount { lanes.append(try workspace.makeLane("source-\(index)")) }
             let sourceQueue = SiblingGroupQueue(items: pending, mode: config.skipSiblings)
             let output = WorkResults(pending)
             let inventory = normalInventory
             let workers = lanes
-            let preliminary = byID
+            let preliminary = sharedEvidence
             let reasons = sourceReasons
             let ownerAliases = aliasesByOwner
+            // Baseline and shared builds are serialized. Only the source lanes build concurrently.
+            let jobsPerBuild = max(1, config.jobs / workerCount)
+            let buildSlots = DispatchSemaphore(value: max(1, config.jobs / jobsPerBuild))
             let workerBackends: [Backend] = (0..<workerCount).map { w in
                 let workerXcode = backend.xcode.map { xc in
                     let dest = sourcePool?.destinations[w] ?? xc.destination
@@ -1509,11 +1554,12 @@ public enum Campaign {
                                buildTimeout: backend.buildTimeout, testTimeout: backend.testTimeout,
                                isAdaptiveTimeout: backend.isAdaptiveTimeout,
                                killGrace: backend.killGrace,
-                               buildJobs: max(1, config.jobs / workerCount), swiftBuildSystem: backend.swiftBuildSystem,
+                               buildJobs: jobsPerBuild, swiftBuildSystem: backend.swiftBuildSystem,
                                xcrun: backend.xcrun, buildLog: backend.buildLog, heartbeatInterval: backend.heartbeatInterval,
                                escalations: escalations, abnormalExitHook: abnormalExitHook, failedTrialHook: failedTrialHook)
             }
             DispatchQueue.concurrentPerform(iterations: workers.count) { worker in
+                defer { telemetry.workerFinished() }
                 let oracleBackend = workerBackends[worker]
                 while let group = sourceQueue.nextGroup() {
                     var restoreFailed = false
@@ -1523,7 +1569,7 @@ public enum Campaign {
                             continue
                         }
                         let candidateStarted = ContinuousClock.now
-                        if let skipped = siblingTracker.skippedFinding(for: item) {
+                        if let skipped = siblingTracker.skippedFinding(for: item, aliases: ownerAliases[item.id]) {
                             output.append(skipped, ran: false, siblingSkipped: true)
                             do {
                                 try journal?.record(skipped)
@@ -1534,7 +1580,7 @@ public enum Campaign {
                                                              reusedFrom: item.id)
                                         output.appendAlias(replay)
                                         try journal?.record(replay)
-                                        telemetry.complete(progressFinding(replay, config: config))
+                                        telemetry.complete(progressFinding(replay, config: config), isAlias: true)
                                     }
                                 }
                             } catch {
@@ -1548,17 +1594,24 @@ public enum Campaign {
                             output.append(Finding(item, .error, "source-replay", "Source snapshot missing"), ran: false)
                             continue
                         }
-                        let result = sourceEdit(item, source: source, backend: oracleBackend,
+                        let (result, built) = sourceEdit(item, source: source, backend: oracleBackend, buildSlots: buildSlots,
                                                 lane: workers[worker], inventory: inventory,
                                                 timeoutAsKilled: config.timeoutAsKilled, telemetry: telemetry)
-                        let finding = (config.audit && result.evidence != "interrupted")
-                            ? reconcile(result, shared: preliminary[item.id])
-                            : result
-                        let final = Finding(item, finding.status, finding.evidence, finding.detail,
+                        let finding: Finding
+                        if config.audit && result.evidence != "interrupted" {
+                            finding = reconcile(result, shared: preliminary[item.id])
+                        } else {
+                            finding = result
+                        }
+                        let route = built ? reasons[item.id] : nil
+                        let detail = route == "partial-trace" && finding.status == .survivor
+                            ? "The control run did not observe this site. The source edit passed, but the tests may never have reached it."
+                            : finding.detail
+                        let final = Finding(item, finding.status, finding.evidence, detail,
                                             failedTests: finding.failedTests, reachedTests: finding.reachedTests,
-                                            routeReason: reasons[item.id])
+                                            routeReason: route)
                         siblingTracker.recordIfSurviving(final)
-                        output.append(final, ran: true)
+                        output.append(final, ran: built)
                         do {
                             try journal?.record(final)
                             if !isUnevaluated(final) {
@@ -1572,7 +1625,7 @@ public enum Campaign {
                                     output.appendAlias(replay)
                                     try journal?.record(replay)
                                     if !isUnevaluated(replay) {
-                                        telemetry.complete(progressFinding(replay, config: config))
+                                        telemetry.complete(progressFinding(replay, config: config), isAlias: true)
                                     }
                                 }
                             }
@@ -1595,6 +1648,11 @@ public enum Campaign {
             if let journalError = output.journalError { throw TMTError("Checkpoint write failed: \(journalError)") }
             let routes = Dictionary(grouping: output.findings.compactMap(\.routeReason), by: { $0 }).mapValues(\.count)
             stats.sourceRoutes = routes.isEmpty ? nil : routes
+            let missing = routes["partial-trace", default: 0]
+            let observed = routes["partial-trace-observed", default: 0]
+            if missing + observed > 0 {
+                appendWarning("The trace may miss child processes or environment changes. Evaluated \(missing + observed) edit(s) from source (\(missing) unobserved, \(observed) observed). Use --deterministic only if all processes inherit TMT_SWIFT_RUN_* and execution is deterministic.")
+            }
             let ineligible = Dictionary(grouping: output.findings.compactMap { finding -> String? in
                 guard finding.routeReason == "no-shared-schema" else { return nil }
                 return finding.candidate.schemaIneligibleReason ?? "unknown"
@@ -1711,7 +1769,7 @@ public enum Campaign {
             let unevaluated = isUnevaluated(raw)
             if unevaluated { unevaluatedCount += 1 }
             if config.auditIgnores, let reason = item.suppression {
-                if raw.status.incomplete {
+                if raw.lacksVerdict {
                     let (finding, warning) = applyBaselineWithWarning(raw, config: config)
                     if let warning, seenBaselineWarnings.insert(warning).inserted {
                         baselineWarnings.append(warning)
@@ -1947,7 +2005,7 @@ public enum Campaign {
     }
 
     fileprivate static func progressFinding(_ finding: Finding, config: Configuration) -> Finding {
-        if config.auditIgnores, let reason = finding.candidate.suppression, !finding.status.incomplete {
+        if config.auditIgnores, let reason = finding.candidate.suppression, !finding.lacksVerdict {
             return Finding(finding.candidate, .suppressed, "directive", reason,
                            failedTests: finding.failedTests, reachedTests: finding.reachedTests,
                            routeReason: finding.routeReason, reusedFrom: finding.reusedFrom)
@@ -2072,17 +2130,28 @@ public enum Campaign {
         return url
     }
 
-    private static func sourceEdit(_ item: Candidate, source: SourceFile, backend: Backend, lane: Lane,
-                                   inventory: [String], timeoutAsKilled: Bool, telemetry: Telemetry) -> Finding {
+    private static func sourceEdit(_ item: Candidate, source: SourceFile, backend: Backend, buildSlots: DispatchSemaphore, lane: Lane,
+                                   inventory: [String], timeoutAsKilled: Bool, telemetry: Telemetry) -> (finding: Finding, built: Bool) {
         let file = lane.source(item.file)
+        var built = false
         let result: Finding
         do {
             let current = try String(contentsOf: file, encoding: .utf8)
             guard current == source.text else { throw TMTError("Source checkout changed between mutants") }
             let mutated = try item.applying(to: source.text)
             try FileTimes.write(mutated, to: file)
-            let buildStart = ContinuousClock.now
-            let build = try telemetry.measure("source-build") { try backend.build(lane, phase: "Building source mutant \(item.file):\(item.line)", telemetry: telemetry) }
+            let build: CommandResult
+            let buildStart: ContinuousClock.Instant
+            do {
+                buildSlots.wait()
+                defer { buildSlots.signal() }
+                guard !Interruptions.requested else { throw CancellationError() }
+                buildStart = .now
+                built = true
+                build = try telemetry.measure("source-build") {
+                    try backend.build(lane, phase: "Building source mutant \(item.file):\(item.line)", telemetry: telemetry)
+                }
+            }
             let buildDuration = buildStart.duration(to: .now).components
             let buildElapsed = Double(buildDuration.seconds) + Double(buildDuration.attoseconds) / 1e18
             if !build.success {
@@ -2123,8 +2192,8 @@ public enum Campaign {
             }
         }
         do { try FileTimes.write(source.text, to: file) }
-        catch { return Finding(item, .error, "restore-failed", String(describing: error)) }
-        return result
+        catch { return (Finding(item, .error, "restore-failed", String(describing: error)), built) }
+        return (result, built)
     }
 }
 
@@ -2207,45 +2276,44 @@ private struct SiblingKey: Hashable, Sendable {
 
 private final class SiblingTracker: @unchecked Sendable {
     private let mode: SiblingSkipMode
-    private let baselineIDs: Set<String>
-    private let baselineReasons: [String: String]
-    private let ignoreLikelyEquivalent: Bool
+    private let config: Configuration
     private let lock = NSLock()
-    private var survivors: [SiblingKey: (id: String, verdict: Verdict)] = [:]
+    private var survivors: [SiblingKey: (id: String, reason: String)] = [:]
 
     init(mode: SiblingSkipMode, config: Configuration) {
         self.mode = mode
-        self.baselineIDs = config.baselineIDs
-        self.baselineReasons = config.baselineReasons
-        self.ignoreLikelyEquivalent = config.ignoreLikelyEquivalent
+        self.config = config
+    }
+
+    func owner(for finding: Finding) -> (key: SiblingKey, reason: String)? {
+        let item = finding.candidate
+        guard mode != .off, finding.status.gap, finding.reusedFrom == nil, item.suppression == nil,
+              !config.ignoreLikelyEquivalent || item.likelyEquivalent == nil,
+              Campaign.progressFinding(finding, config: config).status.gap,
+              let key = SiblingKey.make(for: item, mode: mode) else { return nil }
+        return (key, "Skipped because sibling candidate \(item.id) survived (\(finding.status.rawValue))")
     }
 
     func recordIfSurviving(_ finding: Finding) {
-        guard mode != .off,
-              finding.status == .survivor || finding.status == .assertionGap || finding.status == .inputGap else {
-            return
-        }
-        let item = finding.candidate
-        if item.suppression != nil { return }
-        if baselineIDs.contains(item.id) || baselineReasons[item.id] != nil { return }
-        if let legacy = item.legacyID, baselineIDs.contains(legacy) || baselineReasons[legacy] != nil { return }
-        if ignoreLikelyEquivalent, item.likelyEquivalent != nil { return }
-        guard let key = SiblingKey.make(for: item, mode: mode) else { return }
+        guard let owner = owner(for: finding) else { return }
         lock.lock()
-        if survivors[key] == nil {
-            survivors[key] = (item.id, finding.status)
+        if survivors[owner.key] == nil {
+            survivors[owner.key] = (finding.candidate.id, owner.reason)
         }
         lock.unlock()
     }
 
-    func skippedFinding(for item: Candidate) -> Finding? {
+    func skippedFinding(for item: Candidate, aliases: [Candidate]?) -> Finding? {
+        guard mode != .off else { return nil }
+        if config.auditIgnores, item.suppression != nil || aliases?.contains(where: { $0.suppression != nil }) == true {
+            return nil
+        }
         guard let key = SiblingKey.make(for: item, mode: mode) else { return nil }
         lock.lock()
         let owner = survivors[key]
         lock.unlock()
         guard let owner, owner.id != item.id else { return nil }
-        return Finding(item, .suppressed, "sibling-survivor",
-                       "Skipped because sibling candidate \(owner.id) survived (\(owner.verdict.rawValue))")
+        return Finding(item, .suppressed, "sibling-survivor", owner.reason)
     }
 }
 
@@ -2286,6 +2354,7 @@ private final class SharedReplayState: @unchecked Sendable {
     private let lock = NSLock()
     private(set) var fallback: [Candidate]
     private(set) var byID: [String: Finding] = [:]
+    private(set) var provisional: [String: Finding] = [:]
     private(set) var sourceReasons: [String: String] = [:]
     private var semanticCache: [CanonicalComparison: (ownerID: String, finding: Finding)] = [:]
     private(set) var semanticReused = 0
@@ -2312,10 +2381,11 @@ private final class SharedReplayState: @unchecked Sendable {
         lock.unlock()
     }
 
-    func appendFallback(_ item: Candidate) {
+    func appendFallback(_ item: Candidate, telemetry: Telemetry? = nil, started: ContinuousClock.Instant? = nil) {
         lock.lock()
+        defer { lock.unlock() }
         fallback.append(item)
-        lock.unlock()
+        if let started { telemetry?.moveToSource(since: started) }
     }
 
     func setSourceReason(_ id: String, _ reason: String) {
@@ -2360,7 +2430,7 @@ private final class SharedReplayState: @unchecked Sendable {
                                          reusedFrom: item.id)
                     byID[alias.id] = replay
                     try journal?.record(replay)
-                    telemetry.complete(Campaign.progressFinding(replay, config: config))
+                    telemetry.complete(Campaign.progressFinding(replay, config: config), isAlias: true)
                     reusedEdits += 1
                 }
             }
@@ -2377,14 +2447,17 @@ private final class SharedReplayState: @unchecked Sendable {
         if let canonical, !finding.status.incomplete, semanticCache[canonical] == nil {
             semanticCache[canonical] = (item.id, finding)
         }
-        byID[item.id] = finding
         if config.audit {
+            provisional[item.id] = finding
             sourceReasons[item.id] = "source-audit"
             fallback.append(item)
+            telemetry.moveToSource(since: started)
         } else {
+            byID[item.id] = finding
             do {
                 try journal?.record(finding)
-                telemetry.complete(Campaign.progressFinding(finding, config: config), since: started)
+                telemetry.complete(Campaign.progressFinding(finding, config: config), since: started,
+                                   countedForETA: finding.evidence != "observed")
                 if let aliases {
                     for alias in aliases {
                         let replay = Finding(alias, finding.status, finding.evidence, finding.detail,
@@ -2392,7 +2465,7 @@ private final class SharedReplayState: @unchecked Sendable {
                                              routeReason: finding.routeReason, reusedFrom: item.id)
                         byID[alias.id] = replay
                         try journal?.record(replay)
-                        telemetry.complete(Campaign.progressFinding(replay, config: config))
+                        telemetry.complete(Campaign.progressFinding(replay, config: config), isAlias: true)
                         reusedEdits += 1
                     }
                 }

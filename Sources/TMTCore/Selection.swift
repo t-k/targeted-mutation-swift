@@ -159,6 +159,16 @@ struct Scope {
     }
 }
 
+extension Finding {
+    var isSiblingSkip: Bool { evidence == "sibling-survivor" }
+
+    /// Statement bounds and legacy IDs come from the current scan, not the serialized candidate.
+    func restored(for item: Candidate) -> Finding {
+        Finding(item, status, evidence, detail, failedTests: failedTests, reachedTests: reachedTests,
+                routeReason: routeReason, reusedFrom: reusedFrom)
+    }
+}
+
 final class Journal: @unchecked Sendable {
     private let handle: FileHandle
     private let lock = NSLock()
@@ -195,8 +205,10 @@ final class Journal: @unchecked Sendable {
                 let decoded = try bytes[header.count..<end].split(separator: 10).map {
                     try JSONDecoder().decode(Finding.self, from: Data($0))
                 }
-                self.restored = Dictionary(decoded.filter { !$0.status.incomplete }.map { ($0.candidate.id, $0) },
+                let latest = Dictionary(decoded.filter { !$0.status.incomplete }.map { ($0.candidate.id, $0) },
                                            uniquingKeysWith: { _, last in last })
+                // The latest record can invalidate a previous decision. Only report-only needs the skips.
+                self.restored = latest.filter { !$0.value.isSiblingSkip }
                 self.resetOccurred = false
                 try handle.truncate(atOffset: UInt64(end))
                 try handle.seek(toOffset: UInt64(end))

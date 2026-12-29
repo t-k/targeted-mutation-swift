@@ -486,6 +486,18 @@ enum RuntimeTrap {
                                   "Precondition failed:", "Assertion failed:"]
     private static let bareMessages = ["Fatal error", "Precondition failed", "Assertion failed"]
 
+    /// A child may log a trap before the test runner itself is killed by the OS.
+    static func wasKilledExternally(_ result: CommandResult, checkOutput: Bool = true) -> Bool {
+        if result.signal == SIGKILL || result.code == 128 + SIGKILL { return true }
+        guard checkOutput, !result.success else { return false }
+        var output = result.output
+        let markers = ["unexpected signal code 9", "Killed by signal", "Killed process", "command failed due to signal 9"]
+        guard output.withUTF8({ text in markers.contains { contains(text, Array($0.utf8)) } }) else { return false }
+        // Match runner and kernel diagnostics, including a compiler child killed before the build finished.
+        let pattern = #"(?m)^[ \t]*(?:error: )?(?:(?:Exited with )?unexpected signal code 9|Killed by signal (?:SIGKILL|9)|(?:compile|link) command failed due to signal 9(?: \(use -v to see invocation\))?|(?:\[[ 0-9.]+\] )?(?:Memory cgroup out of memory|Out of memory): Killed process [0-9]+(?: .*?)?)[ \t]*$"#
+        return output.range(of: pattern, options: .regularExpression) != nil
+    }
+
     static func isReported(in output: String) -> Bool {
         mayBeReported(in: output) && output.split(whereSeparator: \.isNewline).contains { isReportLine($0) }
     }
@@ -719,6 +731,7 @@ struct TestResult: Sendable {
             RuntimeTrap.hasTrapExitSignal(in: result.output)
         )
         if result.timedOut { state = .timedOut }
+        else if RuntimeTrap.wasKilledExternally(result, checkOutput: !completed && failures.isEmpty) { state = .unconfirmed }
         else if completed, !result.success, !failures.isEmpty, result.signal == 0,
                 failures.allSatisfy({ $0.hasPrefix("xctest:") ? xcFailed : swiftFailed }) { state = .failed }
         else if completed, result.success, inventory.contains(where: { !$0.hasSuffix(":skipped") }),
@@ -1083,12 +1096,18 @@ struct Backend: Sendable {
             return text.isEmpty ? diagPrefix : diagPrefix + "\n" + text
         }
         if results.timedOut { return finalize(TestResult(state: .timedOut, inventory: [], failedTests: [], detail: withDiag(results.brief))) }
+        if RuntimeTrap.wasKilledExternally(results, checkOutput: false) {
+            return finalize(TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: withDiag(results.brief)))
+        }
         let traceWriteFailed = results.output.contains("Could not write targeted-mutation-swift trace")
         let suiteStarted = results.output.contains("Test Suite '") || results.output.contains("Test Case '") ||
             results.output.contains("◇ Test run started.")
         let xcodeTrap = !results.success && results.signal == 0 && !traceWriteFailed && suiteStarted &&
             RuntimeTrap.isReported(in: results.output)
         func classifyUnconfirmed(zeroTests: Bool = false) -> TestResult {
+            if RuntimeTrap.wasKilledExternally(results) {
+                return TestResult(state: .unconfirmed, inventory: [], failedTests: [], detail: withDiag(results.brief))
+            }
             if let editedFile, BuildClassifier.verdict(results, file: editedFile, projectRoot: lane.project) == .nonViable {
                 return TestResult(state: .nonViable, inventory: [], failedTests: [], detail: results.brief)
             }
@@ -1137,7 +1156,7 @@ struct Backend: Sendable {
         }
         let state: TestState = results.success && metrics.failedTests == 0 ? .passed :
             !results.success && !failures.isEmpty ? .failed :
-            xcodeTrap ? .crashed : .unconfirmed
+            xcodeTrap && !RuntimeTrap.wasKilledExternally(results) ? .crashed : .unconfirmed
         let outFailures = state == .crashed && failures.isEmpty ? ["runtime-trap"] : failures.sorted()
         return finalize(TestResult(state: state, inventory: inventory, failedTests: outFailures, detail: results.brief))
     }
@@ -1427,7 +1446,7 @@ enum BuildClassifier {
 
     static func verdict(_ result: CommandResult, file: String, projectRoot: URL? = nil) -> Verdict {
         if result.timedOut { return .timeout }
-        guard result.signal == 0, !result.success else { return .buildError }
+        guard canDiagnose(result) else { return .buildError }
         let normalizedFile = file.hasPrefix("/") ? String(file.dropFirst()) : file
         let prefixes = projectRoot.map(pathPrefixes) ?? []
         for line in result.output.split(whereSeparator: \.isNewline) where line.contains(": error:") {
@@ -1443,6 +1462,10 @@ enum BuildClassifier {
             }
         }
         return .buildError
+    }
+
+    static func canDiagnose(_ result: CommandResult) -> Bool {
+        !result.success && !result.timedOut && result.signal == 0 && !RuntimeTrap.wasKilledExternally(result)
     }
 
     static func failedFiles(in output: String, projectRoot: URL, candidates: Set<String>) -> Set<String> {

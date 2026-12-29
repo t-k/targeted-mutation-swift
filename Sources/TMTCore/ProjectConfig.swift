@@ -179,6 +179,10 @@ public struct ProjectConfig: Sendable, Equatable {
     private static let autoCandidates = ["tmt.toml", ".config/tmt.toml", "tmt.json", ".config/tmt.json"]
 
     public static func discover(in project: URL) throws -> ProjectConfig? {
+        try discoverWithPath(in: project)?.config
+    }
+
+    package static func discoverWithPath(in project: URL) throws -> (config: ProjectConfig, path: URL)? {
         let root = Workspace.canonical(project)
         let fm = FileManager.default
         let found = autoCandidates.compactMap { rel -> (String, URL)? in
@@ -194,7 +198,7 @@ public struct ProjectConfig: Sendable, Equatable {
         guard Workspace.relative(Workspace.canonical(url), to: root) != nil else {
             throw TMTError("Configuration file escapes project directory: \(url.path)")
         }
-        return try load(from: url, baseDirectory: root)
+        return (try load(from: url, baseDirectory: root), url)
     }
 
     public static func load(from url: URL, baseDirectory: URL? = nil) throws -> ProjectConfig {

@@ -428,7 +428,7 @@ private func time(_ url: URL) throws -> [Int] {
         #expect(!Observations(path: root).isUsable)
         try Observations.arm(root)
         let armed = Observations(path: root)
-        #expect(armed.isUsable && !armed.provesReachability)
+        #expect(armed.isUsable && !armed.hasReachEvents)
         #expect(!armed.reached("site"))
         #expect(!Observations(path: root.appendingPathComponent("missing")).isUsable)
         #expect(throws: TMTError.self) { try Observations.arm(root.appendingPathComponent("missing")) }

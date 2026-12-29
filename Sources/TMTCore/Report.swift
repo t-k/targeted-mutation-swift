@@ -11,6 +11,11 @@ public enum OutputFormat: String, Sendable {
     case text, json, jsonl, sarif, markdown, html
 }
 
+extension Finding {
+    /// A sibling skip has a suppression label but no verdict that can retire a baseline entry.
+    var lacksVerdict: Bool { status.incomplete || isSiblingSkip }
+}
+
 public enum Reporting {
     public static func report(_ report: Report, as format: OutputFormat, verbose: Bool = false, markdownSummary: Bool = false) throws -> Data {
         switch format {
@@ -521,10 +526,16 @@ public enum Reporting {
         }
         let existingByID = Dictionary(existingEntries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let referenceEntries = preservingEntries.merging(existingByID) { _, latest in latest }
-        let completedIDs = Set(report.findings.filter { !$0.status.incomplete }.map(\.candidate.id))
-        let incompleteIDs = Set(report.findings.filter { $0.status.incomplete }.map(\.candidate.id))
+        var completedIDs: Set<String> = []
+        var incompleteIDs: Set<String> = []
         var migratedLegacyIDs: Set<String> = []
-        for finding in report.findings where !finding.status.incomplete {
+        for finding in report.findings {
+            if finding.lacksVerdict {
+                incompleteIDs.insert(finding.candidate.id)
+                if let legacy = finding.candidate.legacyID { incompleteIDs.insert(legacy) }
+                continue
+            }
+            completedIDs.insert(finding.candidate.id)
             let c = finding.candidate
             if let legacyID = c.legacyID,
                let legacyEntry = referenceEntries[legacyID],

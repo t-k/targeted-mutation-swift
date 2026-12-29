@@ -8,7 +8,7 @@ import Glibc
 
 @main
 struct SwiftTMT {
-    static let version = "0.10.0"
+    static let version = "0.11.0"
 
     static func main() {
         Interruptions.install()
@@ -227,7 +227,11 @@ struct SwiftTMT {
         if configPath != nil && noConfig { throw TMTError("--config and --no-config cannot be combined") }
         let fileConfig: ProjectConfig?
         if let configPath { fileConfig = try ProjectConfig.load(from: configPath) }
-        else if !noConfig { fileConfig = try ProjectConfig.discover(in: config.project) }
+        else if !noConfig {
+            let discovered = try ProjectConfig.discoverWithPath(in: config.project)
+            fileConfig = discovered?.config
+            configPath = discovered?.path
+        }
         else { fileConfig = nil }
         if let rawFileConfig = fileConfig {
             let isXcode = (xcode != nil) || (!cliSet.contains("xcode") && rawFileConfig.xcode != nil)
@@ -353,8 +357,15 @@ struct SwiftTMT {
         if replaceBaseline, writeBaseline == nil { throw TMTError("--replace-baseline requires --write-baseline") }
         if config.allowStaleSurvivors, replayReport == nil { throw TMTError("--allow-stale-survivors requires --replay-survivors") }
         func resolvedPath(_ url: URL) -> String {
-            let parent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
-            let full = parent.appendingPathComponent(url.lastPathComponent).path
+            // The cache and its parents may not exist yet. Resolve aliases up to the nearest existing directory.
+            var parent = url.deletingLastPathComponent()
+            var suffix = [url.lastPathComponent]
+            while parent.path != "/", !FileManager.default.fileExists(atPath: parent.path) {
+                suffix.append(parent.lastPathComponent)
+                parent.deleteLastPathComponent()
+            }
+            parent = parent.resolvingSymlinksInPath().standardizedFileURL
+            let full = parent.appendingPathComponent(suffix.reversed().joined(separator: "/")).path
             #if os(macOS)
             let caseSensitive = (try? parent.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames) ?? true
             return caseSensitive ? full : full.lowercased()
@@ -362,31 +373,67 @@ struct SwiftTMT {
             return full
             #endif
         }
-        var claimedOutputs: [(label: String, path: String, inode: String?)] = []
+        var claimedOutputs: [(label: String, url: URL)] = []
         func fileInode(_ url: URL) -> String? {
             var info = stat()
             guard stat(url.path, &info) == 0 else { return nil }
             return "\(info.st_dev):\(info.st_ino)"
         }
-        if let checkpoint = config.checkpoint { claimedOutputs.append(("--checkpoint", resolvedPath(checkpoint), fileInode(checkpoint))) }
-        if let output { claimedOutputs.append(("--out", resolvedPath(output), fileInode(output))) }
-        if let emitTodos { claimedOutputs.append(("--emit-todos", resolvedPath(emitTodos), fileInode(emitTodos))) }
-        if let writeBaseline { claimedOutputs.append(("--write-baseline", resolvedPath(writeBaseline), fileInode(writeBaseline))) }
-        if let buildLog = config.buildLog { claimedOutputs.append(("--build-log", resolvedPath(buildLog), fileInode(buildLog))) }
+        if let checkpoint = config.checkpoint { claimedOutputs.append(("--checkpoint", checkpoint)) }
+        if let output { claimedOutputs.append(("--out", output)) }
+        if let emitTodos { claimedOutputs.append(("--emit-todos", emitTodos)) }
+        if let writeBaseline { claimedOutputs.append(("--write-baseline", writeBaseline)) }
+        if let buildLog = config.buildLog { claimedOutputs.append(("--build-log", buildLog)) }
         for extra in extraOutputs {
-            claimedOutputs.append(("--\(extra.format.rawValue)-out", resolvedPath(extra.path), fileInode(extra.path)))
+            claimedOutputs.append(("--\(extra.format.rawValue)-out", extra.path))
         }
+        let workspace = (config.workspace ?? config.project).resolvingSymlinksInPath()
+        let workspacePath = resolvedPath(workspace)
+        func isSwiftSource(_ url: URL, inode: String) -> Bool {
+            let target = url.resolvingSymlinksInPath()
+            for file in [url, target] where file.pathExtension.lowercased() == "swift" {
+                if resolvedPath(file).hasPrefix(workspacePath + "/") { return true }
+            }
+            // Only a multiply linked output can hide a Swift source behind a different file name.
+            var info = stat()
+            guard stat(url.path, &info) == 0, info.st_nlink > 1, (info.st_mode & S_IFMT) == S_IFREG,
+                  let entries = FileManager.default.enumerator(at: workspace, includingPropertiesForKeys: nil) else { return false }
+            for case let file as URL in entries where file.pathExtension.lowercased() == "swift" {
+                if fileInode(file) == inode { return true }
+            }
+            return false
+        }
+        let cachePath = config.buildCache.map { resolvedPath($0.resolvingSymlinksInPath()) }
+        let cacheInode = config.buildCache.flatMap(fileInode)
         var seenPaths: [String: String] = [:]
         var seenInodes: [String: String] = [:]
-        for claim in claimedOutputs {
-            if let existing = seenPaths[claim.path] {
-                throw TMTError("\(existing) and \(claim.label) must be different files")
+        for (label, url) in claimedOutputs {
+            let path = resolvedPath(url)
+            let inode = fileInode(url)
+            if let existing = seenPaths[path] ?? inode.flatMap({ seenInodes[$0] }) {
+                throw TMTError("\(existing) and \(label) must be different files")
             }
-            if let inode = claim.inode, let existing = seenInodes[inode] {
-                throw TMTError("\(existing) and \(claim.label) must be different files")
+            if let inode, isSwiftSource(url, inode: inode) {
+                throw TMTError("Refusing to overwrite an existing Swift source with \(label): \(url.path)")
             }
-            seenPaths[claim.path] = claim.label
-            if let inode = claim.inode { seenInodes[inode] = claim.label }
+            if let cachePath {
+                func overlapsCache(_ path: String) -> Bool {
+                    path == cachePath || path.hasPrefix(cachePath + "/") || cachePath.hasPrefix(path + "/")
+                }
+                if overlapsCache(path) || overlapsCache(resolvedPath(url.resolvingSymlinksInPath())) || (inode != nil && inode == cacheInode) {
+                    throw TMTError("\(label) and --build-cache must use separate paths: \(url.path)")
+                }
+            }
+            seenPaths[path] = label
+            if let inode { seenInodes[inode] = label }
+        }
+        for (label, url) in [("--baseline", baseline), ("--config", configPath), ("--replay-survivors", replayReport)] {
+            guard let url else { continue }
+            let path = resolvedPath(url)
+            let samePath = seenPaths[path]
+            guard let output = samePath ?? fileInode(url).flatMap({ seenInodes[$0] }) else { continue }
+            if label == "--baseline", samePath == "--write-baseline" { continue }
+            throw TMTError("\(label) and \(output) must be different files")
         }
         if let emitTodos {
             var info = stat()
@@ -664,7 +711,7 @@ struct SwiftTMT {
     EXECUTION (the default skips unreached sites and proven input gaps,
                then replays remaining variants in one instrumented build)
       --deterministic                  Extend input-gap pruning to eligible full-profile edits
-      --conventional                   Replay every variant, including those the baseline run did not reach
+      --conventional                   Disable pruning and confirm partial traces with source edits
       --per-test-reachability          Probe per-test reachability and narrow replays to reached tests
       --assume-standard-integer-operators
                                       Enable fixed-width Int boundary suggestions from observations

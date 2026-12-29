@@ -301,6 +301,7 @@ import Testing
         printf '%s\\n' '{"testNodes":[{"nodeType":"Test Case","nodeIdentifier":"AppTests/RulesTests/validBoundary()","result":"Passed"}]}' > "$bundle/tests.json"
         exit 0
       else
+        echo "error: Exited with unexpected signal code 9"
         printf '%s\\n' '{"passedTests":0,"failedTests":1,"skippedTests":0,"testFailures":[{"testIdentifierString":"AppTests/RulesTests/validBoundary()"}]}' > "$bundle/summary.json"
         printf '%s\\n' '{"testNodes":[{"nodeType":"Test Case","nodeIdentifier":"AppTests/RulesTests/validBoundary()","result":"Failed"}]}' > "$bundle/tests.json"
         exit 1

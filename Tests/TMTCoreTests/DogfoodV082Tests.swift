@@ -426,11 +426,13 @@ import Testing
     let package = Package(name: "Demo", targets: [.target(name: "Demo")])
     """.write(to: project.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
 
-    try """
+    let code = """
     public func check(_ x: Int) -> Bool {
         return x >= 10
     }
-    """.write(to: project.appendingPathComponent("Sources/Demo/Demo.swift"), atomically: true, encoding: .utf8)
+    """
+    let site = try #require(try Scanner.scan(file: "Demo.swift", source: code, full: false).first?.schema?.start)
+    try code.write(to: project.appendingPathComponent("Sources/Demo/Demo.swift"), atomically: true, encoding: .utf8)
 
     let fakeSwift = root.appendingPathComponent("fake-swift.sh")
     try """
@@ -445,6 +447,8 @@ import Testing
     if [ "$1" = "test" ]; then
       if [ -n "$TMT_SWIFT_RUN_VARIANT" ]; then
         sleep 5
+      elif [ -n "$TMT_SWIFT_RUN_TRACE" ]; then
+        touch "$TMT_SWIFT_RUN_TRACE/r-0_\(site)"
       fi
       if [ -z "$TMT_SWIFT_RUN_TRACE" ] && grep -q "x > 10" Sources/Demo/Demo.swift 2>/dev/null; then
         printf "Test Suite 'All tests' started at 2026-11-30 00:00:00.000\\n"
@@ -469,7 +473,7 @@ import Testing
     config.rules = ["comparison-boundary"]
     config.timeout = 0.4
     config.jobs = 1
-    // The scripted driver runs no instrumented code, so every site looks unreached.
+    // The control reaches the site, but replay times out before activation.
     config.probePruning = false
 
     let report = try Campaign.run(config)

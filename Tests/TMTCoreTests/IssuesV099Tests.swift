@@ -432,6 +432,7 @@ private final class MockSimulatorClient: SimulatorClient, @unchecked Sendable {
     stmtConfig.full = true
     stmtConfig.rules = ["float-literal"]
     stmtConfig.skipSiblings = .statement
+    stmtConfig.checkpoint = root.appendingPathComponent("siblings.jsonl")
     let stmtReport = try Campaign.run(stmtConfig)
     #expect(stmtReport.stats.siblingSkipped == 3)
     #expect(stmtReport.findings.filter { $0.evidence == "sibling-survivor" }.count == 3)
@@ -439,6 +440,47 @@ private final class MockSimulatorClient: SimulatorClient, @unchecked Sendable {
     #expect(stmtReport.findings.filter { $0.status == .survivor }.count == 1)
     let text = String(decoding: try Reporting.report(stmtReport, as: .text), as: UTF8.self)
     #expect(text.contains("Sibling skipped 3 (partial evaluation)"))
+
+    let skipped = try #require(stmtReport.findings.first { $0.evidence == "sibling-survivor" })
+    let c = skipped.candidate
+    let entry = BaselineEntry(id: c.id, file: c.file, line: c.line, rule: c.rule, before: c.before, after: c.after, reason: "accepted earlier")
+    for scoped in [true, false] {
+        let merged = try Reporting.mergedBaseline(stmtReport, existingEntries: [entry], isScoped: scoped)
+        #expect(merged.removed == 0 && merged.preservedOutOfScope == 1)
+        #expect(String(decoding: merged.data, as: UTF8.self).contains(entry.reason))
+    }
+    #expect(try Reporting.mergedBaseline(stmtReport, existingEntries: [entry], isScoped: false, replace: true).removed == 1)
+
+    stmtConfig.reportOnly = true
+    let restored = try Campaign.run(stmtConfig)
+    #expect(restored.stats.siblingSkipped == 3)
+    #expect(restored.stats.resumed == 3)
+    #expect(restored.findings.first { $0.candidate.id == c.id }?.detail == skipped.detail)
+    #expect(restored.exitCode == stmtReport.exitCode)
+
+    let owner = try #require(stmtReport.findings.first { $0.status == .survivor })
+    stmtConfig.baselineIDs = [owner.candidate.id]
+    let stale = try Campaign.run(stmtConfig)
+    #expect(stale.exitCode == 3)
+    #expect(stale.stats.unevaluated == 3 && stale.stats.siblingSkipped == nil)
+    #expect(stale.findings.filter { $0.status == .error && $0.detail?.contains(owner.candidate.id) == true }.count == 3)
+
+    stmtConfig.reportOnly = false
+    stmtConfig.resume = true
+    let resumed = try Campaign.run(stmtConfig)
+    #expect(resumed.stats.resumed == 3)
+    #expect(resumed.stats.siblingSkipped == 2)
+    #expect(resumed.remainingGaps == 1)
+
+    // Both survivors are now visible. The second one still justifies its two skips.
+    stmtConfig.resume = false
+    stmtConfig.reportOnly = true
+    stmtConfig.baselineIDs = []
+    let both = try Campaign.run(stmtConfig)
+    #expect(both.exitCode == 2 && both.stats.unevaluated == nil)
+    #expect(both.remainingGaps == 2 && both.stats.siblingSkipped == 2)
+    stmtConfig.baselineIDs = Set(resumed.findings.filter { $0.status.gap }.map(\.candidate.id))
+    #expect(try Campaign.run(stmtConfig).exitCode == 3)
 }
 
 @Test func configParsingAndIneligibleReasonReportingAndVersionSync() throws {

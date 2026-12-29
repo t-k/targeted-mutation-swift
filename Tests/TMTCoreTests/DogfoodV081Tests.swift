@@ -65,11 +65,13 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
     )
     """.write(to: project.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
 
-    try """
+    let code = """
     public func check(_ x: Int) -> Bool {
         return x >= 10
     }
-    """.write(to: project.appendingPathComponent("Sources/Demo/Demo.swift"), atomically: true, encoding: .utf8)
+    """
+    let site = try #require(try Scanner.scan(file: "Demo.swift", source: code, full: false).first?.schema?.start)
+    try code.write(to: project.appendingPathComponent("Sources/Demo/Demo.swift"), atomically: true, encoding: .utf8)
 
     let trial2Started = stateDir.appendingPathComponent("trial2-started")
     let counterFile = stateDir.appendingPathComponent("counter")
@@ -105,7 +107,8 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
             exit 0
           fi
         elif [ -n "${TMT_SWIFT_RUN_TRACE:-}" ]; then
-          # Shared control run: emit pass
+          # Confirm reachability so both variants run in the shared bundle.
+          : > "$TMT_SWIFT_RUN_TRACE/r-0_\(site)"
           printf '%s\\n' "Test Case '-[DemoTests testCheck]' passed (0.001 seconds)." \\
             "Test Suite 'All tests' passed at 2026-11-30." "Executed 1 test, with 0 failures (0 unexpected) in 0.001 seconds"
           exit 0
@@ -126,7 +129,6 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
     proc.arguments = [
         "analyze", project.path,
         "--no-config",
-        // The scripted driver runs no instrumented code, so every site looks unreached.
         "--conventional",
         "--swift", driver.path,
         "--format", "json",
@@ -191,7 +193,7 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
     #expect(leftovers.isEmpty, "Temporary workspace directories leaked after SIGTERM: \(leftovers)")
 }
 
-@Test func cliSigtermDuringSourceOnlyFlushesPartialJSON() throws {
+@Test(arguments: [false, true]) func cliSigtermDuringSourceOnlyFlushesPartialJSON(waitingForBuild: Bool) throws {
     let cliBinary = try builtCLI()
     let fm = FileManager.default
     let root = fm.temporaryDirectory.appendingPathComponent("tmt-v081-sigterm-source-\(UUID().uuidString)", isDirectory: true)
@@ -220,6 +222,7 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
 
     let trial2Started = stateDir.appendingPathComponent("trial2-started")
     let counterFile = stateDir.appendingPathComponent("counter")
+    let checkpoint = root.appendingPathComponent("checkpoint.jsonl")
     let jsonOutURL = root.appendingPathComponent("out.json")
 
     let driver = root.appendingPathComponent("fake-swift.sh")
@@ -231,6 +234,10 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
         printf '%s\\n' '{"targets":[{"path":"Sources/Demo","sources":["Demo.swift"],"type":"library"}]}'
         ;;
       build)
+        if [ "\(waitingForBuild)" = true ] && [ -f "\(counterFile.path)" ]; then
+          : > "\(trial2Started.path)"
+          sleep 30
+        fi
         exit 0
         ;;
       test)
@@ -265,8 +272,8 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
     proc.arguments = [
         "analyze", project.path,
         "--no-config",
-        "--source-only",
-        "--jobs", "1",
+        "--source-only", "--checkpoint", checkpoint.path,
+        "--jobs", "1", "--workers", waitingForBuild ? "2" : "1",
         "--swift", driver.path,
         "--json-out", jsonOutURL.path
     ]
@@ -313,7 +320,17 @@ private func waitForProcessExit(_ proc: Process, timeoutSeconds: Double = 10.0) 
     #expect(!jsonData.isEmpty, "Expected non-empty --json-out file after SIGTERM")
     let report = try JSONDecoder().decode(Report.self, from: jsonData)
     #expect(report.stats.interrupted == true)
-    #expect(report.findings.contains(where: { $0.status == .killed }))
+    let saved = try Data(contentsOf: checkpoint).split(separator: 10).dropFirst().map {
+        try JSONDecoder().decode(Finding.self, from: Data($0))
+    }
+    #expect(saved.map(\.status) == (waitingForBuild ? [] : [.killed]))
+    #expect(report.stats.unevaluated == report.findings.count - saved.count)
+    if waitingForBuild {
+        #expect(report.stats.timing?["source-build"]?.invocations == 1)
+        #expect(report.stats.sourceRuns == 1)
+    } else {
+        #expect(report.findings.contains(where: { $0.status == .killed }))
+    }
     #expect(report.findings.contains(where: { $0.status == .error && $0.evidence == "interrupted" }))
 
     let leftovers = (try? fm.contentsOfDirectory(atPath: isolatedTmp.path))?.filter { $0.hasPrefix("tmt-swift-") } ?? []

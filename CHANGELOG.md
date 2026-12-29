@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.11.0] - 2026-12-29
+
+### Changed
+
+- **Trace completeness & subprocess/env hazard detection**: Separated process-launch / environment-mutation hazard scanning (powered by `SwiftParser`, excluding comments, strings, member `.system(...)`, and bridged `XCUIApplication`) from package target count. When subprocess/env hazards are present (including empty or partial control traces and `--conventional`), candidates fall back directly to source evaluation and record `source-survivor` rather than risking false `killed` or false `unreached`.
+- **SIGKILL / OOM classification**: Prioritized actual `SIGKILL` (signal 9) and exit code `137` over log-text heuristics in both test runs and source builds (`build-error` instead of `non-viable`), while preventing normal test assertions containing `SIGKILL` from being downgraded to `unconfirmed`.
+- **Shared-build repair & concurrency**: Iterated file-exclusion shared-build repair (up to 20 passes) to recover from cascading downstream module errors; bounded concurrent build permits with interrupt rechecks; updated ETA when candidates move from shared replay to source fallback.
+- **Output path protection**: Rejects output collisions with existing workspace `.swift` source files, `--build-cache`, auto-detected config files, and hardlinks/symlinks before execution begins. Note: passing the same file to `--replay-survivors` and `--json-out` is now rejected.
+- **Checkpoint sibling revalidation**: `--report-only` now revalidates sibling-skip evidence against the current baseline and preserves legacy IDs.
+
+### Verification
+
+- Added TLA+ models (`BuildPermits`, `SharedBuildRepair`, `FileExclusion`; 11 positive + 14 negative configs) and PICT combinatorial suites (5 tables, 125 rows).
+
 ## [0.10.0] - 2026-12-24
 
 ### Added

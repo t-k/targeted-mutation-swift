@@ -257,7 +257,13 @@ struct SwiftPMInventory: Decodable {
         let type: String
     }
 
+    struct Dependency: Decodable {
+        let type: String?
+        let path: String?
+    }
+
     let targets: [Target]
+    var dependencies: [Dependency]? = nil
 
     static func load(driver: String, project: URL) throws -> SwiftPMInventory {
         let scratch = FileManager.default.temporaryDirectory

@@ -10,6 +10,48 @@ struct Variant: Sendable {
     var probe: Int? = nil
 }
 
+private final class TraceHazardVisitor: SyntaxVisitor {
+    private static let types: Set<String> = ["Process", "NSTask", "Subprocess", "Subprocesses", "NSWorkspace", "NSUserUnixTask"]
+    private static let functions: Set<String> = [
+        "posix_spawn", "posix_spawnp", "fork", "vfork", "execl", "execle", "execlp", "execv", "execve", "execvp",
+        "execvpe", "fexecve", "execveat", "system", "popen", "unsetenv", "setenv", "putenv", "clearenv", "dlsym"
+    ]
+    private static let modules: Set<String> = ["Darwin", "Glibc", "Musl", "Foundation", "SwiftGlibc", "CSystem"]
+    private(set) var found = false
+
+    override func visit(_ node: FunctionCallExprSyntax) -> SyntaxVisitorContinueKind {
+        if let call = node.calledExpression.as(DeclReferenceExprSyntax.self) {
+            found = found || Self.functions.contains(call.baseName.text)
+        } else if let member = node.calledExpression.as(MemberAccessExprSyntax.self),
+                  let base = member.base?.as(DeclReferenceExprSyntax.self), Self.modules.contains(base.baseName.text) {
+            found = found || Self.functions.contains(member.declName.baseName.text)
+        }
+        return found ? .skipChildren : .visitChildren
+    }
+
+    override func visit(_ node: DeclReferenceExprSyntax) -> SyntaxVisitorContinueKind {
+        found = found || Self.types.contains(node.baseName.text)
+        return .skipChildren
+    }
+
+    override func visit(_ node: IdentifierTypeSyntax) -> SyntaxVisitorContinueKind {
+        found = found || Self.types.contains(node.name.text)
+        return found ? .skipChildren : .visitChildren
+    }
+
+    override func visit(_ node: MemberTypeSyntax) -> SyntaxVisitorContinueKind {
+        found = found || Self.types.contains(node.name.text)
+        return found ? .skipChildren : .visitChildren
+    }
+
+    override func visit(_ node: MacroExpansionExprSyntax) -> SyntaxVisitorContinueKind {
+        if node.macroName.text == "expect" || node.macroName.text == "require" {
+            found = found || node.arguments.contains { $0.label?.text == "processExitsWith" || $0.label?.text == "exitsWith" }
+        }
+        return found ? .skipChildren : .visitChildren
+    }
+}
+
 struct Observations: Sendable {
     let root: URL
     let events: Set<String>
@@ -19,7 +61,7 @@ struct Observations: Sendable {
         events = Set((try? FileManager.default.contentsOfDirectory(atPath: path.path)) ?? [])
     }
 
-    /// Written by the tool before a control run. If it is still there afterwards, tracing worked in the test process.
+    /// Written by the tool before a control run. It only verifies that the directory is writable.
     static let readyMarker = "trace-ready"
 
     static func arm(_ directory: URL) throws {
@@ -30,9 +72,66 @@ struct Observations: Sendable {
 
     /// Whether the trace arrived at all. An empty one can still mean that the code ran in a process without the trace settings.
     var isUsable: Bool { !events.isEmpty }
-    /// Whether a missing `r-` event is evidence that a site was not reached. Without a single reached site, nothing shows that
-    /// the processes which run the code pass on their events.
-    var provesReachability: Bool { events.contains { $0.hasPrefix("r-") } }
+    var hasReachEvents: Bool { events.contains { $0.hasPrefix("r-") } }
+
+    /// A trace from a known site is usable across linked modules unless local code may isolate the runtime.
+    func coversTargets(_ inventory: SwiftPMInventory?, project: URL, variants: [String: Variant],
+                       compiledXcodeSources: Set<String>, swift: String = "swift") -> Bool {
+        guard inventory == nil || events.contains(Self.readyMarker),
+              variants.values.contains(where: { reached($0.site) }) else { return false }
+        if let inventory {
+            var visited = Set<String>()
+            return Self.coversPackage(inventory, at: project, root: project, swift: swift, visited: &visited)
+        }
+        // SwiftFileList omits Objective-C and C helpers, including inline functions in headers.
+        var paths = compiledXcodeSources
+        var failed = false
+        guard let files = FileManager.default.enumerator(at: project, includingPropertiesForKeys: nil,
+            errorHandler: { _, _ in failed = true; return false }) else { return false }
+        let extensions: Set<String> = ["m", "mm", "c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx"]
+        for case let file as URL in files where extensions.contains(file.pathExtension.lowercased()) {
+            guard let relative = Workspace.relative(file, to: project) else { return false }
+            paths.insert(relative)
+        }
+        return !failed && !Self.hasTraceHazard(in: paths, project: project)
+    }
+
+    /// Keep dependency sources out of mutation selection. Only inspect packages within the snapshot.
+    private static func coversPackage(_ package: SwiftPMInventory, at project: URL, root: URL, swift: String,
+                                      visited: inout Set<String>) -> Bool {
+        guard visited.insert(Workspace.canonical(project).path).inserted else { return true }
+        guard !hasTraceHazard(in: package.paths(includeTestTargets: true), project: project) else { return false }
+        for dependency in package.dependencies ?? [] {
+            guard let path = dependency.path else {
+                if dependency.type?.lowercased() == "filesystem" { return false }
+                continue
+            }
+            let child = Workspace.canonical(URL(fileURLWithPath: path, relativeTo: project))
+            guard Workspace.relative(child, to: root) != nil else { return false }
+            if visited.contains(child.path) { continue }
+            guard let inventory = try? SwiftPMInventory.load(driver: swift, project: child),
+                  coversPackage(inventory, at: child, root: root, swift: swift, visited: &visited) else { return false }
+        }
+        return true
+    }
+
+    private static func hasTraceHazard(in paths: Set<String>, project: URL) -> Bool {
+        for path in paths {
+            let file = project.appendingPathComponent(path)
+            guard Workspace.relative(Workspace.canonical(file), to: project) != nil,
+                  (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                  let text = try? String(contentsOf: file, encoding: .utf8) else { return true }
+            if file.pathExtension == "swift" {
+                let visitor = TraceHazardVisitor(viewMode: .sourceAccurate)
+                visitor.walk(Parser.parse(source: text))
+                if visitor.found { return true }
+            } else {
+                let pattern = #"\b(?:NSTask|NSWorkspace|NSUserUnixTask)\b|\b(?:posix_spawnp?|v?fork|exec[lv]p?e?|system|popen|unsetenv|setenv|putenv|clearenv|dlsym)\s*\("#
+                if text.range(of: pattern, options: .regularExpression) != nil { return true }
+            }
+        }
+        return false
+    }
 
     func reached(_ site: String) -> Bool { events.contains("r-\(site)") }
     func activated(_ selector: Int) -> Bool { events.contains("a-\(selector)") }
