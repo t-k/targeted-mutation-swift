@@ -532,7 +532,7 @@ private final class MockSimulatorClient: SimulatorClient, @unchecked Sendable {
     #expect(text.contains("Schema ineligible  rule-unsupported=1"))
 
     // Version sync check
-    #expect(TMTVersion.current == "0.10.0")
+    #expect(TMTVersion.current == "0.11.0")
 }
 
 @Test func reviewFixesDefaultArgsLocalizedStringsDeterministicOverlapAndAuditRejection() throws {
